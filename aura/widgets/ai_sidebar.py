@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import re
+
+from rich.markup import escape as escape_markup
 from textual.app import ComposeResult
 from textual.containers import Horizontal, VerticalScroll
 from textual.events import MouseDown, MouseMove, MouseUp
 from textual.message import Message
+from textual.timer import Timer
 from textual.widget import Widget
 from textual.widgets import Input, Label, Markdown, Static
 
@@ -14,6 +18,11 @@ from aura.session import ChatSession
 
 MIN_WIDTH = 30
 MAX_WIDTH_RATIO = 0.7
+
+
+def _escape_markup(text: str) -> str:
+    """Escape Rich/Textual markup tags and unclosed opening brackets."""
+    return re.sub(r"(?<!\\)\[", r"\\[", escape_markup(text))
 
 
 # ── Chat bubble ──────────────────────────────────────────────────
@@ -129,7 +138,7 @@ class SessionItem(Static):
 
     def render(self) -> str:
         marker = "▸ " if self._is_active else "  "
-        title = self._session.title[:30]
+        title = _escape_markup(self._session.title[:30])
         n = len(self._session.messages)
         return f"{marker}{title} ({n} msgs)"
 
@@ -273,9 +282,10 @@ class AISidebar(Widget):
     # ── Messages ─────────────────────────────────────────────────
 
     class ChatMessageSent(Message):
-        def __init__(self, text: str) -> None:
+        def __init__(self, text: str, raw_text: str = "") -> None:
             super().__init__()
             self.text = text
+            self.raw_text = raw_text
 
     class CancelRequested(Message):
         """Ask the app to cancel the in-flight AI stream."""
@@ -302,6 +312,8 @@ class AISidebar(Widget):
         self._ready_for_questions = False
         self._current_bubble: ChatBubble | None = None
         self._ai_tokens: list[str] = []
+        self._stream_flush_pending = False
+        self._stream_flush_timer: Timer | None = None
         self._session_list_open = False
         self._model_name = "AI"
 
@@ -371,7 +383,7 @@ class AISidebar(Widget):
         expanded = expand_slash_command(text)
         final_text = expanded if expanded else text
 
-        self.post_message(self.ChatMessageSent(final_text))
+        self.post_message(self.ChatMessageSent(final_text, raw_text=text))
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id == "ai-input":
@@ -390,7 +402,7 @@ class AISidebar(Widget):
     # ── Session picker ───────────────────────────────────────────
 
     def update_session_bar(self, session: ChatSession | None) -> None:
-        title = session.title[:25] if session else "No session"
+        title = _escape_markup(session.title[:25]) if session else "No session"
         self.query_one("#session-bar", Label).update(
             f"{title} ▾  [dim][Ctrl+N] new [Ctrl+R] rename [Ctrl+D] delete[/]"
         )
@@ -410,9 +422,6 @@ class AISidebar(Widget):
         self._session_list_open = False
         self.query_one("#session-list", VerticalScroll).display = False
         self.post_message(self.SessionSwitched(event.session_id))
-
-    def on_label_clicked(self, event: Label) -> None:
-        """Toggle session list when the session bar is clicked."""
 
     def on_click(self, event) -> None:
         try:
@@ -434,22 +443,29 @@ class AISidebar(Widget):
         for qp in self.query(QuickPrompt):
             qp.display = False
 
+    def _cancel_stream_flush_timer(self) -> None:
+        if self._stream_flush_timer is not None:
+            self._stream_flush_timer.stop()
+            self._stream_flush_timer = None
+        self._stream_flush_pending = False
+
     def append_user_message(self, text: str) -> None:
         self._hide_empty_and_prompts()
         scroll = self.query_one("#chat-scroll", VerticalScroll)
         bubble = ChatBubble(classes="user-msg")
-        bubble.update(f"[bold cyan]You[/]\n{text}")
+        bubble.update(f"[bold cyan]You[/]\n{_escape_markup(text)}")
         scroll.mount(bubble)
         scroll.scroll_end(animate=False)
 
     def begin_ai_response(self, model_name: str = "AI") -> None:
+        self._cancel_stream_flush_timer()
         self._streaming = True
         self._model_name = model_name
         self._hide_empty_and_prompts()
         self._ai_tokens.clear()
         scroll = self.query_one("#chat-scroll", VerticalScroll)
         bubble = ChatBubble(classes="ai-msg")
-        bubble.update(f"[bold green]{model_name}[/]\n▍")
+        bubble.update(f"[bold green]{_escape_markup(model_name)}[/]\n▍")
         scroll.mount(bubble)
         self._current_bubble = bubble
         scroll.scroll_end(animate=False)
@@ -459,15 +475,25 @@ class AISidebar(Widget):
 
     def append_ai_token(self, token: str) -> None:
         self._ai_tokens.append(token)
-        if self._current_bubble:
-            text = "".join(self._ai_tokens)
-            self._current_bubble.update(f"[bold green]{self._model_name}[/]\n{text}▍")
-            self.query_one("#chat-scroll", VerticalScroll).scroll_end(
-                animate=False
+        if self._current_bubble and not self._stream_flush_pending:
+            self._stream_flush_pending = True
+            self._stream_flush_timer = self.set_timer(
+                0.04, self._flush_stream_tokens
             )
+
+    def _flush_stream_tokens(self) -> None:
+        self._stream_flush_pending = False
+        self._stream_flush_timer = None
+        if not self._streaming or not self._current_bubble:
+            return
+        text = _escape_markup("".join(self._ai_tokens))
+        model = _escape_markup(self._model_name)
+        self._current_bubble.update(f"[bold green]{model}[/]\n{text}▍")
+        self.query_one("#chat-scroll", VerticalScroll).scroll_end(animate=False)
 
     def end_ai_response(self) -> None:
         self._streaming = False
+        self._cancel_stream_flush_timer()
         text = "".join(self._ai_tokens)
         scroll = self.query_one("#chat-scroll", VerticalScroll)
         if self._current_bubble:
@@ -482,10 +508,12 @@ class AISidebar(Widget):
     def end_ai_response_cancelled(self) -> None:
         """Finalize a partial response after cancellation."""
         self._streaming = False
-        text = "".join(self._ai_tokens)
+        self._cancel_stream_flush_timer()
+        text = _escape_markup("".join(self._ai_tokens))
+        model = _escape_markup(self._model_name)
         if self._current_bubble:
             self._current_bubble.update(
-                f"[bold green]{self._model_name}[/]\n{text}\n[dim italic]\\[Cancelled][/]"
+                f"[bold green]{model}[/]\n{text}\n[dim italic]\\[Cancelled][/]"
             )
         self._current_bubble = None
         self._ai_tokens.clear()
@@ -493,6 +521,7 @@ class AISidebar(Widget):
 
     def show_error(self, error: str) -> None:
         self._streaming = False
+        self._cancel_stream_flush_timer()
         self._hide_empty_and_prompts()
         if self._current_bubble:
             self._current_bubble.remove()
@@ -500,7 +529,7 @@ class AISidebar(Widget):
         self._ai_tokens.clear()
         scroll = self.query_one("#chat-scroll", VerticalScroll)
         bubble = ChatBubble(classes="error-msg")
-        bubble.update(f"[bold red]Error[/]\n{error}")
+        bubble.update(f"[bold red]Error[/]\n{_escape_markup(error)}")
         scroll.mount(bubble)
         scroll.scroll_end(animate=False)
         self.query_one("#status-line", Label).update("")
@@ -530,7 +559,7 @@ class AISidebar(Widget):
         for msg in session.messages:
             if msg.role == "user":
                 bubble = ChatBubble(classes="user-msg")
-                bubble.update(f"[bold cyan]You[/]\n{msg.content}")
+                bubble.update(f"[bold cyan]You[/]\n{_escape_markup(msg.content)}")
                 scroll.mount(bubble)
             elif msg.role == "assistant":
                 md_bubble = AiMarkdownBubble(msg.content)
@@ -581,17 +610,28 @@ class AISidebar(Widget):
 
     # ── RAG status ────────────────────────────────────────────────
 
-    def update_rag_status(self, text: str, ready: bool = False) -> None:
+    def update_rag_status(
+        self,
+        text: str,
+        ready: bool = False,
+        allow_questions: bool | None = None,
+    ) -> None:
+        can_ask = ready if allow_questions is None else allow_questions
         label = self.query_one("#rag-status", Label)
         label.update(text)
-        self._ready_for_questions = ready
+        self._ready_for_questions = can_ask
         input_widget = self.query_one("#ai-input", Input)
-        input_widget.disabled = not ready
-        input_widget.placeholder = (
-            "Ask about the book... (/ for commands)"
-            if ready
-            else "Wait for indexing to finish before asking questions"
-        )
+        input_widget.disabled = not can_ask
+        if not can_ask:
+            input_widget.placeholder = (
+                "Wait for indexing to finish before asking questions"
+            )
+        elif ready:
+            input_widget.placeholder = "Ask about the book... (/ for commands)"
+        else:
+            input_widget.placeholder = (
+                "Ask about the current page... (/ for commands)"
+            )
         if ready:
             label.add_class("ready")
         else:
@@ -614,7 +654,7 @@ class AISidebar(Widget):
     ) -> None:
         parts = [f"p.{page + 1}"]
         if section:
-            parts.append(section[:20])
+            parts.append(_escape_markup(section[:20]))
         if compressed:
             parts.append("compressed")
         self.query_one("#status-line", Label).update(
