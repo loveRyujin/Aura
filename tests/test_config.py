@@ -205,3 +205,31 @@ model = "nomic-embed-text"
             assert config.embedding.dimension == 768
 
             os.unlink(f.name)
+
+    def test_load_anthropic_ai_falls_back_to_openai_embedding(self):
+        with tempfile.NamedTemporaryFile(
+            mode="wb", suffix=".toml", delete=False
+        ) as f:
+            f.write(b'[ai]\nprovider = "anthropic"\n')
+            f.flush()
+
+            config = AppConfig.load(path=Path(f.name))
+            assert config.ai.provider == "anthropic"
+            assert config.embedding.provider == "openai"
+            assert config.embedding.model == "text-embedding-3-small"
+
+            os.unlink(f.name)
+
+    def test_load_ollama_ai_inherits_ollama_embedding(self):
+        with tempfile.NamedTemporaryFile(
+            mode="wb", suffix=".toml", delete=False
+        ) as f:
+            f.write(b'[ai]\nprovider = "ollama"\n')
+            f.flush()
+
+            config = AppConfig.load(path=Path(f.name))
+            assert config.ai.provider == "ollama"
+            assert config.embedding.provider == "ollama"
+            assert config.embedding.model == "nomic-embed-text"
+
+            os.unlink(f.name)

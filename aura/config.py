@@ -108,8 +108,13 @@ class AppConfig:
             max_tokens=ai_data.get("max_tokens", AIConfig.max_tokens),
         )
 
+        default_emb_provider = (
+            provider
+            if provider in EMBEDDING_PROVIDER_DEFAULTS
+            else EmbeddingConfig.provider
+        )
         emb_data = data.get("embedding", {})
-        emb_provider = emb_data.get("provider", provider)
+        emb_provider = emb_data.get("provider", default_emb_provider)
         emb_defaults = EMBEDDING_PROVIDER_DEFAULTS.get(emb_provider, {})
         embedding = EmbeddingConfig(
             provider=emb_provider,

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import os
+import threading
 from dataclasses import dataclass
 from collections.abc import Callable
 from pathlib import Path
 
-from aura.chunker import Chunk, chunk_document
+from aura.chunker import chunk_document
 from aura.config import EmbeddingConfig
 from aura.embedding import EmbeddingService
 from aura.pdf_engine import PDFEngine
@@ -41,31 +44,58 @@ class RAGService:
         self._config = config
         self._embedder = EmbeddingService(config)
         self._stores: dict[str, VectorStore] = {}
+        self._stores_lock = threading.Lock()
+
+    @staticmethod
+    def _normalize_path(book_path: str) -> str:
+        return os.path.abspath(os.path.expanduser(book_path))
+
+    def _expected_metadata(self) -> dict[str, str]:
+        return {
+            "embedding_model": self._config.resolved_model,
+            "embedding_dimension": str(self._config.dimension),
+            "chunk_size": str(self._config.chunk_size),
+            "chunk_overlap": str(self._config.chunk_overlap),
+        }
 
     def _db_path(self, book_path: str) -> Path:
-        h = hashlib.sha256(book_path.encode()).hexdigest()[:16]
+        normalized = self._normalize_path(book_path)
+        h = hashlib.sha256(normalized.encode()).hexdigest()[:16]
         return _INDEX_DIR / f"{h}.db"
 
     def _get_store(self, book_path: str) -> VectorStore:
-        if book_path not in self._stores:
-            self._stores[book_path] = VectorStore(
-                self._db_path(book_path), self._config.dimension
-            )
-        return self._stores[book_path]
+        normalized = self._normalize_path(book_path)
+        with self._stores_lock:
+            if normalized not in self._stores:
+                self._stores[normalized] = VectorStore(
+                    self._db_path(normalized), self._config.dimension
+                )
+            return self._stores[normalized]
 
     @staticmethod
-    def _file_mtime(book_path: str) -> str:
-        return str(Path(book_path).stat().st_mtime_ns)
+    def _file_mtime(book_path: str) -> str | None:
+        try:
+            return str(Path(book_path).stat().st_mtime_ns)
+        except OSError:
+            return None
 
     def get_index_status(self, book_path: str) -> IndexStatus:
-        store = self._get_store(book_path)
+        normalized = self._normalize_path(book_path)
+        store = self._get_store(normalized)
         if not store.is_indexed():
             return IndexStatus(exists=False, ready=False, stale=False)
 
         stored_mtime = store.get_metadata("file_mtime")
         chunk_count = int(store.get_metadata("chunk_count") or "0")
-        current_mtime = self._file_mtime(book_path)
-        stale = stored_mtime is not None and stored_mtime != current_mtime
+        current_mtime = self._file_mtime(normalized)
+        mtime_stale = (
+            current_mtime is not None and stored_mtime != current_mtime
+        )
+        config_stale = any(
+            store.get_metadata(key) != value
+            for key, value in self._expected_metadata().items()
+        )
+        stale = mtime_stale or config_stale
         return IndexStatus(
             exists=True,
             ready=not stale,
@@ -78,7 +108,7 @@ class RAGService:
 
     async def has_index_async(self, book_path: str) -> bool:
         """Thread-safe async version of has_index."""
-        return self.has_index(book_path)
+        return await asyncio.to_thread(self.has_index, book_path)
 
     async def build_index(
         self,
@@ -90,17 +120,19 @@ class RAGService:
 
         Returns the total number of chunks indexed.
         """
-        store = self._get_store(book_path)
-        status = self.get_index_status(book_path)
+        normalized = self._normalize_path(book_path)
+        store = self._get_store(normalized)
+        status = await asyncio.to_thread(self.get_index_status, normalized)
         if status.ready:
             return 0
         if status.stale:
-            store.clear()
+            await asyncio.to_thread(store.clear)
 
-        chunks = chunk_document(
+        chunks = await asyncio.to_thread(
+            chunk_document,
             engine,
-            chunk_size=self._config.chunk_size,
-            chunk_overlap=self._config.chunk_overlap,
+            self._config.chunk_size,
+            self._config.chunk_overlap,
         )
         if not chunks:
             return 0
@@ -116,9 +148,16 @@ class RAGService:
             if on_progress:
                 on_progress(min(start + _EMBED_BATCH, total), total)
 
-        store.add_chunks(chunks, all_embeddings)
-        store.set_metadata("file_mtime", self._file_mtime(book_path))
-        store.set_metadata("chunk_count", str(total))
+        def _write_index() -> None:
+            store.add_chunks(chunks, all_embeddings)
+            mtime = self._file_mtime(normalized)
+            if mtime is not None:
+                store.set_metadata("file_mtime", mtime)
+            store.set_metadata("chunk_count", str(total))
+            for key, value in self._expected_metadata().items():
+                store.set_metadata(key, value)
+
+        await asyncio.to_thread(_write_index)
         return total
 
     async def retrieve(
@@ -128,14 +167,17 @@ class RAGService:
         top_k: int | None = None,
     ) -> list[RetrievedChunk]:
         """Embed the query and return the most relevant chunks."""
-        store = self._get_store(book_path)
-        is_indexed = store.is_indexed()
+        normalized = self._normalize_path(book_path)
+        store = self._get_store(normalized)
+        is_indexed = await asyncio.to_thread(store.is_indexed)
         if not is_indexed:
             return []
 
         k = top_k or self._config.top_k
         query_emb = await self._embedder.embed_query(query)
-        results: list[SearchResult] = store.search(query_emb, k)
+        results: list[SearchResult] = await asyncio.to_thread(
+            store.search, query_emb, k
+        )
         return [
             RetrievedChunk(
                 text=r.text,
@@ -161,6 +203,7 @@ class RAGService:
         return "\n\n".join(parts)
 
     def close(self) -> None:
-        for store in self._stores.values():
-            store.close()
-        self._stores.clear()
+        with self._stores_lock:
+            for store in self._stores.values():
+                store.close()
+            self._stores.clear()

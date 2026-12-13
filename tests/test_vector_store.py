@@ -1,6 +1,7 @@
 """Tests for vector_store.py - SQLite vector storage."""
 
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -190,4 +191,49 @@ class TestVectorStore:
             store.clear()
 
             assert store.get_metadata("file_mtime") is None
+            store.close()
+
+    def test_clear_recreates_vec_table_on_dimension_change(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "test.db"
+
+            store_3d = VectorStore(db_path, dimension=3)
+            store_3d.add_chunks(
+                [Chunk(text="old", page_num=0, section="S1", chunk_index=0)],
+                [[1.0, 0.0, 0.0]],
+            )
+            store_3d.close()
+
+            store_4d = VectorStore(db_path, dimension=4)
+            store_4d.clear()
+            store_4d.add_chunks(
+                [Chunk(text="new", page_num=0, section="S2", chunk_index=0)],
+                [[0.0, 1.0, 0.0, 0.0]],
+            )
+
+            results = store_4d.search([0.0, 1.0, 0.0, 0.0], top_k=1)
+            assert len(results) == 1
+            assert results[0].text == "new"
+            store_4d.close()
+
+    def test_concurrent_operations_are_thread_safe(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "test.db"
+            store = VectorStore(db_path, dimension=3)
+            store.add_chunks(
+                [Chunk(text="concurrent", page_num=0, section="S1", chunk_index=0)],
+                [[1.0, 0.0, 0.0]],
+            )
+
+            def _worker(idx: int) -> tuple[bool, str | None, int]:
+                store.set_metadata("worker", str(idx))
+                indexed = store.is_indexed()
+                val = store.get_metadata("worker")
+                hits = store.search([1.0, 0.0, 0.0], top_k=1)
+                return indexed, val, len(hits)
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                outcomes = list(pool.map(_worker, range(12)))
+
+            assert all(indexed and val is not None and count == 1 for indexed, val, count in outcomes)
             store.close()
