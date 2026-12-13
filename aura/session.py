@@ -1,4 +1,4 @@
-"""Multi-session chat management with JSON persistence."""
+"""Multi-session chat management with SQLite or JSON persistence."""
 
 from __future__ import annotations
 
@@ -10,6 +10,12 @@ import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import sqlite3
+
+    from aura.storage import AuraDatabase
 
 
 def _normalize_path(path: str) -> str:
@@ -45,6 +51,7 @@ def _atomic_write_json(target: Path, data: object) -> None:
 class ChatMessage:
     role: str
     content: str
+    pinned: bool = False
 
 
 @dataclass
@@ -78,11 +85,26 @@ _DEFAULT_DIR = Path.home() / ".config" / "aura" / "sessions"
 
 
 class SessionManager:
-    """CRUD for chat sessions with JSON file persistence."""
+    """CRUD for chat sessions with SQLite or JSON file persistence."""
 
-    def __init__(self, base_dir: Path | None = None) -> None:
-        self._base_dir = base_dir or _DEFAULT_DIR
-        self._base_dir.mkdir(parents=True, exist_ok=True)
+    def __init__(
+        self,
+        base_dir: Path | None = None,
+        *,
+        db: AuraDatabase | None = None,
+    ) -> None:
+        self._db: AuraDatabase | None = None
+        if db is not None:
+            self._db = db
+            self._base_dir = db.db_path
+        elif base_dir is not None and base_dir.suffix.lower() == ".db":
+            from aura.storage import AuraDatabase as _AuraDatabase
+
+            self._db = _AuraDatabase(base_dir, auto_migrate_legacy=False)
+            self._base_dir = base_dir
+        else:
+            self._base_dir = base_dir or _DEFAULT_DIR
+            self._base_dir.mkdir(parents=True, exist_ok=True)
         self._active: ChatSession | None = None
 
     @property
@@ -109,8 +131,58 @@ class SessionManager:
         self.save_session(session)
         return session
 
+    def _load_messages_sql(
+        self, conn: sqlite3.Connection, session_id: str
+    ) -> list[ChatMessage]:
+        rows = conn.execute(
+            "SELECT role, content, pinned FROM session_messages "
+            "WHERE session_id = ? ORDER BY position ASC, id ASC",
+            (session_id,),
+        ).fetchall()
+        return [
+            ChatMessage(
+                role=str(r["role"]),
+                content=str(r["content"]),
+                pinned=bool(r["pinned"]),
+            )
+            for r in rows
+        ]
+
+    def _row_to_session(
+        self, conn: sqlite3.Connection, row: sqlite3.Row
+    ) -> ChatSession:
+        sid = str(row["id"])
+        return ChatSession(
+            id=sid,
+            title=str(row["title"]),
+            book_path=str(row["book_path"]),
+            messages=self._load_messages_sql(conn, sid),
+            compressed_summary=str(row["compressed_summary"]),
+            current_page=int(row["current_page"]),
+            created_at=str(row["created_at"]),
+            updated_at=str(row["updated_at"]),
+        )
+
     def list_sessions(self, book_path: str | None = None) -> list[ChatSession]:
         target = _normalize_path(book_path) if book_path is not None else None
+        if self._db is not None:
+            with self._db.lock:
+                conn = self._db.connection()
+                if target is None:
+                    rows = conn.execute(
+                        "SELECT id, title, book_path, compressed_summary, current_page, "
+                        "created_at, updated_at FROM sessions "
+                        "ORDER BY updated_at DESC, rowid DESC"
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT id, title, book_path, compressed_summary, current_page, "
+                        "created_at, updated_at FROM sessions WHERE book_path = ? "
+                        "ORDER BY updated_at DESC, rowid DESC",
+                        (target,),
+                    ).fetchall()
+                return [self._row_to_session(conn, row) for row in rows]
+
         sessions: list[ChatSession] = []
         for fp in sorted(self._base_dir.glob("*.json"), reverse=True):
             try:
@@ -123,6 +195,16 @@ class SessionManager:
         return sessions
 
     def get_session(self, session_id: str) -> ChatSession | None:
+        if self._db is not None:
+            with self._db.lock:
+                conn = self._db.connection()
+                row = conn.execute(
+                    "SELECT id, title, book_path, compressed_summary, current_page, "
+                    "created_at, updated_at FROM sessions WHERE id = ?",
+                    (session_id,),
+                ).fetchone()
+                return self._row_to_session(conn, row) if row is not None else None
+
         for fp in self._base_dir.glob(f"*_{session_id}.json"):
             try:
                 return self._load_file(fp)
@@ -131,8 +213,14 @@ class SessionManager:
         return None
 
     def delete_session(self, session_id: str) -> None:
-        for fp in self._base_dir.glob(f"*_{session_id}.json"):
-            fp.unlink(missing_ok=True)
+        if self._db is not None:
+            with self._db.lock:
+                conn = self._db.connection()
+                conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+                conn.commit()
+        else:
+            for fp in self._base_dir.glob(f"*_{session_id}.json"):
+                fp.unlink(missing_ok=True)
         if self._active and self._active.id == session_id:
             self._active = None
 
@@ -154,9 +242,67 @@ class SessionManager:
             return
         session.book_path = _normalize_path(session.book_path)
         session.touch()
+
+        if self._db is not None:
+            with self._db.lock:
+                conn = self._db.connection()
+                conn.execute(
+                    "INSERT INTO sessions "
+                    "(id, title, book_path, compressed_summary, current_page, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?) "
+                    "ON CONFLICT(id) DO UPDATE SET "
+                    "title = excluded.title, "
+                    "book_path = excluded.book_path, "
+                    "compressed_summary = excluded.compressed_summary, "
+                    "current_page = excluded.current_page, "
+                    "updated_at = excluded.updated_at",
+                    (
+                        session.id,
+                        session.title,
+                        session.book_path,
+                        session.compressed_summary,
+                        session.current_page,
+                        session.created_at,
+                        session.updated_at,
+                    ),
+                )
+                conn.execute(
+                    "DELETE FROM session_messages WHERE session_id = ?",
+                    (session.id,),
+                )
+                if session.messages:
+                    conn.executemany(
+                        "INSERT INTO session_messages "
+                        "(session_id, position, role, content, pinned) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        [
+                            (
+                                session.id,
+                                idx,
+                                msg.role,
+                                msg.content,
+                                1 if msg.pinned else 0,
+                            )
+                            for idx, msg in enumerate(session.messages)
+                        ],
+                    )
+                conn.commit()
+            return
+
         h = _book_hash(session.book_path) if session.book_path else "global"
         fp = self._base_dir / f"{h}_{session.id}.json"
         _atomic_write_json(fp, asdict(session))
+
+    def toggle_message_pin(
+        self, session: ChatSession, message_index: int
+    ) -> bool | None:
+        """Toggle the pinned flag on ``session.messages[message_index]`` and persist."""
+        if message_index < 0 or message_index >= len(session.messages):
+            return None
+        msg = session.messages[message_index]
+        msg.pinned = not msg.pinned
+        self.save_session(session)
+        return msg.pinned
 
     def get_or_create_for_book(self, book_path: str) -> ChatSession:
         """Resume the most recent session for *book_path*, or create one."""

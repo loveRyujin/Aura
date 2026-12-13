@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import os
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -13,10 +12,11 @@ from pathlib import Path
 from aura.chunker import chunk_document
 from aura.config import EmbeddingConfig
 from aura.embedding import EmbeddingService
+from aura.paths import get_index_dir, normalize_path
 from aura.pdf_engine import PDFEngine
 from aura.vector_store import SearchResult, VectorStore
 
-_INDEX_DIR = Path.home() / ".config" / "aura" / "indexes"
+_INDEX_DIR = get_index_dir()
 
 _EMBED_BATCH = 50
 
@@ -48,7 +48,7 @@ class RAGService:
 
     @staticmethod
     def _normalize_path(book_path: str) -> str:
-        return os.path.abspath(os.path.expanduser(book_path))
+        return normalize_path(book_path)
 
     def _expected_metadata(self) -> dict[str, str]:
         return {

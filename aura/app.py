@@ -6,12 +6,15 @@ import asyncio
 import os
 import re
 import threading
+from collections.abc import Callable, Coroutine
 from functools import partial
 from pathlib import Path
+from typing import Any, cast
 
 from rich.markup import escape as escape_markup
 from textual.app import App, ComposeResult
 from textual.binding import Binding
+from textual.theme import Theme
 from textual.timer import Timer
 from textual.widgets import Footer, Header, Input, ListView, TextArea, Tree
 from textual.worker import Worker
@@ -22,19 +25,24 @@ from aura.ai_service import (
     encode_pil_image_data_url,
     parse_slash_command,
 )
-from aura.bookmarks import BookmarkManager
+from aura.bookmarks import Bookmark, BookmarkManager
 from aura.config import AppConfig
+from aura.exporter import default_export_path, export_book_notes, extract_qa_pairs
 from aura.pdf_engine import PDFEngine
 from aura.rag import RAGService, RetrievedChunk
 from aura.recent_files import RecentFileManager
-from aura.session import SessionManager
+from aura.session import ChatSession, SessionManager
+from aura.storage import AuraDatabase
 from aura.widgets.ai_sidebar import AISidebar
 from aura.widgets.file_dialog import FileDialog
 from aura.widgets.modals import (
     BookmarkAction,
+    BookmarkEditResult,
     BookmarksScreen,
     ConfirmDeleteScreen,
     EditBookmarkScreen,
+    ExportNotesResult,
+    ExportNotesScreen,
     GoToPageScreen,
     ModelConfigResult,
     ModelConfigScreen,
@@ -66,33 +74,34 @@ class AuraApp(App):
     CSS_PATH = "styles/app.tcss"
 
     BINDINGS = [
-        Binding("q", "quit", "Quit"),
-        Binding("o", "open_file", "Open"),
-        Binding("t", "toggle_toc", "TOC"),
-        Binding("a", "toggle_ai", "AI"),
-        Binding("v", "toggle_view", "View"),
-        Binding("c", "toggle_scroll", "Scroll"),
-        Binding("slash", "search", "Search"),
-        Binding("g", "g_prefix", "Go to"),
-        Binding("G", "last_page", "Last Page", show=False),
-        Binding("m", "toggle_bookmark", "Bookmark"),
-        Binding("M", "edit_bookmark", "Edit Bookmark"),
-        Binding("B", "show_bookmarks", "Bookmarks"),
-        Binding("right,l", "next_page", "Next"),
-        Binding("left,h,b", "prev_page", "Prev"),
-        Binding("n", "next_match_or_page", "Next", show=False),
-        Binding("N", "prev_match", "Prev Match", show=False),
-        Binding("escape", "clear_search", "Clear Search", show=False),
-        Binding("j", "scroll_down", "Down", show=False),
-        Binding("k", "scroll_up", "Up", show=False),
-        Binding("ctrl+d", "half_page_down", "Half Down", show=False),
-        Binding("ctrl+u", "half_page_up", "Half Up", show=False),
-        Binding("ctrl+o", "jump_back", "Back", show=False),
-        Binding("ctrl+i", "jump_forward", "Forward", show=False),
-        Binding("plus,equals_sign", "zoom_in", "Zoom+", show=False),
-        Binding("minus", "zoom_out", "Zoom-", show=False),
-        Binding("0", "zoom_reset", "Zoom 100%", show=False),
-        Binding("f", "toggle_fit_mode", "Fit W/H", show=False),
+        Binding("q", "quit", "Quit", id="quit"),
+        Binding("o", "open_file", "Open", id="open_file"),
+        Binding("t", "toggle_toc", "TOC", id="toggle_toc"),
+        Binding("a", "toggle_ai", "AI", id="toggle_ai"),
+        Binding("v", "toggle_view", "View", id="toggle_view"),
+        Binding("c", "toggle_scroll", "Scroll", id="toggle_scroll"),
+        Binding("slash", "search", "Search", id="search"),
+        Binding("g", "g_prefix", "Go to", id="g_prefix"),
+        Binding("G", "last_page", "Last Page", show=False, id="last_page"),
+        Binding("m", "toggle_bookmark", "Bookmark", id="toggle_bookmark"),
+        Binding("M", "edit_bookmark", "Edit Note", id="edit_bookmark"),
+        Binding("B", "show_bookmarks", "Bookmarks", id="show_bookmarks"),
+        Binding("E", "export_notes", "Export", id="export_notes"),
+        Binding("right,l", "next_page", "Next", id="next_page"),
+        Binding("left,h,b", "prev_page", "Prev", id="prev_page"),
+        Binding("n", "next_match_or_page", "Next", show=False, id="next_match_or_page"),
+        Binding("N", "prev_match", "Prev Match", show=False, id="prev_match"),
+        Binding("escape", "clear_search", "Clear Search", show=False, id="clear_search"),
+        Binding("j", "scroll_down", "Down", show=False, id="scroll_down"),
+        Binding("k", "scroll_up", "Up", show=False, id="scroll_up"),
+        Binding("ctrl+d", "half_page_down", "Half Down", show=False, id="half_page_down"),
+        Binding("ctrl+u", "half_page_up", "Half Up", show=False, id="half_page_up"),
+        Binding("ctrl+o", "jump_back", "Back", show=False, id="jump_back"),
+        Binding("ctrl+i", "jump_forward", "Forward", show=False, id="jump_forward"),
+        Binding("plus,equals_sign", "zoom_in", "Zoom+", show=False, id="zoom_in"),
+        Binding("minus", "zoom_out", "Zoom-", show=False, id="zoom_out"),
+        Binding("0", "zoom_reset", "Zoom 100%", show=False, id="zoom_reset"),
+        Binding("f", "toggle_fit_mode", "Fit W/H", show=False, id="toggle_fit_mode"),
     ]
 
     def __init__(self, file_path: Path | None = None, config: AppConfig | None = None):
@@ -104,10 +113,11 @@ class AuraApp(App):
             self.config.apply_env_provider_fallback()
         self._setup_wizard_shown = False
         self._ai_service = AIService(self.config.ai)
-        self._bookmarks = BookmarkManager()
+        self._db = AuraDatabase()
+        self._bookmarks = BookmarkManager(db=self._db)
         self._rag_service = RAGService(self.config.embedding)
-        self._recent_files = RecentFileManager()
-        self._session_mgr = SessionManager()
+        self._recent_files = RecentFileManager(db=self._db)
+        self._session_mgr = SessionManager(db=self._db)
         self._ai_worker: Worker | None = None
         self._rag_worker: Worker | None = None
         self._open_worker: Worker | None = None
@@ -132,7 +142,53 @@ class AuraApp(App):
         yield AISidebar()
         yield Footer()
 
+    def _apply_ui_config(self) -> None:
+        """Apply custom theme colors, selected theme, and keymap overrides."""
+        theme_color_fields = {
+            "primary",
+            "secondary",
+            "warning",
+            "error",
+            "success",
+            "accent",
+            "foreground",
+            "background",
+            "surface",
+            "panel",
+            "boost",
+        }
+        colors = self.config.ui.colors
+        target_theme = self.config.ui.theme
+        if colors:
+            theme_kwargs: dict[str, Any] = {
+                k: v for k, v in colors.items() if k in theme_color_fields
+            }
+            if theme_kwargs:
+                primary = str(theme_kwargs.pop("primary", "#0178D4"))
+                dark = colors.get("dark", "true").lower() != "false"
+                self.register_theme(
+                    Theme(name="custom", primary=primary, dark=dark, **theme_kwargs)
+                )
+                if target_theme == "textual-dark":
+                    target_theme = "custom"
+
+        if target_theme in self.available_themes:
+            self.theme = target_theme
+
+        if self.config.ui.keybindings:
+            valid_ids = {
+                b.id for b in self.BINDINGS if isinstance(b, Binding) and b.id
+            }
+            keymap = {
+                action_id: keys
+                for action_id, keys in self.config.ui.keybindings.items()
+                if action_id in valid_ids and keys
+            }
+            if keymap:
+                self.set_keymap(keymap)
+
     def on_mount(self) -> None:
+        self._apply_ui_config()
         self.query_one(TOCPanel).add_class("hidden")
         sidebar = self.query_one(AISidebar)
         sidebar.add_class("hidden")
@@ -154,6 +210,7 @@ class AuraApp(App):
             if worker and worker.is_running:
                 worker.cancel()
         self._rag_service.close()
+        self._db.close()
         try:
             viewer = self.query_one(PDFViewer)
             if viewer.engine:
@@ -494,7 +551,21 @@ class AuraApp(App):
         except Exception as exc:
             sidebar.show_error(str(exc))
         else:
-            sidebar.end_ai_response(sources=sources)
+            session = self._session_mgr.active_session
+            msg_idx: int | None = None
+            msg_pinned = False
+            if (
+                session
+                and session.messages
+                and session.messages[-1].role == "assistant"
+            ):
+                msg_idx = len(session.messages) - 1
+                msg_pinned = session.messages[-1].pinned
+            sidebar.end_ai_response(
+                sources=sources,
+                message_index=msg_idx,
+                pinned=msg_pinned,
+            )
 
         session = self._session_mgr.active_session
         if session:
@@ -509,16 +580,33 @@ class AuraApp(App):
                 token_usage=self._ai_service.session_usage,
             )
 
-        self.run_worker(
-            partial(self._maybe_compress_session),
+        self._start_worker(
+            self._maybe_compress_session,
             exclusive=False,
             group="ai-compress",
+        )
+
+    def _start_worker(
+        self,
+        work: Callable[[], Coroutine[Any, Any, None]] | partial[Any],
+        *,
+        exclusive: bool = False,
+        group: str = "default",
+    ) -> Worker[Any]:
+        return self.run_worker(
+            cast(Any, work),
+            exclusive=exclusive,
+            group=group,
         )
 
     async def _maybe_compress_session(self) -> None:
         session = self._session_mgr.active_session
         compressed = await self._ai_service.maybe_compress()
-        if compressed and session is self._session_mgr.active_session:
+        if (
+            compressed
+            and session is not None
+            and session is self._session_mgr.active_session
+        ):
             self._session_mgr.save_session(session)
             viewer = self.query_one(PDFViewer)
             if viewer.engine:
@@ -551,6 +639,35 @@ class AuraApp(App):
             ModelConfigScreen(self.config.ai, is_first_run=False),
             callback=self._on_model_configured,
         )
+
+    def on_aisidebar_theme_switch_requested(
+        self, event: AISidebar.ThemeSwitchRequested
+    ) -> None:
+        name = event.theme_name.strip()
+        themes = sorted(self.available_themes.keys())
+        if not name or name == "list":
+            self.notify(f"Themes: {', '.join(themes)}", severity="information")
+            return
+        if name not in self.available_themes:
+            self.notify(
+                f"Unknown theme '{_escape_markup(name)}'. Use /theme list.",
+                severity="warning",
+            )
+            return
+        self.theme = name
+        self.config.ui.theme = name
+        self.notify(f"Switched theme to {name}.", severity="information")
+
+    def on_aisidebar_message_pin_toggled(
+        self, event: AISidebar.MessagePinToggled
+    ) -> None:
+        session = self._session_mgr.active_session
+        if not session:
+            return
+        pinned = self._session_mgr.toggle_message_pin(session, event.message_index)
+        if pinned is not None:
+            label = "Pinned" if pinned else "Unpinned"
+            self.notify(f"{label} Q&A for Markdown export.", severity="information")
 
     def _on_model_configured(self, result: ModelConfigResult | None) -> None:
         if not result:
@@ -645,7 +762,7 @@ class AuraApp(App):
             callback=self._on_session_deleted,
         )
 
-    def _on_session_deleted(self, confirmed: bool) -> None:
+    def _on_session_deleted(self, confirmed: bool | None) -> None:
         if not confirmed:
             return
         session = self._session_mgr.active_session
@@ -790,16 +907,20 @@ class AuraApp(App):
         self, event: SearchDialog.SearchRequested
     ) -> None:
         viewer = self.query_one(PDFViewer)
-        if not viewer.engine:
+        engine = viewer.engine
+        if not engine:
             return
-        self.run_worker(
-            partial(
-                self._run_search,
-                viewer.engine,
+
+        async def _run() -> None:
+            await self._run_search(
+                engine,
                 event.query,
                 case_sensitive=event.case_sensitive,
                 regex=event.regex,
-            ),
+            )
+
+        self._start_worker(
+            _run,
             exclusive=True,
             group="pdf-search",
         )
@@ -1002,24 +1123,27 @@ class AuraApp(App):
     def action_edit_bookmark(self) -> None:
         viewer = self.query_one(PDFViewer)
         if not viewer.engine:
-            self.notify("No PDF loaded.", severity="warning")
+            self.notify("No document loaded.", severity="warning")
             return
 
-        bookmark = self._bookmarks.get_bookmark(
-            str(viewer.engine.path),
-            viewer.current_page,
+        book_path = str(viewer.engine.path)
+        page = viewer.current_page
+        bookmark = self._bookmarks.get_bookmark(book_path, page)
+        initial_title = (
+            bookmark.title
+            if bookmark
+            else self._default_bookmark_title(viewer.engine, page)
         )
-        if not bookmark:
-            self.notify("No bookmark on the current page.", severity="warning")
-            return
+        initial_note = bookmark.note if bookmark else ""
+        initial_excerpt = bookmark.excerpt if bookmark else ""
 
         self.push_screen(
-            EditBookmarkScreen(bookmark.title),
-            callback=lambda title: self._on_bookmark_title_edited(
-                str(viewer.engine.path),
-                viewer.current_page,
-                title,
+            EditBookmarkScreen(
+                initial_title,
+                note=initial_note,
+                excerpt=initial_excerpt,
             ),
+            callback=lambda res: self._on_bookmark_edited(book_path, page, res),
         )
 
     def action_show_bookmarks(self) -> None:
@@ -1033,6 +1157,58 @@ class AuraApp(App):
             callback=self._on_bookmark_selected,
         )
 
+    def action_export_notes(self) -> None:
+        viewer = self.query_one(PDFViewer)
+        if not viewer.engine:
+            self.notify("No document loaded.", severity="warning")
+            return
+        book_path = str(viewer.engine.path)
+        bookmarks = self._bookmarks.list_bookmarks(book_path)
+        sessions = self._session_mgr.list_sessions(book_path)
+        pinned_qa = len(extract_qa_pairs(sessions, only_pinned=True))
+        total_qa = len(extract_qa_pairs(sessions, only_pinned=False))
+        default_out = str(default_export_path(book_path))
+        title = viewer.engine.path.stem
+        self.push_screen(
+            ExportNotesScreen(default_out, len(bookmarks), pinned_qa, total_qa),
+            callback=lambda res: self._on_export_notes(
+                title=title,
+                book_path=book_path,
+                bookmarks=bookmarks,
+                sessions=sessions,
+                result=res,
+            ),
+        )
+
+    def _on_export_notes(
+        self,
+        *,
+        title: str,
+        book_path: str,
+        bookmarks: list[Bookmark],
+        sessions: list[ChatSession],
+        result: ExportNotesResult | None,
+    ) -> None:
+        if not result:
+            return
+        try:
+            written = export_book_notes(
+                Path(result.output_path),
+                title=title,
+                book_path=book_path,
+                bookmarks=bookmarks,
+                sessions=sessions,
+                include_bookmarks=result.include_bookmarks,
+                only_pinned_qa=result.only_pinned_qa,
+            )
+        except OSError as exc:
+            self.notify(f"Export failed: {exc}", severity="error")
+            return
+        self.notify(
+            f"Exported notes to {_escape_markup(str(written))}.",
+            severity="information",
+        )
+
     def _on_bookmark_selected(self, result) -> None:
         if result is None:
             return
@@ -1041,7 +1217,9 @@ class AuraApp(App):
             if not viewer.engine:
                 return
             book_path = str(viewer.engine.path)
-            if result.action == "delete":
+            if result.action == "export":
+                self.action_export_notes()
+            elif result.action == "delete":
                 removed = self._bookmarks.remove_bookmark(book_path, result.page)
                 if removed:
                     self._update_bookmark_indicator()
@@ -1053,32 +1231,42 @@ class AuraApp(App):
                 bookmark = self._bookmarks.get_bookmark(book_path, result.page)
                 if bookmark:
                     self.push_screen(
-                        EditBookmarkScreen(bookmark.title),
-                        callback=lambda title: self._on_bookmark_title_edited(
+                        EditBookmarkScreen(
+                            bookmark.title,
+                            note=bookmark.note,
+                            excerpt=bookmark.excerpt,
+                        ),
+                        callback=lambda res: self._on_bookmark_edited(
                             book_path,
                             result.page,
-                            title,
+                            res,
                         ),
                     )
             return
         page = result
         if page is not None:
-            self.query_one(PDFViewer).go_to_page(page)
+            self.query_one(PDFViewer).go_to_page(page, record_history=True)
 
-    def _on_bookmark_title_edited(
+    def _on_bookmark_edited(
         self,
         book_path: str,
         page: int,
-        title: str | None,
+        result: BookmarkEditResult | None,
     ) -> None:
-        if not title:
+        if not result:
             return
-        updated = self._bookmarks.update_bookmark(book_path, page, title)
-        if updated:
-            self.notify(
-                f"Updated bookmark for p.{page + 1}.",
-                severity="information",
-            )
+        self._bookmarks.upsert_note(
+            book_path,
+            page,
+            result.title,
+            result.note,
+            result.excerpt,
+        )
+        self._update_bookmark_indicator()
+        self.notify(
+            f"Saved note for p.{page + 1}.",
+            severity="information",
+        )
 
     def _on_file_selected(self, path: Path | None) -> None:
         if path:

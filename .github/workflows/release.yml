@@ -41,6 +41,9 @@ jobs:
       - name: Lint with ruff
         run: uv run ruff check aura tests
 
+      - name: Type check with mypy
+        run: uv run mypy aura
+
       - name: Run tests
         run: uv run pytest -q
 
@@ -147,9 +150,40 @@ jobs:
         working-directory: release-files
         run: sha256sum * > SHA256SUMS.txt
 
+      - name: Render Homebrew formula
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME:-v0.1.0}"
+          VER="${TAG#v}"
+          LINUX_SHA=$(awk '/linux-x86_64\.tar\.gz$/ {print $1}' release-files/SHA256SUMS.txt)
+          MAC_SHA=$(awk '/macos-arm64\.tar\.gz$/ {print $1}' release-files/SHA256SUMS.txt)
+          sed -e "s|__VERSION__|${VER}|g" \
+              -e "s|__TAG__|${TAG}|g" \
+              -e "s|__MACOS_ARM64_SHA256__|${MAC_SHA:-REPLACE_WITH_SHA256}|g" \
+              -e "s|__LINUX_X86_64_SHA256__|${LINUX_SHA:-REPLACE_WITH_SHA256}|g" \
+              packaging/homebrew/aura.rb > release-files/aura.rb
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           files: release-files/*
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-') }}
+
+  publish-pypi:
+    name: Publish to PyPI
+    needs: [build-dist]
+    if: startsWith(github.ref, 'refs/tags/v') && vars.ENABLE_PYPI_PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+
+    steps:
+      - name: Download Python distribution artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: python-dist
+          path: dist
+
+      - name: Publish package via Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@release/v1

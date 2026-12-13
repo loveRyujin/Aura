@@ -82,13 +82,14 @@ class TestSlashCommands:
             "quiz": True,
             "vision": False,
             "model": False,
+            "theme": False,
         }
         assert set(SLASH_COMMANDS.keys()) == set(expected_page_ctx.keys())
 
         for name, needs_ctx in expected_page_ctx.items():
             raw = (
                 f"/{name} some arg"
-                if name in ("translate", "explain", "vision")
+                if name in ("translate", "explain", "vision", "theme")
                 else f"/{name}"
             )
             parsed = parse_slash_command(raw)
@@ -96,9 +97,11 @@ class TestSlashCommands:
             assert parsed.name == name
             assert parsed.needs_page_context is needs_ctx
             assert parsed.needs_vision is (name == "vision")
-            assert parsed.is_local is (name == "model")
-            if parsed.is_local:
+            assert parsed.is_local is (name in ("model", "theme"))
+            if name == "model":
                 assert parsed.expanded_prompt == ""
+            elif name == "theme":
+                assert parsed.expanded_prompt == "some arg"
             else:
                 assert parsed.expanded_prompt != ""
             assert expand_slash_command(raw) == parsed.expanded_prompt

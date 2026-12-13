@@ -1,8 +1,8 @@
 # Aura AI Configuration
-# Copy this file to aura.toml or ~/.config/aura/aura.toml
+# Copy this file to aura.toml or ~/.config/aura/aura.toml (or $XDG_CONFIG_HOME/aura/aura.toml)
 
 [ai]
-# Provider: "openai" | "ollama" | "anthropic" (or any LiteLLM-supported provider)
+# Provider: "openai" | "ollama" | "anthropic" | "gemini" (or any LiteLLM-supported provider)
 provider = "openai"
 
 # Model name (provider prefix is auto-added, e.g. ollama provider + "llama3" -> "ollama/llama3")
@@ -79,3 +79,23 @@ dimension = 768
 chunk_size = 1024
 chunk_overlap = 128
 top_k = 5
+
+# ─── UI Theme & Keybindings ─────────────────────────────
+[ui]
+# Any built-in Textual theme (e.g. "textual-dark", "nord", "dracula", "tokyo-night", "gruvbox")
+# or "custom" when overriding colors below.
+theme = "textual-dark"
+
+# [ui.colors]
+# primary = "#7AA2F7"
+# secondary = "#BB9AF7"
+# accent = "#7DCFFF"
+# background = "#1A1B26"
+# surface = "#24283B"
+# dark = "true"
+
+# [ui.keybindings]
+# Override reader bindings by action ID (see `BINDINGS` in aura/app.py):
+# next_page = "right,l,space"
+# prev_page = "left,h,b"
+# export_notes = "E"

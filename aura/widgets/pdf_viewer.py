@@ -881,7 +881,7 @@ class PDFViewer(Widget):
             render_width = 0
             max_cached = getattr(engine, "_max_text_cache", 128)
 
-        offsets = (1, -1, 2, -2, 3, -3)
+        offsets: tuple[int, ...] = (1, -1, 2, -2, 3, -3)
         if max_cached > 0:
             offsets = offsets[: max(0, max_cached - 1)]
         else:

@@ -8,6 +8,7 @@ from aura.config import (
     AIConfig,
     AppConfig,
     EmbeddingConfig,
+    UIConfig,
 )
 
 
@@ -304,3 +305,25 @@ class TestConfigEnvAndSave:
             assert reloaded.embedding.model == "nomic-embed-text"
             assert reloaded.embedding.dimension == 768
             assert reloaded.embedding.top_k == 8
+
+    def test_ui_theme_colors_and_keybindings_round_trip(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            target = Path(tmpdir) / "ui.toml"
+            cfg = AppConfig(
+                ui=UIConfig(
+                    theme="nord",
+                    colors={"primary": "#7AA2F7", "accent": "#7DCFFF"},
+                    keybindings={"next_page": "space", "export_notes": "E"},
+                )
+            )
+            cfg.save(target)
+            reloaded = AppConfig.load(target)
+            assert reloaded.ui.theme == "nord"
+            assert reloaded.ui.colors == {
+                "primary": "#7AA2F7",
+                "accent": "#7DCFFF",
+            }
+            assert reloaded.ui.keybindings == {
+                "next_page": "space",
+                "export_notes": "E",
+            }

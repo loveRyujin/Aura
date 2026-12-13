@@ -42,6 +42,9 @@ jobs:
       - name: Lint with ruff
         run: uv run ruff check aura tests
 
+      - name: Type check with mypy
+        run: uv run mypy aura
+
       - name: Run tests
         run: uv run pytest -q
 

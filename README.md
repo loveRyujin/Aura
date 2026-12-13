@@ -18,8 +18,10 @@ A modern terminal-based PDF reader built with [Textual](https://textual.textuali
 - **Multi-LLM Support** - OpenAI, Anthropic, Ollama, and 100+ providers via LiteLLM
 - **File Browser** - Open any PDF with the built-in file dialog
 - **Recent Files** - Reopen recently viewed PDFs and keep reading progress
-- **Bookmarks** - Save important pages and jump back to them quickly
-- **Standalone Build** - Package as a single executable with PyInstaller
+- **Bookmarks, Notes & Markdown Export** - Annotate pages with notes & excerpts (`M`), star AI Q&A (`Ctrl+B`), and export Obsidian / Logseq compatible Markdown (`E`)
+- **Unified Storage & XDG Layout** - Local SQLite database (`aura.db`) for bookmarks, sessions, and recents with automatic legacy JSON migration and clean XDG config/data/cache separation (`--paths`, `--clear-cache`)
+- **Custom Themes & Keybindings** - Switch built-in themes with `/theme`, define custom `[ui.colors]` palettes, and remap actions in `[ui.keybindings]`
+- **Type-Checked & Ready to Distribute** - Verified with `ruff` and `mypy`, packaged via PyInstaller, Python wheel/sdist (PyPI Trusted Publishing), and Homebrew formula
 
 ## Requirements
 
@@ -57,6 +59,10 @@ uv run python -m aura path/to/file.pdf
 
 # Launch without file (use 'o' to open file browser)
 uv run aura
+
+# Inspect resolved XDG config / data / cache paths or clear retrieval cache
+uv run aura --paths
+uv run aura --clear-cache
 ```
 
 ## Build Standalone Executable
@@ -90,11 +96,13 @@ uv build
 | `t`              | Toggle TOC panel                              |
 | `a`              | Toggle AI sidebar                             |
 | `m`              | Toggle bookmark for current page              |
-| `M`              | Edit current bookmark title                   |
-| `B`              | Open bookmark list                            |
+| `M`              | Edit bookmark title, note & excerpt           |
+| `B`              | Open bookmark list (`x` inside to export)     |
+| `E`              | Export notes & pinned Q&A to Markdown         |
 | `Ctrl+N`         | New chat session                              |
 | `Ctrl+R`         | Rename current session                        |
 | `Ctrl+D`         | Delete current session (when AI focused)      |
+| `Ctrl+B`         | Pin / unpin latest AI answer for export       |
 | `Ctrl+S`         | Cycle AI context scope (Book / Chapter / Page)|
 | `Ctrl+T`         | Switch AI provider / model                    |
 | `Ctrl+G`         | Jump to cited page from latest AI reply       |
@@ -180,6 +188,7 @@ Aura uses [LiteLLM](https://docs.litellm.ai/) under the hood, supporting 100+ LL
 - `/quiz` — Generate 3–5 quiz questions with answers
 - `/vision [question]` — Analyze the rendered image of the current page (formulas, diagrams, scans)
 - `/model` — Switch AI provider / model at runtime
+- `/theme [name|list]` — Switch UI theme at runtime (e.g. `/theme nord`)
 
 ## RAG Indexing
 
@@ -187,7 +196,20 @@ Aura automatically builds a local hybrid retrieval index (SQLite FTS5 + `sqlite-
 
 If the document changes, Aura detects the change and rebuilds the index before allowing new questions. If RAG indexing fails (or when querying offline), Aura falls back cleanly to FTS5 keyword matches or current-page Q&A so you can keep asking questions.
 
-In the bookmark list, `Enter` jumps to the selected bookmark, `e` edits its title, and `d` removes it.
+## Storage, Themes & Distribution
+
+Aura follows standard XDG directories (via `platformdirs`):
+- **Config**: `$XDG_CONFIG_HOME/aura/aura.toml` (also reads `./aura.toml` and legacy `~/.config/aura/aura.toml`)
+- **Persistent Data**: `$XDG_DATA_HOME/aura/aura.db` (unified SQLite storage for bookmarks, notes, sessions, and recent files, automatically migrating legacy JSON files once on startup)
+- **Clearable Cache**: `$XDG_CACHE_HOME/aura/indexes/` (hybrid FTS5 + vector retrieval indexes; clear anytime with `aura --clear-cache`)
+
+Customize themes and bindings in `aura.toml` under `[ui]`, `[ui.colors]`, and `[ui.keybindings]` (see [config.example.toml](config.example.toml)).
+
+In the bookmark list (`B`), `Enter` jumps to the selected bookmark, `e` edits its title/note/excerpt, `d` removes it, and `x` opens the Markdown export dialog.
+
+For quality checks and release automation:
+- `uv run ruff check aura tests && uv run mypy aura && uv run pytest -q`
+- Releases attach cross-platform binaries, `SHA256SUMS.txt`, a rendered Homebrew formula ([packaging/homebrew/aura.rb](packaging/homebrew/aura.rb)), and optionally publish to PyPI when repository variable `ENABLE_PYPI_PUBLISH` is set to `true`.
 
 ## Tech Stack
 

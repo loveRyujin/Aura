@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from pathlib import Path
 
 from rich.markup import escape
@@ -18,7 +19,7 @@ from aura.recent_files import RecentFile
 class FilteredDirectoryTree(DirectoryTree):
     """DirectoryTree that only shows supported documents and directories."""
 
-    def filter_paths(self, paths: list[Path]) -> list[Path]:
+    def filter_paths(self, paths: Iterable[Path]) -> list[Path]:
         return [
             p for p in paths
             if p.is_dir() or is_supported_document(p)

@@ -9,12 +9,16 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from aura.paths import get_config_file, get_legacy_config_dir
+
 CONFIG_FILENAME = "aura.toml"
-USER_CONFIG_PATH = Path.home() / ".config" / "aura" / CONFIG_FILENAME
-DEFAULT_CONFIG_PATHS = [
-    Path.cwd() / CONFIG_FILENAME,
-    USER_CONFIG_PATH,
-]
+USER_CONFIG_PATH = get_config_file()
+_LEGACY_CONFIG_PATH = get_legacy_config_dir() / CONFIG_FILENAME
+DEFAULT_CONFIG_PATHS = (
+    [Path.cwd() / CONFIG_FILENAME, USER_CONFIG_PATH]
+    if USER_CONFIG_PATH == _LEGACY_CONFIG_PATH
+    else [Path.cwd() / CONFIG_FILENAME, USER_CONFIG_PATH, _LEGACY_CONFIG_PATH]
+)
 
 ENV_API_KEY_MAP: dict[str, str] = {
     "openai": "OPENAI_API_KEY",
@@ -104,9 +108,17 @@ class EmbeddingConfig:
 
 
 @dataclass
+class UIConfig:
+    theme: str = "textual-dark"
+    colors: dict[str, str] = field(default_factory=dict)
+    keybindings: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
 class AppConfig:
     ai: AIConfig = field(default_factory=AIConfig)
     embedding: EmbeddingConfig = field(default_factory=EmbeddingConfig)
+    ui: UIConfig = field(default_factory=UIConfig)
 
     @classmethod
     def find_config_file(cls, path: Path | None = None) -> Path | None:
@@ -169,7 +181,20 @@ class AppConfig:
             f"chunk_overlap = {self.embedding.chunk_overlap}",
             f"top_k = {self.embedding.top_k}",
             "",
+            "[ui]",
+            f"theme = {json.dumps(self.ui.theme)}",
         ]
+        if self.ui.colors:
+            lines.append("")
+            lines.append("[ui.colors]")
+            for key in sorted(self.ui.colors):
+                lines.append(f"{key} = {json.dumps(self.ui.colors[key])}")
+        if self.ui.keybindings:
+            lines.append("")
+            lines.append("[ui.keybindings]")
+            for action in sorted(self.ui.keybindings):
+                lines.append(f"{action} = {json.dumps(self.ui.keybindings[action])}")
+        lines.append("")
         return "\n".join(lines)
 
     def save(self, path: Path | None = None) -> Path:
@@ -243,4 +268,26 @@ class AppConfig:
             top_k=emb_data.get("top_k", EmbeddingConfig.top_k),
         )
 
-        return cls(ai=ai, embedding=embedding)
+        ui_data = data.get("ui", {})
+        theme_val = ui_data.get("theme", UIConfig.theme)
+        theme = str(theme_val).strip() if isinstance(theme_val, str) else UIConfig.theme
+        if not theme:
+            theme = UIConfig.theme
+
+        raw_colors = ui_data.get("colors", {})
+        colors: dict[str, str] = {}
+        if isinstance(raw_colors, dict):
+            for k, v in raw_colors.items():
+                if isinstance(k, str) and isinstance(v, str) and v.strip():
+                    colors[k.strip()] = v.strip()
+
+        raw_keys = ui_data.get("keybindings", {})
+        keybindings: dict[str, str] = {}
+        if isinstance(raw_keys, dict):
+            for k, v in raw_keys.items():
+                if isinstance(k, str) and isinstance(v, str) and v.strip():
+                    keybindings[k.strip()] = v.strip()
+
+        ui = UIConfig(theme=theme, colors=colors, keybindings=keybindings)
+
+        return cls(ai=ai, embedding=embedding, ui=ui)

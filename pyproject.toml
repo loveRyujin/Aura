@@ -31,6 +31,7 @@ dependencies = [
     "litellm>=1.82.0",
     "sqlite-vec>=0.1.9",
     "numpy>=2.4.0",
+    "platformdirs>=4.3.0",
 ]
 
 [project.optional-dependencies]
@@ -41,6 +42,7 @@ test = ["pytest>=9.0"]
 dev = [
     "pytest>=9.0",
     "ruff>=0.14",
+    "mypy>=1.15",
 ]
 
 [project.urls]
@@ -68,3 +70,10 @@ line-length = 100
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
 ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.13"
+check_untyped_defs = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+ignore_missing_imports = true

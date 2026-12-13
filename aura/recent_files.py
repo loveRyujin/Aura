@@ -1,4 +1,4 @@
-"""Recent file tracking with JSON persistence."""
+"""Recent file tracking with SQLite or JSON persistence."""
 
 from __future__ import annotations
 
@@ -8,6 +8,10 @@ import tempfile
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from aura.storage import AuraDatabase
 
 _DEFAULT_PATH = Path.home() / ".config" / "aura" / "recent_files.json"
 _MAX_RECENT = 20
@@ -51,24 +55,79 @@ class RecentFile:
 
 
 class RecentFileManager:
-    """Tracks recently opened PDFs and their reading progress."""
+    """Tracks recently opened documents and their reading progress."""
 
-    def __init__(self, path: Path | None = None) -> None:
-        self._path = path or _DEFAULT_PATH
-        self._path.parent.mkdir(parents=True, exist_ok=True)
+    def __init__(
+        self,
+        path: Path | None = None,
+        *,
+        db: AuraDatabase | None = None,
+    ) -> None:
+        self._db: AuraDatabase | None = None
+        if db is not None:
+            self._db = db
+            self._path = db.db_path
+        elif path is not None and path.suffix.lower() == ".db":
+            from aura.storage import AuraDatabase as _AuraDatabase
+
+            self._db = _AuraDatabase(path, auto_migrate_legacy=False)
+            self._path = path
+        else:
+            self._path = path or _DEFAULT_PATH
+            self._path.parent.mkdir(parents=True, exist_ok=True)
 
     def list_recent(self, limit: int = 8) -> list[RecentFile]:
+        if self._db is not None:
+            with self._db.lock:
+                conn = self._db.connection()
+                rows = conn.execute(
+                    "SELECT path, title, last_opened, current_page "
+                    "FROM recent_files ORDER BY last_opened DESC"
+                ).fetchall()
+            records = [
+                RecentFile(
+                    path=str(r["path"]),
+                    title=str(r["title"]),
+                    last_opened=str(r["last_opened"]),
+                    current_page=int(r["current_page"]),
+                )
+                for r in rows
+            ]
+            existing = [item for item in records if Path(item.path).exists()]
+            return existing[:limit]
+
         records = self._load_all()
         records.sort(key=lambda item: item.last_opened, reverse=True)
         existing = [item for item in records if Path(item.path).exists()]
         return existing[:limit]
 
     def record_open(self, path: str, current_page: int = 0) -> None:
-        records = self._load_all()
         target = _normalize_path(path)
         title = Path(target).name if target else ""
         now = datetime.now(UTC).isoformat()
 
+        if self._db is not None:
+            with self._db.lock:
+                conn = self._db.connection()
+                conn.execute(
+                    "INSERT INTO recent_files (path, title, last_opened, current_page) "
+                    "VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(path) DO UPDATE SET "
+                    "title = excluded.title, "
+                    "last_opened = excluded.last_opened, "
+                    "current_page = excluded.current_page",
+                    (target, title, now, current_page),
+                )
+                conn.execute(
+                    "DELETE FROM recent_files WHERE path NOT IN ("
+                    "  SELECT path FROM recent_files ORDER BY last_opened DESC LIMIT ?"
+                    ")",
+                    (_MAX_RECENT,),
+                )
+                conn.commit()
+            return
+
+        records = self._load_all()
         updated = False
         for item in records:
             if item.path == target:
@@ -91,8 +150,18 @@ class RecentFileManager:
         self._save_all(records)
 
     def update_progress(self, path: str, current_page: int) -> None:
-        records = self._load_all()
         target = _normalize_path(path)
+        if self._db is not None:
+            with self._db.lock:
+                conn = self._db.connection()
+                conn.execute(
+                    "UPDATE recent_files SET current_page = ? WHERE path = ?",
+                    (current_page, target),
+                )
+                conn.commit()
+            return
+
+        records = self._load_all()
         for item in records:
             if item.path == target:
                 item.current_page = current_page

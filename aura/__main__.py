@@ -3,21 +3,75 @@
 from __future__ import annotations
 
 import argparse
+import shutil
 from pathlib import Path
 
-from aura.app import AuraApp
-from aura.config import AppConfig
+from aura import __version__
+from aura.paths import (
+    get_cache_dir,
+    get_config_dir,
+    get_config_file,
+    get_data_dir,
+    get_index_dir,
+    get_state_db_path,
+)
+
+
+def _clear_cache_dir() -> int:
+    cache_dir = get_cache_dir()
+    if not cache_dir.exists():
+        return 0
+    removed = 0
+    for child in list(cache_dir.iterdir()):
+        if child.is_dir():
+            shutil.rmtree(child)
+        else:
+            child.unlink(missing_ok=True)
+        removed += 1
+    return removed
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Aura - TUI PDF Reader with AI")
-    parser.add_argument("file", nargs="?", help="PDF file to open")
+    parser.add_argument("file", nargs="?", help="Document file to open")
     parser.add_argument("--config", "-c", help="Path to config file (aura.toml)")
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+    )
+    parser.add_argument(
+        "--paths",
+        action="store_true",
+        help="Print resolved XDG config, data, and cache paths and exit",
+    )
+    parser.add_argument(
+        "--clear-cache",
+        action="store_true",
+        help="Remove cached retrieval indexes and temporary cache files and exit",
+    )
     args = parser.parse_args()
+
+    if args.paths:
+        print(f"config_dir={get_config_dir()}")
+        print(f"config_file={get_config_file()}")
+        print(f"data_dir={get_data_dir()}")
+        print(f"state_db={get_state_db_path()}")
+        print(f"cache_dir={get_cache_dir()}")
+        print(f"index_dir={get_index_dir()}")
+        return
+
+    if args.clear_cache:
+        count = _clear_cache_dir()
+        print(f"Cleared {count} cache entries under {get_cache_dir()}")
+        return
+
+    from aura.app import AuraApp
+    from aura.config import AppConfig
 
     file_path = Path(args.file) if args.file else None
     config_path = Path(args.config) if args.config else None
-    config = AppConfig.load(config_path)
+    config = AppConfig.load(config_path) if config_path else None
 
     app = AuraApp(file_path=file_path, config=config)
     app.run()

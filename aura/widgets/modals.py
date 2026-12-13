@@ -10,11 +10,12 @@ from rich.markup import escape as escape_markup
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
-from textual.widgets import Button, Checkbox, Label, ListItem, ListView
+from textual.widgets import Button, Checkbox, Label, ListItem, ListView, TextArea
 from textual.widgets import Input as TextInput
 
 from aura.bookmarks import Bookmark
 from aura.config import ENV_API_KEY_MAP, PROVIDER_DEFAULTS, AIConfig
+from aura.paths import get_config_file
 
 
 def _escape_markup(text: str) -> str:
@@ -39,7 +40,17 @@ class BookmarkItem(ListItem):
 
     def compose(self) -> ComposeResult:
         title = _escape_markup(self.bookmark.title)
-        yield Label(f"[b]p.{self.bookmark.page + 1}[/b]  {title}")
+        detail = self.bookmark.note.strip() or self.bookmark.excerpt.strip()
+        if detail:
+            preview = " ".join(detail.split())
+            if len(preview) > 40:
+                preview = preview[:37] + "..."
+            yield Label(
+                f"[b]p.{self.bookmark.page + 1}[/b]  {title}  "
+                f"[dim]\\[note] {_escape_markup(preview)}[/]"
+            )
+        else:
+            yield Label(f"[b]p.{self.bookmark.page + 1}[/b]  {title}")
 
 
 class BookmarksScreen(ModalScreen[int | BookmarkAction | None]):
@@ -69,6 +80,7 @@ class BookmarksScreen(ModalScreen[int | BookmarkAction | None]):
         ("escape", "cancel", "Cancel"),
         ("e", "edit_selected", "Edit"),
         ("d", "delete_selected", "Delete"),
+        ("x", "export_notes", "Export"),
     ]
 
     def __init__(self, bookmarks: list[Bookmark]) -> None:
@@ -77,7 +89,7 @@ class BookmarksScreen(ModalScreen[int | BookmarkAction | None]):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="bookmarks-container"):
-            yield Label("Bookmarks", id="bookmarks-title")
+            yield Label("Bookmarks (Enter: jump, e: note/edit, d: delete, x: export)", id="bookmarks-title")
             if self._bookmarks:
                 with ListView(id="bookmarks-list"):
                     for item in self._bookmarks:
@@ -108,12 +120,24 @@ class BookmarksScreen(ModalScreen[int | BookmarkAction | None]):
         if item:
             self.dismiss(BookmarkAction("delete", item.bookmark.page))
 
+    def action_export_notes(self) -> None:
+        self.dismiss(BookmarkAction("export", -1))
+
     def action_cancel(self) -> None:
         self.dismiss(None)
 
 
-class EditBookmarkScreen(ModalScreen[str | None]):
-    """Modal to edit a bookmark title."""
+@dataclass
+class BookmarkEditResult:
+    """Result returned by EditBookmarkScreen."""
+
+    title: str
+    note: str
+    excerpt: str
+
+
+class EditBookmarkScreen(ModalScreen[BookmarkEditResult | None]):
+    """Modal to edit a bookmark title, reading note, and optional excerpt."""
 
     DEFAULT_CSS = """
     EditBookmarkScreen {
@@ -121,33 +145,233 @@ class EditBookmarkScreen(ModalScreen[str | None]):
     }
 
     EditBookmarkScreen #bookmark-edit-container {
-        width: 60;
+        width: 70;
         height: auto;
+        max-height: 92%;
         border: thick $primary;
         background: $surface;
         padding: 1 2;
     }
+
+    EditBookmarkScreen #bookmark-edit-heading {
+        text-style: bold;
+        color: $accent;
+        padding: 0 0 1 0;
+    }
+
+    EditBookmarkScreen #bookmark-note-input {
+        height: 4;
+        margin: 0 0 1 0;
+        border: tall $primary-darken-1;
+    }
+
+    EditBookmarkScreen #bookmark-actions {
+        height: auto;
+        margin-top: 1;
+        align-horizontal: right;
+    }
+
+    EditBookmarkScreen #bookmark-save {
+        margin-right: 1;
+    }
     """
 
-    BINDINGS = [("escape", "cancel", "Cancel")]
+    BINDINGS = [
+        ("escape", "cancel", "Cancel"),
+        ("ctrl+s", "save", "Save"),
+    ]
 
-    def __init__(self, title: str) -> None:
+    def __init__(self, title: str, note: str = "", excerpt: str = "") -> None:
         super().__init__()
         self._title = title
+        self._note = note
+        self._excerpt = excerpt
 
     def compose(self) -> ComposeResult:
         with Vertical(id="bookmark-edit-container"):
-            yield Label("Edit bookmark title:")
-            yield TextInput(value=self._title, id="bookmark-title-input")
+            yield Label("Bookmark & Reading Note", id="bookmark-edit-heading")
+            yield Label("Title:")
+            yield TextInput(
+                value=self._title,
+                id="bookmark-title-input",
+                compact=True,
+            )
+            yield Label("Note:")
+            yield TextArea(
+                self._note,
+                soft_wrap=True,
+                show_line_numbers=False,
+                placeholder="Write reading notes or takeaways...",
+                id="bookmark-note-input",
+            )
+            yield Label("Excerpt / Quote (optional):")
+            yield TextInput(
+                value=self._excerpt,
+                placeholder="Quoted passage from this page",
+                id="bookmark-excerpt-input",
+                compact=True,
+            )
+            with Horizontal(id="bookmark-actions"):
+                yield Button("Save", variant="primary", id="bookmark-save", compact=True)
+                yield Button("Cancel", id="bookmark-cancel", compact=True)
 
     def on_mount(self) -> None:
         input_widget = self.query_one("#bookmark-title-input", TextInput)
         input_widget.focus()
         input_widget.action_end()
 
+    def _submit(self) -> None:
+        title = self.query_one("#bookmark-title-input", TextInput).value.strip()
+        note = self.query_one("#bookmark-note-input", TextArea).text.strip()
+        excerpt = self.query_one("#bookmark-excerpt-input", TextInput).value.strip()
+        if not title:
+            self.notify("Bookmark title cannot be empty.", severity="error")
+            return
+        self.dismiss(BookmarkEditResult(title=title, note=note, excerpt=excerpt))
+
+    def action_save(self) -> None:
+        self._submit()
+
     def on_input_submitted(self, event: TextInput.Submitted) -> None:
-        value = event.value.strip()
-        self.dismiss(value or None)
+        event.stop()
+        self._submit()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "bookmark-save":
+            self._submit()
+        elif event.button.id == "bookmark-cancel":
+            self.dismiss(None)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+@dataclass
+class ExportNotesResult:
+    """Result returned by ExportNotesScreen."""
+
+    output_path: str
+    include_bookmarks: bool
+    only_pinned_qa: bool
+
+
+class ExportNotesScreen(ModalScreen[ExportNotesResult | None]):
+    """Modal to export bookmarks, notes, and AI Q&A to Markdown."""
+
+    DEFAULT_CSS = """
+    ExportNotesScreen {
+        align: center middle;
+    }
+
+    ExportNotesScreen #export-container {
+        width: 70;
+        height: auto;
+        max-height: 92%;
+        border: thick $primary;
+        background: $surface;
+        padding: 1 2;
+    }
+
+    ExportNotesScreen #export-title {
+        text-style: bold;
+        color: $accent;
+        padding: 0 0 1 0;
+    }
+
+    ExportNotesScreen #export-summary {
+        color: $text-muted;
+        padding: 0 0 1 0;
+    }
+
+    ExportNotesScreen #export-path {
+        margin: 0 0 1 0;
+    }
+
+    ExportNotesScreen #export-actions {
+        height: auto;
+        margin-top: 1;
+        align-horizontal: right;
+    }
+
+    ExportNotesScreen #export-confirm {
+        margin-right: 1;
+    }
+    """
+
+    BINDINGS = [("escape", "cancel", "Cancel")]
+
+    def __init__(
+        self,
+        default_path: str,
+        bookmarks_count: int,
+        pinned_qa_count: int,
+        total_qa_count: int,
+    ) -> None:
+        super().__init__()
+        self._default_path = default_path
+        self._bookmarks_count = bookmarks_count
+        self._pinned_qa_count = pinned_qa_count
+        self._total_qa_count = total_qa_count
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id="export-container"):
+            yield Label("Export Notes & Q&A (Markdown)", id="export-title")
+            yield Label(
+                f"Bookmarks/notes: {self._bookmarks_count}  |  "
+                f"Pinned Q&A: {self._pinned_qa_count}/{self._total_qa_count}",
+                id="export-summary",
+            )
+            yield Label("Output path (Obsidian / Logseq compatible):")
+            yield TextInput(
+                value=self._default_path,
+                id="export-path",
+                compact=True,
+            )
+            yield Checkbox(
+                "Include bookmarks and reading notes",
+                value=True,
+                id="export-bookmarks",
+                compact=True,
+            )
+            yield Checkbox(
+                "Export pinned AI Q&A only (uncheck for all Q&A)",
+                value=self._pinned_qa_count > 0,
+                id="export-pinned-only",
+                compact=True,
+            )
+            with Horizontal(id="export-actions"):
+                yield Button("Export", variant="primary", id="export-confirm", compact=True)
+                yield Button("Cancel", id="export-cancel", compact=True)
+
+    def on_mount(self) -> None:
+        inp = self.query_one("#export-path", TextInput)
+        inp.focus()
+        inp.action_end()
+
+    def _submit(self) -> None:
+        output_path = self.query_one("#export-path", TextInput).value.strip()
+        if not output_path:
+            self.notify("Output path cannot be empty.", severity="error")
+            return
+        include_bookmarks = self.query_one("#export-bookmarks", Checkbox).value
+        only_pinned_qa = self.query_one("#export-pinned-only", Checkbox).value
+        self.dismiss(
+            ExportNotesResult(
+                output_path=output_path,
+                include_bookmarks=include_bookmarks,
+                only_pinned_qa=only_pinned_qa,
+            )
+        )
+
+    def on_input_submitted(self, event: TextInput.Submitted) -> None:
+        event.stop()
+        self._submit()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "export-confirm":
+            self._submit()
+        elif event.button.id == "export-cancel":
+            self.dismiss(None)
 
     def action_cancel(self) -> None:
         self.dismiss(None)
@@ -420,7 +644,7 @@ class ModelConfigScreen(ModalScreen[ModelConfigResult | None]):
                         compact=True,
                     )
             yield Checkbox(
-                "Save to ~/.config/aura/aura.toml",
+                _escape_markup(f"Save to {get_config_file()}"),
                 value=self._is_first_run,
                 id="cfg-save",
                 compact=True,

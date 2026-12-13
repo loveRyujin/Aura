@@ -70,6 +70,14 @@ class CitationSelected(Message):
         self.page = page
 
 
+class PinToggled(Message):
+    """Internal message posted when a PinChip is clicked."""
+
+    def __init__(self, message_index: int) -> None:
+        super().__init__()
+        self.message_index = message_index
+
+
 class AiMarkdownBubble(Markdown):
     """Rendered markdown bubble for finalized AI responses."""
 
@@ -186,8 +194,53 @@ class SourcePreviewItem(Static):
         self.post_message(CitationSelected(self._chunk.page_num))
 
 
+class PinChip(Static):
+    """Clickable chip to pin/unpin an AI answer for Markdown export."""
+
+    DEFAULT_CSS = """
+    PinChip {
+        width: auto;
+        height: 1;
+        padding: 0 1;
+        margin-right: 1;
+        color: $text-muted;
+    }
+    PinChip:hover {
+        background: $primary-darken-2;
+        color: $accent;
+    }
+    PinChip.-pinned {
+        color: $warning;
+        text-style: bold;
+    }
+    """
+
+    def __init__(self, message_index: int, pinned: bool = False) -> None:
+        super().__init__()
+        self._message_index = message_index
+        self._pinned = pinned
+
+    def on_mount(self) -> None:
+        if self._pinned:
+            self.add_class("-pinned")
+
+    def set_pinned(self, pinned: bool) -> None:
+        self._pinned = pinned
+        if pinned:
+            self.add_class("-pinned")
+        else:
+            self.remove_class("-pinned")
+        self.refresh()
+
+    def render(self) -> str:
+        return "★ Pinned" if self._pinned else "☆ Pin"
+
+    def on_click(self) -> None:
+        self.post_message(PinToggled(self._message_index))
+
+
 class CitationBar(Widget):
-    """Citation badges and collapsible source-snippet previews below an AI reply."""
+    """Citation badges, pin toggle, and collapsible source-snippet previews."""
 
     DEFAULT_CSS = """
     CitationBar {
@@ -215,11 +268,31 @@ class CitationBar(Widget):
         self,
         cited_pages: list[int],
         sources: list[RetrievedChunk],
+        *,
+        message_index: int | None = None,
+        pinned: bool = False,
     ) -> None:
         super().__init__()
         self._cited_pages = cited_pages
         self._sources = sources
+        self._message_index = message_index
+        self._pinned = pinned
         self._expanded = False
+
+    @property
+    def message_index(self) -> int | None:
+        return self._message_index
+
+    @property
+    def pinned(self) -> bool:
+        return self._pinned
+
+    def set_pinned(self, pinned: bool) -> None:
+        self._pinned = pinned
+        try:
+            self.query_one(PinChip).set_pinned(pinned)
+        except Exception:
+            pass
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="citation-row"):
@@ -227,6 +300,8 @@ class CitationBar(Widget):
                 yield CitationChip(page)
             if self._sources:
                 yield _SourcesToggle(len(self._sources))
+            if self._message_index is not None:
+                yield PinChip(self._message_index, pinned=self._pinned)
         with Vertical(id="source-list"):
             for chunk in self._sources:
                 yield SourcePreviewItem(chunk)
@@ -620,6 +695,20 @@ class AISidebar(Widget):
     class ModelSwitchRequested(Message):
         """Ask the app to open the model switcher modal."""
 
+    class ThemeSwitchRequested(Message):
+        """Ask the app to switch or list UI themes."""
+
+        def __init__(self, theme_name: str) -> None:
+            super().__init__()
+            self.theme_name = theme_name
+
+    class MessagePinToggled(Message):
+        """Ask the app to toggle pin status on an assistant message."""
+
+        def __init__(self, message_index: int, pinned: bool) -> None:
+            super().__init__()
+            self.message_index = message_index
+
     # ── Init ─────────────────────────────────────────────────────
 
     def __init__(self) -> None:
@@ -635,6 +724,7 @@ class AISidebar(Widget):
         self._context_scope = ContextScope.BOOK
         self._last_cited_pages: list[int] = []
         self._citation_cycle_idx: int = -1
+        self._last_assistant_idx: int | None = None
         self._has_context_info = False
         self._ctx_page = 0
         self._ctx_section = ""
@@ -675,6 +765,7 @@ class AISidebar(Widget):
         ("ctrl+s", "cycle_scope", "Scope"),
         ("ctrl+t", "switch_model", "Model"),
         ("ctrl+g", "jump_citation", "Jump Cite"),
+        ("ctrl+b", "pin_last_message", "Pin Q&A"),
     ]
 
     # ── Resize ───────────────────────────────────────────────────
@@ -718,6 +809,8 @@ class AISidebar(Widget):
             self.query_one("#slash-hint", Label).display = False
             if parsed.name == "model":
                 self.post_message(self.ModelSwitchRequested())
+            elif parsed.name == "theme":
+                self.post_message(self.ThemeSwitchRequested(parsed.expanded_prompt))
             return
         if not self._ready_for_questions:
             self.show_index_blocked_hint()
@@ -738,6 +831,19 @@ class AISidebar(Widget):
     def on_citation_selected(self, event: CitationSelected) -> None:
         event.stop()
         self.post_message(self.CitationClicked(event.page))
+
+    def on_pin_toggled(self, event: PinToggled) -> None:
+        event.stop()
+        new_pinned = self._toggle_bar_pin_for_index(event.message_index)
+        self.post_message(self.MessagePinToggled(event.message_index, new_pinned))
+
+    def _toggle_bar_pin_for_index(self, message_index: int) -> bool:
+        for bar in self.query(CitationBar):
+            if bar.message_index == message_index:
+                new_state = not bar.pinned
+                bar.set_pinned(new_state)
+                return new_state
+        return True
 
     def on__toolbar_button_pressed(self, event: _ToolbarButton.Pressed) -> None:
         event.stop()
@@ -848,7 +954,13 @@ class AISidebar(Widget):
         self._current_bubble.update(f"[bold green]{model}[/]\n{text}▍")
         self.query_one("#chat-scroll", VerticalScroll).scroll_end(animate=False)
 
-    def end_ai_response(self, sources: list[RetrievedChunk] | None = None) -> None:
+    def end_ai_response(
+        self,
+        sources: list[RetrievedChunk] | None = None,
+        *,
+        message_index: int | None = None,
+        pinned: bool = False,
+    ) -> None:
         self._streaming = False
         self._cancel_stream_flush_timer()
         text = "".join(self._ai_tokens)
@@ -862,8 +974,17 @@ class AISidebar(Widget):
         scroll.mount(md_bubble)
 
         source_list = list(sources) if sources else []
-        if cited_pages or source_list:
-            scroll.mount(CitationBar(cited_pages, source_list))
+        if cited_pages or source_list or message_index is not None:
+            scroll.mount(
+                CitationBar(
+                    cited_pages,
+                    source_list,
+                    message_index=message_index,
+                    pinned=pinned,
+                )
+            )
+        if message_index is not None:
+            self._last_assistant_idx = message_index
 
         jump_targets = list(cited_pages)
         if not jump_targets and source_list:
@@ -927,13 +1048,14 @@ class AISidebar(Widget):
 
         self._last_cited_pages = []
         self._citation_cycle_idx = -1
+        self._last_assistant_idx = None
 
         if not session.messages:
             self._show_empty_state()
             return
 
         self._hide_empty_and_prompts()
-        for msg in session.messages:
+        for idx, msg in enumerate(session.messages):
             if msg.role == "user":
                 bubble = ChatBubble(classes="user-msg")
                 bubble.update(f"[bold cyan]You[/]\n{_escape_markup(msg.content)}")
@@ -942,8 +1064,16 @@ class AISidebar(Widget):
                 cited = extract_cited_pages(msg.content)
                 md_bubble = AiMarkdownBubble(linkify_citations(msg.content))
                 scroll.mount(md_bubble)
+                scroll.mount(
+                    CitationBar(
+                        cited,
+                        [],
+                        message_index=idx,
+                        pinned=msg.pinned,
+                    )
+                )
+                self._last_assistant_idx = idx
                 if cited:
-                    scroll.mount(CitationBar(cited, []))
                     self._last_cited_pages = cited
         scroll.scroll_end(animate=False)
 
@@ -962,6 +1092,7 @@ class AISidebar(Widget):
                 child.remove()
         self._last_cited_pages = []
         self._citation_cycle_idx = -1
+        self._last_assistant_idx = None
         self._show_empty_state()
         self.post_message(self.ChatMessageSent("__clear__"))
 
@@ -1017,6 +1148,14 @@ class AISidebar(Widget):
         )
         self.post_message(
             self.CitationClicked(self._last_cited_pages[self._citation_cycle_idx])
+        )
+
+    def action_pin_last_message(self) -> None:
+        if self._streaming or self._last_assistant_idx is None:
+            return
+        new_pinned = self._toggle_bar_pin_for_index(self._last_assistant_idx)
+        self.post_message(
+            self.MessagePinToggled(self._last_assistant_idx, new_pinned)
         )
 
     # ── Toggle ───────────────────────────────────────────────────

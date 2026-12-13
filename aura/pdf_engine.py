@@ -240,7 +240,7 @@ class PDFEngine:
             else None
         )
         if image is None:
-            from PIL import Image as PILImage  # type: ignore[reportMissingImports]
+            from PIL import Image as PILImage
 
             with self._doc_lock:
                 if self._closed or self._doc.is_closed:
@@ -261,7 +261,7 @@ class PDFEngine:
     def _render_with_pdf2image(self, page_num: int, width: int) -> Any | None:
         """Try Poppler-backed rendering via pdf2image for a single page."""
         try:
-            from pdf2image import convert_from_path  # type: ignore[reportMissingImports]
+            from pdf2image import convert_from_path
 
             images = convert_from_path(
                 str(self._path),

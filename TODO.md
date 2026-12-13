@@ -1,6 +1,6 @@
 # Aura 开发路线与 TODO 清单
 
-> 当前状态：`v0.1.0 Alpha`（Phase 1 / Phase 2 / Phase 3 已完成并合并至 `main`，Ruff 0 报错）
+> 当前状态：`v0.1.0 Alpha`（Phase 1 – Phase 4 规划事项已全部完成并合并至 `main`，Ruff / Mypy 0 报错）
 > 版本号原则：遵循语义化版本——Bug 修复、性能优化与小幅体验增强走修订号（如 `0.1.1`、`0.1.2`），较大功能里程碑或结构变更再升次版本号（如 `0.2.0`）。
 
 ---
@@ -41,7 +41,7 @@
 
 ## Phase 4：知识沉淀与工程分发（中长期）
 
-- [ ] **书签升级为批注笔记 + Markdown 导出**：支持为书签与段落添加笔记，并将单书笔记与精选 AI 问答导出为结构化 Markdown（兼容 Obsidian / Logseq）
-- [ ] **统一存储与 XDG 目录规范**：统一使用本地 SQLite 管理会话、书签与最近阅读记录，按 `platformdirs` / XDG 规范拆分 `config`、`data` 与可清理 `cache`
-- [ ] **静态类型检查与质量门禁**：在开发依赖与 CI 中引入 `mypy` / `pyright` / `ty` 静态类型检查
-- [ ] **个性化与正式分发**：支持自定义配色主题与键位映射，完善发布流程并推进 PyPI 与 Homebrew 正式分发
+- [x] **书签升级为批注笔记 + Markdown 导出**：`Bookmark` 扩展 `note`/`excerpt`、`EditBookmarkScreen` 支持标题/笔记/摘录、`AISidebar` 支持星标精选问答（`☆ Pin` / `Ctrl+B`），按 `E` 或书签栏 `x` 导出兼容 Obsidian / Logseq 的 YAML Frontmatter Markdown（`aura/exporter.py`、`aura/widgets/modals.py`）
+- [x] **统一存储与 XDG 目录规范**：引入 `aura/paths.py`（`platformdirs` / `XDG_*` 拆分 config/data/cache，支持 `--paths` 与 `--clear-cache`）及 `aura/storage.py`（统一 SQLite 存储书签、会话、消息和最近阅读记录，并在首次启动自动幂等迁移旧 `~/.config/aura/*.json` 数据）
+- [x] **静态类型检查与质量门禁**：在开发依赖及 GitHub CI / Release 流程中引入 `mypy`（`uv run mypy aura`）强制检查
+- [x] **个性化与正式分发**：支持 `[ui]` / `[ui.colors]` 自定义主题、`/theme` 运行时切换及 `[ui.keybindings]` 键位映射；新增 PyPI Trusted Publishing（`ENABLE_PYPI_PUBLISH` 开关）与 Homebrew Formula 模板/自动渲染（`packaging/homebrew/aura.rb`）

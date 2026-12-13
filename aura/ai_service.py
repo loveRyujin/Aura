@@ -244,6 +244,13 @@ SLASH_COMMANDS: dict[str, SlashCommand] = {
         needs_page_context=False,
         is_local=True,
     ),
+    "theme": SlashCommand(
+        name="theme",
+        description="Switch UI theme (e.g. /theme nord, /theme list)",
+        prompt_template="{args}",
+        needs_page_context=False,
+        is_local=True,
+    ),
 }
 
 

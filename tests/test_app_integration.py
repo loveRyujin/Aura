@@ -12,19 +12,20 @@ from unittest.mock import AsyncMock, patch
 import pymupdf
 import pytest
 from PIL import Image
-from textual.widgets import Checkbox, Input, Label, ListView
+from textual.widgets import Checkbox, Input, Label, ListView, TextArea
 
 from aura.app import AuraApp
 from aura.bookmarks import Bookmark
-from aura.config import AIConfig, AppConfig, EmbeddingConfig
+from aura.config import AIConfig, AppConfig, EmbeddingConfig, UIConfig
 from aura.pdf_engine import PDFEngine
 from aura.rag import RetrievedChunk
-from aura.widgets.ai_sidebar import AISidebar, ChatInput, CitationChip
+from aura.widgets.ai_sidebar import AISidebar, ChatInput, CitationChip, PinChip
 from aura.widgets.file_dialog import FileDialog, RecentFileItem
 from aura.widgets.modals import (
     BookmarksScreen,
     ConfirmDeleteScreen,
     EditBookmarkScreen,
+    ExportNotesScreen,
     GoToPageScreen,
     ModelConfigScreen,
     RenameSessionScreen,
@@ -46,6 +47,11 @@ def _create_sample_pdf(path: Path, pages: int = 4) -> Path:
 
 @pytest.fixture()
 def isolated_aura_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg_config"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg_data"))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg_cache"))
+    monkeypatch.setattr("aura.storage._DEFAULT_DB_PATH", tmp_path / "aura.db")
+    monkeypatch.setattr("aura.storage._LEGACY_DIR", tmp_path / "legacy")
     monkeypatch.setattr("aura.bookmarks._DEFAULT_PATH", tmp_path / "bookmarks.json")
     monkeypatch.setattr("aura.recent_files._DEFAULT_PATH", tmp_path / "recent.json")
     monkeypatch.setattr("aura.session._DEFAULT_DIR", tmp_path / "sessions")
@@ -750,5 +756,151 @@ class TestAuraAppIntegration:
                     await pilot.click("#cfg-apply")
                     await pilot.pause()
                     assert app._ai_service._config.resolved_model == "gpt-4o"
+
+        asyncio.run(_run())
+
+    def test_bookmark_notes_pinning_and_markdown_export(
+        self, isolated_aura_env: Path
+    ):
+        pdf_path = _create_sample_pdf(isolated_aura_env / "study.pdf", pages=3)
+        config = AppConfig(
+            ai=AIConfig(provider="openai", model="gpt-4o-mini", api_key="sk-test"),
+            embedding=EmbeddingConfig(dimension=3),
+        )
+
+        async def _fake_acompletion(**kwargs):
+            async def _gen():
+                yield SimpleNamespace(
+                    choices=[
+                        SimpleNamespace(
+                            delta=SimpleNamespace(content="Pinned answer [p.1].")
+                        )
+                    ]
+                )
+
+            return _gen()
+
+        async def _run():
+            with patch(
+                "aura.rag.RAGService.get_index_status",
+                return_value=SimpleNamespace(
+                    exists=True, ready=True, stale=False, chunk_count=3
+                ),
+            ), patch(
+                "aura.rag.RAGService.has_index_async",
+                AsyncMock(return_value=False),
+            ), patch(
+                "aura.ai_service.acompletion", side_effect=_fake_acompletion
+            ), patch.object(
+                AuraApp, "_maybe_compress_session", AsyncMock(return_value=None)
+            ):
+                app = AuraApp(file_path=pdf_path, config=config)
+                async with app.run_test() as pilot:
+                    if app._open_worker:
+                        await app._open_worker.wait()
+                    await pilot.pause()
+
+                    # Press M to create/edit bookmark note & excerpt on current page
+                    await pilot.press("M")
+                    await pilot.pause()
+                    assert isinstance(app.screen, EditBookmarkScreen)
+                    app.screen.query_one("#bookmark-title-input", Input).value = "Key Section"
+                    app.screen.query_one("#bookmark-note-input", TextArea).load_text("My study note")
+                    app.screen.query_one("#bookmark-excerpt-input", Input).value = "Verbatim quote"
+                    await pilot.click("#bookmark-save")
+                    await pilot.pause()
+
+                    bms = app._bookmarks.list_bookmarks(str(pdf_path))
+                    assert len(bms) == 1
+                    assert bms[0].note == "My study note"
+                    assert bms[0].excerpt == "Verbatim quote"
+
+                    # Ask AI a question, then pin the answer via PinChip
+                    await pilot.press("a")
+                    await pilot.pause()
+                    sidebar = app.query_one(AISidebar)
+                    ai_input = sidebar.query_one("#ai-input", ChatInput)
+                    ai_input.value = "Summarize page 1"
+                    sidebar._handle_input_submit()
+                    await asyncio.sleep(0.08)
+                    await pilot.pause()
+
+                    pin_chip = sidebar.query_one(PinChip)
+                    pin_chip.on_click()
+                    await pilot.pause()
+                    session = app._session_mgr.active_session
+                    assert session is not None
+                    assert session.messages[-1].pinned is True
+
+                    # Return focus to reader and press E to export Markdown
+                    app.query_one("#pdf-scroll").focus()
+                    await pilot.pause()
+                    await pilot.press("a")
+                    await pilot.pause()
+                    await pilot.press("E")
+                    await pilot.pause()
+                    assert isinstance(app.screen, ExportNotesScreen)
+                    export_path = isolated_aura_env / "study_notes.md"
+                    app.screen.query_one("#export-path", Input).value = str(export_path)
+                    await pilot.click("#export-confirm")
+                    await pilot.pause()
+
+                    assert export_path.exists()
+                    content = export_path.read_text(encoding="utf-8")
+                    assert "Key Section" in content
+                    assert "My study note" in content
+                    assert "> Verbatim quote" in content
+                    assert "Pinned answer [p.1]." in content
+
+        asyncio.run(_run())
+
+    def test_custom_theme_keymap_and_runtime_theme_command(
+        self, isolated_aura_env: Path
+    ):
+        pdf_path = _create_sample_pdf(isolated_aura_env / "themed.pdf", pages=4)
+        config = AppConfig(
+            ai=AIConfig(provider="openai", model="gpt-4o-mini", api_key="sk-test"),
+            embedding=EmbeddingConfig(dimension=3),
+            ui=UIConfig(
+                theme="textual-dark",
+                colors={"primary": "#7AA2F7", "accent": "#7DCFFF"},
+                keybindings={"next_page": "space"},
+            ),
+        )
+
+        async def _run():
+            with patch(
+                "aura.rag.RAGService.get_index_status",
+                return_value=SimpleNamespace(
+                    exists=True, ready=True, stale=False, chunk_count=4
+                ),
+            ):
+                app = AuraApp(file_path=pdf_path, config=config)
+                async with app.run_test() as pilot:
+                    if app._open_worker:
+                        await app._open_worker.wait()
+                    await pilot.pause()
+
+                    # Custom colors registered & applied automatically
+                    assert "custom" in app.available_themes
+                    assert app.theme == "custom"
+
+                    # Rebound next_page -> space works
+                    viewer = app.query_one(PDFViewer)
+                    assert viewer.current_page == 0
+                    await pilot.press("space")
+                    await pilot.pause()
+                    assert viewer.current_page == 1
+
+                    # Runtime /theme command switches to built-in nord theme
+                    await pilot.press("a")
+                    await pilot.pause()
+                    sidebar = app.query_one(AISidebar)
+                    ai_input = sidebar.query_one("#ai-input", ChatInput)
+                    ai_input.value = "/theme nord"
+                    sidebar._handle_input_submit()
+                    await pilot.pause()
+                    assert app.theme == "nord"
+                    assert app.config.ui.theme == "nord"
 
         asyncio.run(_run())
