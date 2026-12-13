@@ -57,6 +57,9 @@ build-backend = "hatchling.build"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+filterwarnings = [
+    "ignore:builtin type (SwigPy|swigvarlink).*has no __module__ attribute:DeprecationWarning",
+]
 
 [tool.ruff]
 target-version = "py313"
