@@ -1,6 +1,7 @@
 # Aura 开发路线与 TODO 清单
 
 > 当前状态：`v0.1.0 Alpha`（Phase 1 已完成并合并至 `main`，Ruff 0 报错，145 项测试全绿）
+> 版本号原则：遵循语义化版本——Bug 修复、性能优化与小幅体验增强走修订号（如 `0.1.1`、`0.1.2`），较大功能里程碑或结构变更再升次版本号（如 `0.2.0`）。
 
 ---
 
@@ -15,7 +16,7 @@
 
 ---
 
-## Phase 2：阅读器核心体验打磨（近期优先 / `v0.3.0`）
+## Phase 2：阅读器核心体验打磨（近期优先）
 
 - [ ] **跳转历史栈（`Ctrl+o` / `Ctrl+i`）**：记录目录、书签、搜索、`g` 跳页前的阅读位置，支持一键后退与前进（`aura/widgets/pdf_viewer.py`、`aura/app.py`）
 - [ ] **搜索体验升级**：支持页内关键词高亮、主视图 `n` / `N` 跳转下一处/上一处匹配，以及大小写敏感与正则开关（`aura/pdf_engine.py`、`aura/widgets/search_dialog.py`）
@@ -25,7 +26,7 @@
 
 ---
 
-## Phase 3：AI 阅读能力质变（核心差异化 / `v0.4.0`）
+## Phase 3：AI 阅读能力质变（核心差异化）
 
 - [ ] **RAG 引用溯源一键跳转（Citation Jump）**：引导模型在回答中附带 `[p.42]` 页码标记，在 `AISidebar` 中支持点击或快捷键直达 `PDFViewer` 对应页并预览命中片段（`aura/ai_service.py`、`aura/widgets/ai_sidebar.py`）
 - [ ] **混合检索（FTS5 + `sqlite-vec`）**：引入 SQLite 原生 FTS5 全文检索并与向量检索结果做 RRF 融合排序，提升代码标识符、公式和专有名词召回率（`aura/vector_store.py`、`aura/rag.py`）
@@ -38,7 +39,7 @@
 
 ---
 
-## Phase 4：知识沉淀与工程分发（中长期 / `v0.5.0+`）
+## Phase 4：知识沉淀与工程分发（中长期）
 
 - [ ] **书签升级为批注笔记 + Markdown 导出**：支持为书签与段落添加笔记，并将单书笔记与精选 AI 问答导出为结构化 Markdown（兼容 Obsidian / Logseq）
 - [ ] **统一存储与 XDG 目录规范**：统一使用本地 SQLite 管理会话、书签与最近阅读记录，按 `platformdirs` / XDG 规范拆分 `config`、`data` 与可清理 `cache`
