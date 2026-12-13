@@ -88,8 +88,24 @@ class ZoomMode(Enum):
 
 
 _MD_PROTECT_RE = re.compile(
-    r"(```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]+`|\]\([^)\n]+\))"
+    r"^[ \t]*(?P<fence_bt>`{3,})[^\n]*\n(?:[\s\S]*?\n)?[ \t]*(?P=fence_bt)`*[ \t]*(?=\n|$)"
+    r"|^[ \t]*(?P<fence_tilde>~{3,})[^\n]*\n(?:[\s\S]*?\n)?[ \t]*(?P=fence_tilde)~*[ \t]*(?=\n|$)"
+    r"|(?<!`)(?P<inline>`+)(?!`)[\s\S]*?(?<!`)(?P=inline)(?!`)"
+    r"|<(?i:https?://|mailto:)[^>\n]+>"
+    r"|\]\((?:[^()\n]|\([^)\n]*\))*\)"
+    r"|^[ \t]*#{1,6}(?:[ \t]+|$)"
+    r"|^[ \t]*(?:>[ \t]*)+"
+    r"|^(?=[ \t|:-]*\|)(?=[ \t|:-]*-)[ \t|:-]+$",
+    re.MULTILINE,
 )
+
+
+def _wrap_highlight_segment(text: str) -> str:
+    if not text:
+        return text
+    if "`" in text:
+        return f"**{text}**"
+    return f"**`{text}`**"
 
 
 def highlight_markdown(
@@ -113,15 +129,23 @@ def highlight_markdown(
         text = match.group(0)
         if not text:
             return text
-        if "`" in text:
-            return f"**{text}**"
-        return f"**`{text}`**"
+        if "\n" not in text:
+            return _wrap_highlight_segment(text)
+        return "\n".join(
+            _wrap_highlight_segment(line) if line.strip() else line
+            for line in text.split("\n")
+        )
 
-    segments = _MD_PROTECT_RE.split(markdown)
-    for idx in range(0, len(segments), 2):
-        if segments[idx]:
-            segments[idx] = pattern.sub(_wrap, segments[idx])
-    return "".join(segments)
+    out: list[str] = []
+    pos = 0
+    for protected in _MD_PROTECT_RE.finditer(markdown):
+        if protected.start() > pos:
+            out.append(pattern.sub(_wrap, markdown[pos : protected.start()]))
+        out.append(protected.group(0))
+        pos = protected.end()
+    if pos < len(markdown):
+        out.append(pattern.sub(_wrap, markdown[pos:]))
+    return "".join(out)
 
 
 class PageIndicator(Static):
@@ -216,6 +240,7 @@ class PDFViewer(Widget):
         self._loaded_pages: set[int] = set()
         self._loading_pages: set[int] = set()
         self._pending_removals: list[tuple[AwaitRemove, Widget]] = []
+        self._pending_refresh_events: list[asyncio.Event] = []
         self._pending_scroll_target: int | None = None
         self._pending_render: bool = False
         self._render_seq: int = 0
@@ -224,6 +249,7 @@ class PDFViewer(Widget):
         self._scroll_load_seq: int = 0
         self._resize_timer: Timer | None = None
         self._prefetch_timer: Timer | None = None
+        self._scroll_timer: Timer | None = None
         self._last_image_width: int = 0
         self._zoom_mode: ZoomMode = ZoomMode.FIT_WIDTH
         self._zoom_scale: float = 1.0
@@ -245,10 +271,19 @@ class PDFViewer(Widget):
         self.query_one("#page-bar").display = False
         self.query_one("#pdf-image").display = False
         self.query_one("#pdf-content").display = False
-        self.set_interval(0.2, self._check_scroll)
+        self._scroll_timer = self.set_interval(0.2, self._check_scroll)
 
     def on_unmount(self) -> None:
+        if self._scroll_timer is not None:
+            self._scroll_timer.stop()
+            self._scroll_timer = None
         self._stop_timers()
+        self._wake_refresh_waiters()
+
+    def _wake_refresh_waiters(self) -> None:
+        for event in self._pending_refresh_events:
+            event.set()
+        self._pending_refresh_events.clear()
 
     def _stop_timers(self) -> None:
         if self._resize_timer is not None:
@@ -286,7 +321,8 @@ class PDFViewer(Widget):
             img_widget.styles.width = "auto"
             img_widget.styles.height = "100%"
         elif self._zoom_mode == ZoomMode.CUSTOM:
-            target_cols = max(20, int(max(cols, 80) * self._zoom_scale))
+            base_cols = cols if cols > 0 else 80
+            target_cols = max(20, int(base_cols * self._zoom_scale))
             img_widget.styles.width = target_cols
             img_widget.styles.height = "auto"
         else:
@@ -385,11 +421,12 @@ class PDFViewer(Widget):
         self.query_one("#pdf-scroll").display = True
         self.query_one("#page-bar").display = True
 
-        target = min(max(0, initial_page), max(0, engine.page_count - 1))
+        total = max(0, engine.page_count)
+        target = min(max(0, initial_page), max(0, total - 1))
         indicator = self.query_one(PageIndicator)
         indicator.search_status = ""
         self._sync_zoom_indicator()
-        indicator.total = engine.page_count
+        indicator.total = total
         indicator.page = target
         self.current_page = target
         self._rebuild()
@@ -400,8 +437,9 @@ class PDFViewer(Widget):
         indicator = self.query_one(PageIndicator)
         indicator.page = value
         if self._engine:
-            indicator.total = self._engine.page_count
-            self.post_message(self.PageChanged(value, self._engine.page_count))
+            total = max(0, self._engine.page_count)
+            indicator.total = total
+            self.post_message(self.PageChanged(value, total))
 
     def watch_view_mode(self, _value: ViewMode) -> None:
         self.query_one(PageIndicator).mode = _value
@@ -447,6 +485,13 @@ class PDFViewer(Widget):
 
         self._clear_dynamic_pages()
 
+        if self._engine.page_count <= 0:
+            img_widget.display = False
+            md_widget.display = True
+            md_widget.update("Document has no pages")
+            self.query_one("#pdf-scroll").scroll_home(animate=False)
+            return
+
         if self.view_mode == ViewMode.IMAGE:
             md_widget.display = False
             img_widget.display = True
@@ -471,7 +516,7 @@ class PDFViewer(Widget):
 
     def _show_single_page(self) -> None:
         """Update the single Markdown widget to show current_page."""
-        if not self._engine:
+        if not self._engine or self._engine.page_count <= 0:
             return
         md_widget = self.query_one("#pdf-content", Markdown)
         md_widget.update("Loading page...")
@@ -494,13 +539,14 @@ class PDFViewer(Widget):
         self._loading_pages.clear()
         self._pending_scroll_target = None
         self._scroll_load_seq += 1
+        self._wake_refresh_waiters()
 
     def _load_dynamic_pages(
         self, start: int, end: int, scroll_to: int | None = None
     ) -> None:
         """Load and mount Markdown widgets for pages [start, end) asynchronously."""
         engine = self._engine
-        if not engine or getattr(engine, "_closed", False):
+        if not engine or getattr(engine, "_closed", False) or engine.page_count <= 0:
             return
         app = self._get_app()
         if app is None:
@@ -535,6 +581,16 @@ class PDFViewer(Widget):
             group="pdf-continuous",
         )
 
+    def _is_continuous_load_stale(self, engine: PDFEngine, seq: int) -> bool:
+        return (
+            seq != self._scroll_load_seq
+            or self._engine is not engine
+            or getattr(engine, "_closed", False)
+            or not self.is_mounted
+            or self.view_mode != ViewMode.TEXT
+            or self.scroll_mode != ScrollMode.CONTINUOUS
+        )
+
     async def _load_dynamic_pages_async(
         self,
         engine: PDFEngine,
@@ -557,6 +613,19 @@ class PDFViewer(Widget):
                 rem, widget = self._pending_removals.pop(0)
                 if widget.parent is not None:
                     await rem
+
+            if self._is_continuous_load_stale(engine, seq):
+                if scroll_to is not None and self._pending_scroll_target == scroll_to:
+                    self._pending_scroll_target = None
+                return
+
+            await self._mount_dynamic_pages_async(
+                engine,
+                page_contents,
+                engine.page_count,
+                seq,
+                scroll_to=scroll_to,
+            )
         except Exception:
             if scroll_to is not None and self._pending_scroll_target == scroll_to:
                 self._pending_scroll_target = None
@@ -564,39 +633,22 @@ class PDFViewer(Widget):
                 return
             raise
         finally:
-            self._loading_pages.difference_update(pages_to_load)
+            if seq == self._scroll_load_seq:
+                self._loading_pages.difference_update(pages_to_load)
 
-        if (
-            seq != self._scroll_load_seq
-            or self._engine is not engine
-            or getattr(engine, "_closed", False)
-            or not self.is_mounted
-            or self.view_mode != ViewMode.TEXT
-            or self.scroll_mode != ScrollMode.CONTINUOUS
-        ):
-            if scroll_to is not None and self._pending_scroll_target == scroll_to:
-                self._pending_scroll_target = None
-            return
-
-        self._mount_dynamic_pages(page_contents, engine.page_count, scroll_to=scroll_to)
-
-    def _mount_dynamic_pages(
+    def _build_dynamic_page_widgets(
         self,
         page_contents: list[tuple[int, str]],
         total_pages: int,
-        scroll_to: int | None = None,
-    ) -> None:
-        """Mount fetched Markdown pages into #pdf-scroll and evict far pages."""
-        if not self.is_mounted or not self._engine:
-            return
-        scroll = self.query_one("#pdf-scroll")
-        img_widget = self.query_one("#pdf-image", TIImage)
-
+    ) -> tuple[list[int], list[Widget]]:
+        """Build separator and Markdown widgets for unloaded pages."""
+        mounted_pages: list[int] = []
         batch: list[Widget] = []
         for p, md in page_contents:
             if p in self._loaded_pages:
                 continue
             self._loaded_pages.add(p)
+            mounted_pages.append(p)
             batch.append(
                 Static(
                     f"── Page {p + 1} / {total_pages} ──",
@@ -620,26 +672,176 @@ class PDFViewer(Widget):
                     id=f"page-{p}",
                 )
             )
-        if batch:
-            scroll.mount_all(batch, before=img_widget)
+        return mounted_pages, batch
+
+    async def _mount_dynamic_pages_async(
+        self,
+        engine: PDFEngine,
+        page_contents: list[tuple[int, str]],
+        total_pages: int,
+        seq: int,
+        scroll_to: int | None = None,
+    ) -> None:
+        """Mount fetched Markdown pages into #pdf-scroll and evict far pages."""
+        if not self.is_mounted or self._engine is not engine:
+            return
+        scroll = self.query_one("#pdf-scroll")
+        img_widget = self.query_one("#pdf-image", TIImage)
+
+        unloaded = [
+            (p, md)
+            for p, md in sorted(page_contents, key=lambda item: item[0])
+            if p not in self._loaded_pages
+        ]
+        if unloaded:
+            existing_pages = sorted(self._loaded_pages)
+            grouped: list[tuple[int | None, list[tuple[int, str]]]] = []
+            for p, md in unloaded:
+                anchor_page = next((ep for ep in existing_pages if ep > p), None)
+                if grouped and grouped[-1][0] == anchor_page:
+                    grouped[-1][1].append((p, md))
+                else:
+                    grouped.append((anchor_page, [(p, md)]))
+
+            for anchor_page, group_items in grouped:
+                if self._is_continuous_load_stale(engine, seq):
+                    return
+                anchor_widget: Widget | None = None
+                before_widget: Widget = img_widget
+                is_prepend = False
+                if anchor_page is not None:
+                    try:
+                        candidate = self.query_one(f"#sep-{anchor_page}")
+                        if candidate.parent is scroll:
+                            anchor_widget = candidate
+                            before_widget = candidate
+                            is_prepend = anchor_page <= self.current_page or (
+                                bool(existing_pages)
+                                and group_items[0][0] < existing_pages[0]
+                            )
+                    except Exception:
+                        anchor_widget = None
+
+                mounted_pages, batch = self._build_dynamic_page_widgets(
+                    group_items, total_pages
+                )
+                if not batch:
+                    continue
+
+                anchor_y_before = (
+                    anchor_widget.virtual_region.y if anchor_widget is not None else 0
+                )
+                anchor_laid_out = (
+                    anchor_widget.outer_size.height > 0
+                    if anchor_widget is not None
+                    else False
+                )
+                await scroll.mount_all(batch, before=before_widget)
+                if self._is_continuous_load_stale(engine, seq):
+                    self._remove_dynamic_widgets(batch)
+                    for p in mounted_pages:
+                        self._loaded_pages.discard(p)
+                    return
+
+                if is_prepend and anchor_widget is not None:
+                    await self._compensate_prepend_scroll_async(
+                        scroll,
+                        anchor_widget,
+                        anchor_y_before,
+                        anchor_laid_out,
+                        batch,
+                        seq,
+                    )
 
         self._evict_far_pages()
 
         if scroll_to is not None:
             if scroll_to in self._loaded_pages:
-                def _scroll_later(target: int = scroll_to) -> None:
-                    if self._pending_scroll_target == target:
-                        self._pending_scroll_target = None
-                    try:
-                        self.query_one(f"#sep-{target}").scroll_visible(
-                            top=True, animate=False
-                        )
-                    except Exception:
-                        pass
+                refresh_done = asyncio.Event()
+                self._pending_refresh_events.append(refresh_done)
 
-                self.call_after_refresh(_scroll_later)
+                def _scroll_later(target: int = scroll_to) -> None:
+                    try:
+                        if self._pending_scroll_target == target:
+                            self._pending_scroll_target = None
+                        if seq == self._scroll_load_seq and self.is_mounted:
+                            try:
+                                self.query_one(f"#sep-{target}").scroll_visible(
+                                    top=True, animate=False, immediate=True
+                                )
+                            except Exception:
+                                pass
+                    finally:
+                        if refresh_done in self._pending_refresh_events:
+                            self._pending_refresh_events.remove(refresh_done)
+                        refresh_done.set()
+
+                if self.call_after_refresh(_scroll_later):
+                    await refresh_done.wait()
+                else:
+                    if refresh_done in self._pending_refresh_events:
+                        self._pending_refresh_events.remove(refresh_done)
+                    if self._pending_scroll_target == scroll_to:
+                        self._pending_scroll_target = None
             elif self._pending_scroll_target == scroll_to:
                 self._pending_scroll_target = None
+
+    async def _compensate_prepend_scroll_async(
+        self,
+        scroll: Widget,
+        anchor_widget: Widget,
+        anchor_y_before: int,
+        anchor_laid_out: bool,
+        batch: list[Widget],
+        seq: int,
+    ) -> None:
+        """Wait for layout after prepending pages, then restore scroll anchor."""
+        refresh_done = asyncio.Event()
+        self._pending_refresh_events.append(refresh_done)
+
+        def _compensate() -> None:
+            try:
+                if (
+                    seq == self._scroll_load_seq
+                    and self.is_mounted
+                    and anchor_widget.parent is scroll
+                ):
+                    if anchor_laid_out:
+                        added_height = max(
+                            0, anchor_widget.virtual_region.y - anchor_y_before
+                        )
+                    else:
+                        added_height = self._widgets_layout_height(batch)
+                    if added_height > 0:
+                        scroll.scroll_to(
+                            y=scroll.scroll_y + added_height,
+                            animate=False,
+                            immediate=True,
+                        )
+            finally:
+                if refresh_done in self._pending_refresh_events:
+                    self._pending_refresh_events.remove(refresh_done)
+                refresh_done.set()
+
+        if self.call_after_refresh(_compensate):
+            await refresh_done.wait()
+        elif refresh_done in self._pending_refresh_events:
+            self._pending_refresh_events.remove(refresh_done)
+
+    @staticmethod
+    def _widgets_layout_height(widgets: list[Widget]) -> int:
+        """Compute total vertical layout space (including margins) of *widgets*."""
+        total = 0
+        prev_bottom = 0
+        for w in widgets:
+            h = w.outer_size.height
+            if h <= 0:
+                continue
+            margin = w.styles.margin
+            total += max(prev_bottom, margin.top) + h
+            prev_bottom = margin.bottom
+        total += prev_bottom
+        return total
 
     def _remove_dynamic_widgets(self, widgets: list[Widget]) -> None:
         """Remove dynamic widgets and track them until detached from DOM."""
@@ -655,44 +857,53 @@ class PDFViewer(Widget):
             return
         min_keep = self.current_page - 10
         max_keep = self.current_page + 15
-        to_evict = [
-            p for p in list(self._loaded_pages) if p < min_keep or p > max_keep
-        ]
+        to_evict = sorted(
+            p for p in self._loaded_pages if p < min_keep or p > max_keep
+        )
         if not to_evict:
             return
         widgets: list[Widget] = []
+        top_removed: list[Widget] = []
         for p in to_evict:
+            page_widgets: list[Widget] = []
             for selector in (f"#sep-{p}", f"#page-{p}"):
                 try:
-                    widgets.append(self.query_one(selector))
+                    w = self.query_one(selector)
+                    widgets.append(w)
+                    page_widgets.append(w)
                 except Exception:
                     pass
+            if p < self.current_page:
+                top_removed.extend(page_widgets)
             self._loaded_pages.discard(p)
+        if top_removed:
+            removed_height = self._widgets_layout_height(top_removed)
+            if removed_height > 0:
+                try:
+                    scroll = self.query_one("#pdf-scroll")
+                    scroll.scroll_to(
+                        y=max(0.0, scroll.scroll_y - removed_height),
+                        animate=False,
+                        immediate=True,
+                    )
+                except Exception:
+                    pass
         if widgets:
             self._remove_dynamic_widgets(widgets)
 
     # ── Scroll-driven page loading (CONTINUOUS only) ─────────────
 
     def _check_scroll(self) -> None:
-        """Periodic: load-ahead near bottom + track visible page."""
+        """Periodic: track visible page, load-ahead at both ends, and evict far pages."""
         try:
             if (
                 not self._engine
+                or self._engine.page_count <= 0
                 or self.view_mode != ViewMode.TEXT
                 or self.scroll_mode != ScrollMode.CONTINUOUS
                 or not self._loaded_pages
             ):
                 return
-
-            scroll = self.query_one("#pdf-scroll")
-            if scroll.max_scroll_y > 0 and scroll.scroll_y >= scroll.max_scroll_y * 0.7:
-                max_loaded = max(self._loaded_pages)
-                if max_loaded < self._engine.page_count - 1:
-                    next_end = min(
-                        max_loaded + self._LOAD_AHEAD + 1,
-                        self._engine.page_count,
-                    )
-                    self._load_dynamic_pages(max_loaded + 1, next_end)
 
             if (
                 not self._pending_render
@@ -700,7 +911,33 @@ class PDFViewer(Widget):
                 and not self._loading_pages
             ):
                 self._update_visible_page()
-            self._evict_far_pages()
+
+            scroll = self.query_one("#pdf-scroll")
+            if self._pending_scroll_target is None:
+                min_loaded = min(self._loaded_pages)
+                max_loaded = max(self._loaded_pages)
+                if (
+                    scroll.max_scroll_y > 0
+                    and scroll.scroll_y >= scroll.max_scroll_y * 0.7
+                    and max_loaded < self._engine.page_count - 1
+                    and not any(p >= max_loaded for p in self._loading_pages)
+                ):
+                    next_end = min(
+                        max_loaded + self._LOAD_AHEAD + 1,
+                        self._engine.page_count,
+                    )
+                    self._load_dynamic_pages(max_loaded + 1, next_end)
+
+                if (
+                    scroll.scroll_y <= 5
+                    and min_loaded > 0
+                    and not any(p <= min_loaded for p in self._loading_pages)
+                ):
+                    prev_start = max(0, min_loaded - self._LOAD_AHEAD)
+                    self._load_dynamic_pages(prev_start, min_loaded)
+
+            if not self._loading_pages:
+                self._evict_far_pages()
         except Exception:
             pass
 
@@ -726,7 +963,7 @@ class PDFViewer(Widget):
     # ── Image rendering (single-page) ────────────────────────────
 
     def _schedule_image_render(self) -> None:
-        if not self._engine:
+        if not self._engine or self._engine.page_count <= 0:
             return
         app = self._get_app()
         if app is None:
@@ -820,7 +1057,11 @@ class PDFViewer(Widget):
             raise
 
     def _schedule_text_render(self, page: int) -> None:
-        if not self._engine:
+        if (
+            not self._engine
+            or self._engine.page_count <= 0
+            or not (0 <= page < self._engine.page_count)
+        ):
             return
         app = self._get_app()
         if app is None:
@@ -848,7 +1089,7 @@ class PDFViewer(Widget):
         if seq != self._render_seq:
             return
         self._pending_render = False
-        if not self._engine:
+        if not self._engine or self._engine.page_count <= 0:
             return
         if self._get_app() is None:
             return
@@ -868,7 +1109,7 @@ class PDFViewer(Widget):
     def _prefetch_adjacent(self) -> None:
         """Schedule background cache warm-up for nearby pages."""
         engine = self._engine
-        if not engine or getattr(engine, "_closed", False):
+        if not engine or getattr(engine, "_closed", False) or engine.page_count <= 0:
             return
         if self._get_app() is None:
             return
@@ -907,7 +1148,11 @@ class PDFViewer(Widget):
         """Prefetch a single page off the UI thread, then chain to next."""
         self._prefetch_timer = None
         engine = self._engine
-        if not engine or getattr(engine, "_closed", False):
+        if (
+            not engine
+            or getattr(engine, "_closed", False)
+            or not (0 <= page_num < engine.page_count)
+        ):
             return
         app = self._get_app()
         if app is None:
@@ -992,34 +1237,35 @@ class PDFViewer(Widget):
         self.current_page = page
         self._schedule_render()
 
-    def jump_back(self) -> bool:
-        if not self._engine or not self._back_stack:
+    def _jump_stack(self, source: list[int], dest: list[int]) -> bool:
+        if not self._engine or self._engine.page_count <= 0:
             return False
-        target = self._back_stack.pop()
-        if target != self.current_page and (
-            not self._forward_stack or self._forward_stack[-1] != self.current_page
+        total = self._engine.page_count
+        target: int | None = None
+        while source:
+            candidate = source.pop()
+            if 0 <= candidate < total and candidate != self.current_page:
+                target = candidate
+                break
+        if target is None:
+            return False
+        if 0 <= self.current_page < total and (
+            not dest or dest[-1] != self.current_page
         ):
-            self._forward_stack.append(self.current_page)
-            if len(self._forward_stack) > self._MAX_JUMP_HISTORY:
-                self._forward_stack.pop(0)
+            dest.append(self.current_page)
+            if len(dest) > self._MAX_JUMP_HISTORY:
+                dest.pop(0)
         self.go_to_page(target, record_history=False)
         return True
+
+    def jump_back(self) -> bool:
+        return self._jump_stack(self._back_stack, self._forward_stack)
 
     def jump_forward(self) -> bool:
-        if not self._engine or not self._forward_stack:
-            return False
-        target = self._forward_stack.pop()
-        if target != self.current_page and (
-            not self._back_stack or self._back_stack[-1] != self.current_page
-        ):
-            self._back_stack.append(self.current_page)
-            if len(self._back_stack) > self._MAX_JUMP_HISTORY:
-                self._back_stack.pop(0)
-        self.go_to_page(target, record_history=False)
-        return True
+        return self._jump_stack(self._forward_stack, self._back_stack)
 
     def first_page(self) -> None:
-        if not self._engine:
+        if not self._engine or self._engine.page_count <= 0:
             return
         if self.current_page == 0:
             self.query_one("#pdf-scroll").scroll_home(animate=False)
@@ -1047,46 +1293,50 @@ class PDFViewer(Widget):
         step = max(1, scroll.size.height // 2)
         scroll.scroll_relative(y=direction * step, animate=False)
 
+    def _can_zoom_image(self) -> bool:
+        return (
+            self._engine is not None
+            and self._engine.page_count > 0
+            and self.view_mode == ViewMode.IMAGE
+        )
+
+    def _apply_zoom_change(self) -> None:
+        self._sync_zoom_indicator()
+        self._schedule_image_render()
+        self._prefetch_adjacent()
+
     def zoom_in(self) -> None:
-        if not self._engine or self.view_mode != ViewMode.IMAGE:
+        if not self._can_zoom_image():
             return
         base = 1.0 if self._zoom_mode != ZoomMode.CUSTOM else self._zoom_scale
         self._zoom_mode = ZoomMode.CUSTOM
         self._zoom_scale = min(self._MAX_ZOOM, round(base + self._ZOOM_STEP, 2))
-        self._sync_zoom_indicator()
-        self._schedule_image_render()
-        self._prefetch_adjacent()
+        self._apply_zoom_change()
 
     def zoom_out(self) -> None:
-        if not self._engine or self.view_mode != ViewMode.IMAGE:
+        if not self._can_zoom_image():
             return
         base = 1.0 if self._zoom_mode != ZoomMode.CUSTOM else self._zoom_scale
         self._zoom_mode = ZoomMode.CUSTOM
         self._zoom_scale = max(self._MIN_ZOOM, round(base - self._ZOOM_STEP, 2))
-        self._sync_zoom_indicator()
-        self._schedule_image_render()
-        self._prefetch_adjacent()
+        self._apply_zoom_change()
 
     def zoom_reset(self) -> None:
-        if not self._engine or self.view_mode != ViewMode.IMAGE:
+        if not self._can_zoom_image():
             return
         self._zoom_mode = ZoomMode.FIT_WIDTH
         self._zoom_scale = 1.0
-        self._sync_zoom_indicator()
-        self._schedule_image_render()
-        self._prefetch_adjacent()
+        self._apply_zoom_change()
 
     def toggle_fit_mode(self) -> None:
-        if not self._engine or self.view_mode != ViewMode.IMAGE:
+        if not self._can_zoom_image():
             return
         if self._zoom_mode == ZoomMode.FIT_HEIGHT:
             self._zoom_mode = ZoomMode.FIT_WIDTH
         else:
             self._zoom_mode = ZoomMode.FIT_HEIGHT
         self._zoom_scale = 1.0
-        self._sync_zoom_indicator()
-        self._schedule_image_render()
-        self._prefetch_adjacent()
+        self._apply_zoom_change()
 
     def set_search_highlight(
         self,
@@ -1144,6 +1394,10 @@ class PDFViewer(Widget):
             pass
 
     def get_current_text(self) -> str:
-        if not self._engine:
+        if (
+            not self._engine
+            or self._engine.page_count <= 0
+            or not (0 <= self.current_page < self._engine.page_count)
+        ):
             return ""
         return self._engine.get_page_markdown(self.current_page)

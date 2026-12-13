@@ -55,9 +55,15 @@ class PDFEngine:
         self._max_image_cache = max(0, max_image_cache)
         self._cache: OrderedDict[int, str] = OrderedDict()
         self._image_cache: OrderedDict[tuple[int, int], Any] = OrderedDict()
+        self._toc_cache: tuple[TOCEntry, ...] | None = None
         self._doc = pymupdf.open(str(self._path))
         self._page_count: int = len(self._doc)
-        self._toc_cache: tuple[TOCEntry, ...] | None = tuple(
+        if self._page_count <= 0:
+            self._closed = True
+            if not self._doc.is_closed:
+                self._doc.close()
+            raise ValueError("Document contains no pages")
+        self._toc_cache = tuple(
             TOCEntry(level=level, title=title, page=page - 1)
             for level, title, page in self._doc.get_toc()
         )
@@ -82,6 +88,15 @@ class PDFEngine:
         with self._cache_lock:
             return (page_num, width) in self._image_cache
 
+    def _extract_markdown_pages(self, pages: list[int]) -> str:
+        """Extract Markdown for *pages*, falling back to plain text on error."""
+        try:
+            return pymupdf4llm.to_markdown(
+                self._doc, pages=pages, use_ocr=False
+            )
+        except Exception:
+            return "\n\n".join(self._doc[p].get_text("text") for p in pages)
+
     def get_page_markdown(self, page_num: int) -> str:
         """Return Markdown text for a single page (0-indexed)."""
         with self._cache_lock:
@@ -96,12 +111,7 @@ class PDFEngine:
                 if page_num in self._cache:
                     self._cache.move_to_end(page_num)
                     return self._cache[page_num]
-            try:
-                md = pymupdf4llm.to_markdown(
-                    self._doc, pages=[page_num], use_ocr=False
-                )
-            except Exception:
-                md = self._doc[page_num].get_text("text")
+            md = self._extract_markdown_pages([page_num])
 
         with self._cache_lock:
             if not self._closed and self._max_text_cache > 0:
@@ -142,6 +152,8 @@ class PDFEngine:
         entries = self.get_toc()
         current_section = ""
         for e in entries:
+            if e.page < 0:
+                continue
             if e.page <= page_num:
                 current_section = e.title
             else:
@@ -190,7 +202,9 @@ class PDFEngine:
 
     def get_full_text(self, max_pages: int | None = None) -> str:
         """Return Markdown text for the entire document (or first N pages)."""
-        with self._lock:
+        with self._doc_lock:
+            if self._closed or self._doc.is_closed:
+                raise ValueError("document closed")
             total = (
                 min(max(0, max_pages), len(self._doc))
                 if max_pages is not None
@@ -198,22 +212,18 @@ class PDFEngine:
             )
             if total == 0:
                 return ""
-            pages = list(range(total))
-            return pymupdf4llm.to_markdown(
-                self._doc, pages=pages, use_ocr=False
-            )
+            return self._extract_markdown_pages(list(range(total)))
 
     def get_page_range_text(self, start: int, end: int) -> str:
         """Return Markdown for a range of pages [start, end) (0-indexed)."""
-        with self._lock:
+        with self._doc_lock:
+            if self._closed or self._doc.is_closed:
+                raise ValueError("document closed")
             start = max(0, start)
             end = min(end, len(self._doc))
             if start >= end:
                 return ""
-            pages = list(range(start, end))
-            return pymupdf4llm.to_markdown(
-                self._doc, pages=pages, use_ocr=False
-            )
+            return self._extract_markdown_pages(list(range(start, end)))
 
     def render_page_pixmap(self, page_num: int, width: int) -> pymupdf.Pixmap:
         """Rasterize a page to a Pixmap scaled to fit the given width in pixels."""
