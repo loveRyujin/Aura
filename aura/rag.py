@@ -115,6 +115,7 @@ class RAGService:
         engine: PDFEngine,
         book_path: str,
         on_progress: Callable[[int, int], None] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> int:
         """Chunk the document, embed all chunks, and store them.
 
@@ -122,43 +123,63 @@ class RAGService:
         """
         normalized = self._normalize_path(book_path)
         store = self._get_store(normalized)
-        status = await asyncio.to_thread(self.get_index_status, normalized)
-        if status.ready:
-            return 0
-        if status.stale:
-            await asyncio.to_thread(store.clear)
+        try:
+            if cancel_event is not None and cancel_event.is_set():
+                return 0
 
-        chunks = await asyncio.to_thread(
-            chunk_document,
-            engine,
-            self._config.chunk_size,
-            self._config.chunk_overlap,
-        )
-        if not chunks:
-            return 0
+            status = await asyncio.to_thread(self.get_index_status, normalized)
+            if status.ready:
+                return 0
+            if status.stale:
+                await asyncio.to_thread(store.clear)
 
-        total = len(chunks)
-        all_embeddings: list[list[float]] = []
+            chunks = await asyncio.to_thread(
+                chunk_document,
+                engine,
+                self._config.chunk_size,
+                self._config.chunk_overlap,
+                cancel_event,
+            )
+            if not chunks or (cancel_event is not None and cancel_event.is_set()):
+                return 0
 
-        for start in range(0, total, _EMBED_BATCH):
-            batch = chunks[start : start + _EMBED_BATCH]
-            texts = [c.text for c in batch]
-            embs = await self._embedder.embed_texts(texts)
-            all_embeddings.extend(embs)
-            if on_progress:
-                on_progress(min(start + _EMBED_BATCH, total), total)
+            total = len(chunks)
+            all_embeddings: list[list[float]] = []
 
-        def _write_index() -> None:
-            store.add_chunks(chunks, all_embeddings)
-            mtime = self._file_mtime(normalized)
-            if mtime is not None:
-                store.set_metadata("file_mtime", mtime)
-            store.set_metadata("chunk_count", str(total))
-            for key, value in self._expected_metadata().items():
-                store.set_metadata(key, value)
+            for start in range(0, total, _EMBED_BATCH):
+                if cancel_event is not None and cancel_event.is_set():
+                    return 0
+                batch = chunks[start : start + _EMBED_BATCH]
+                texts = [c.text for c in batch]
+                embs = await self._embedder.embed_texts(texts)
+                if cancel_event is not None and cancel_event.is_set():
+                    return 0
+                all_embeddings.extend(embs)
+                if on_progress:
+                    on_progress(min(start + _EMBED_BATCH, total), total)
 
-        await asyncio.to_thread(_write_index)
-        return total
+            if cancel_event is not None and cancel_event.is_set():
+                return 0
+
+            def _write_index() -> None:
+                if cancel_event is not None and cancel_event.is_set():
+                    return
+                store.add_chunks(chunks, all_embeddings)
+                mtime = self._file_mtime(normalized)
+                if mtime is not None:
+                    store.set_metadata("file_mtime", mtime)
+                store.set_metadata("chunk_count", str(total))
+                for key, value in self._expected_metadata().items():
+                    store.set_metadata(key, value)
+
+            await asyncio.to_thread(_write_index)
+            if cancel_event is not None and cancel_event.is_set():
+                return 0
+            return total
+        except asyncio.CancelledError:
+            if cancel_event is not None:
+                cancel_event.set()
+            raise
 
     async def retrieve(
         self,

@@ -82,12 +82,18 @@ class TOCPanel(Widget):
     }
     """
 
+    _EXPAND_ALL_LIMIT = 80
+
     class EntrySelected(Message):
         """Emitted when a TOC entry is clicked."""
 
         def __init__(self, page: int) -> None:
             super().__init__()
             self.page = page
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._pending_entries: list[TOCEntry] | None = None
 
     def compose(self) -> ComposeResult:
         yield ResizeHandle()
@@ -101,7 +107,15 @@ class TOCPanel(Widget):
         tree.auto_expand = False
 
     def load_toc(self, entries: list[TOCEntry]) -> None:
-        """Populate the tree from TOC entries."""
+        """Populate the tree from TOC entries (deferred while hidden)."""
+        if self.has_class("hidden"):
+            self._pending_entries = list(entries)
+            return
+        self._pending_entries = None
+        self._populate_tree(entries)
+
+    def _populate_tree(self, entries: list[TOCEntry]) -> None:
+        """Build the Textual Tree widget from TOC entries."""
         tree = self.query_one(Tree)
         tree.clear()
 
@@ -123,7 +137,10 @@ class TOCPanel(Widget):
                 node = parent.add_leaf(entry.title, data=entry.page)
             node_stack.append(node)
 
-        tree.root.expand_all()
+        if len(entries) <= self._EXPAND_ALL_LIMIT:
+            tree.root.expand_all()
+        else:
+            tree.root.expand()
 
     @staticmethod
     def _find_branch_indices(entries: list[TOCEntry]) -> set[int]:
@@ -143,3 +160,7 @@ class TOCPanel(Widget):
 
     def toggle(self) -> None:
         self.toggle_class("hidden")
+        if not self.has_class("hidden") and self._pending_entries is not None:
+            entries = self._pending_entries
+            self._pending_entries = None
+            self._populate_tree(entries)

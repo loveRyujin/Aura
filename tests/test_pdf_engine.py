@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
@@ -13,9 +14,12 @@ import pytest
 from textual.app import App, ComposeResult
 from textual.events import Resize
 from textual.geometry import Size
+from textual.widgets import Tree
 
+from aura.chunker import chunk_document
 from aura.pdf_engine import PDFEngine, TOCEntry
 from aura.widgets.pdf_viewer import PDFViewer, ScrollMode, ViewMode
+from aura.widgets.toc_panel import TOCPanel
 
 
 def _create_pdf(
@@ -392,5 +396,127 @@ class TestPDFViewerAsyncAndEviction:
                 engine.close()
                 viewer._prefetch_one(10)
                 await app.workers.wait_for_complete()
+
+        asyncio.run(_run())
+
+
+class TestLockFreeMetadataAndChunkerIsolation:
+    def test_metadata_and_cache_checks_do_not_block_on_doc_lock(
+        self, tmp_path: Path
+    ) -> None:
+        pages = [f"Page {i} content" for i in range(4)]
+        toc = [[1, "Intro", 1], [1, "Chapter 2", 3]]
+        pdf_file = _create_pdf(tmp_path / "lockfree.pdf", pages, toc=toc)
+        engine = PDFEngine(pdf_file)
+        try:
+            engine.get_page_markdown(0)
+
+            ready = threading.Event()
+            release = threading.Event()
+
+            def _hold_doc_lock() -> None:
+                with engine._doc_lock:
+                    ready.set()
+                    release.wait(timeout=2.0)
+
+            holder = threading.Thread(target=_hold_doc_lock)
+            holder.start()
+            assert ready.wait(timeout=1.0)
+
+            try:
+                assert engine.page_count == 4
+                assert len(engine.get_toc()) == 2
+                assert engine.get_section_for_page(2) == "Chapter 2"
+                assert engine.is_page_cached(0) is True
+                assert engine.is_page_cached(1) is False
+                assert engine.is_image_cached(0, 400) is False
+            finally:
+                release.set()
+                holder.join(timeout=2.0)
+        finally:
+            engine.close()
+
+    def test_chunk_document_isolated_from_engine_cache_and_supports_cancel(
+        self, tmp_path: Path
+    ) -> None:
+        pages = [f"Chunk page {i}\n\nBody text {i}" for i in range(6)]
+        toc = [[1, "Part 1", 1], [1, "Part 2", 4]]
+        pdf_file = _create_pdf(tmp_path / "chunk_iso.pdf", pages, toc=toc)
+        engine = PDFEngine(pdf_file, max_text_cache=2)
+        try:
+            engine.get_page_markdown(0)
+            assert engine.is_page_cached(0)
+
+            ready = threading.Event()
+            release = threading.Event()
+
+            def _hold_doc_lock() -> None:
+                with engine._doc_lock:
+                    ready.set()
+                    release.wait(timeout=2.0)
+
+            holder = threading.Thread(target=_hold_doc_lock)
+            holder.start()
+            assert ready.wait(timeout=1.0)
+
+            try:
+                chunks = chunk_document(engine, chunk_size=500, chunk_overlap=50)
+                assert len(chunks) == 6
+                assert chunks[0].section == "Part 1"
+                assert chunks[3].section == "Part 2"
+                # Must not pollute or evict PDFEngine's viewer markdown cache.
+                assert list(engine._cache.keys()) == [0]
+            finally:
+                release.set()
+                holder.join(timeout=2.0)
+
+            cancel = threading.Event()
+            cancel.set()
+            assert chunk_document(engine, cancel_event=cancel) == []
+        finally:
+            engine.close()
+
+
+class _TOCHostApp(App):
+    def compose(self) -> ComposeResult:
+        yield TOCPanel()
+
+
+class TestTOCPanelLazyAndBounded:
+    def test_lazy_load_while_hidden_and_bounded_expand_for_large_toc(self) -> None:
+        entries = [TOCEntry(level=1, title=f"Chapter {i}", page=i) for i in range(5)]
+        entries.append(TOCEntry(level=2, title="Nested", page=4))
+
+        large_entries: list[TOCEntry] = []
+        for i in range(90):
+            large_entries.append(TOCEntry(level=1, title=f"Top {i}", page=i))
+            large_entries.append(TOCEntry(level=2, title=f"Sub {i}", page=i))
+
+        async def _run() -> None:
+            app = _TOCHostApp()
+            async with app.run_test() as pilot:
+                panel = app.query_one(TOCPanel)
+                tree = panel.query_one(Tree)
+                panel.add_class("hidden")
+
+                # Loading while hidden defers populating the tree.
+                panel.load_toc(entries)
+                await pilot.pause()
+                assert len(tree.root.children) == 0
+                assert panel._pending_entries is not None
+
+                # Toggling visible populates pending entries.
+                panel.toggle()
+                await pilot.pause()
+                assert not panel.has_class("hidden")
+                assert panel._pending_entries is None
+                assert len(tree.root.children) == 5
+
+                # Large TOC (>80 entries) only expands root, not nested branches.
+                panel.load_toc(large_entries)
+                await pilot.pause()
+                assert len(tree.root.children) == 90
+                assert tree.root.is_expanded is True
+                assert tree.root.children[0].is_expanded is False
 
         asyncio.run(_run())

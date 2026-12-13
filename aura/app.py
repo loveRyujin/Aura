@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import threading
+from functools import partial
 from pathlib import Path
 
 from rich.markup import escape as escape_markup
@@ -81,6 +83,9 @@ class AuraApp(App):
         self._session_mgr = SessionManager()
         self._ai_worker: Worker | None = None
         self._rag_worker: Worker | None = None
+        self._open_worker: Worker | None = None
+        self._open_seq: int = 0
+        self._rag_cancel_event: threading.Event | None = None
         self._progress_timer: Timer | None = None
         self._pending_progress: tuple[str, int] | None = None
         self._rag_indexing = False
@@ -102,7 +107,10 @@ class AuraApp(App):
 
     def on_unmount(self) -> None:
         self._flush_progress_save()
-        for worker in (self._ai_worker, self._rag_worker):
+        if self._rag_cancel_event is not None:
+            self._rag_cancel_event.set()
+            self._rag_cancel_event = None
+        for worker in (self._ai_worker, self._rag_worker, self._open_worker):
             if worker and worker.is_running:
                 worker.cancel()
         self._rag_service.close()
@@ -117,35 +125,97 @@ class AuraApp(App):
 
     def _open_pdf(self, path: Path) -> None:
         self._flush_progress_save()
+        if self._rag_cancel_event is not None:
+            self._rag_cancel_event.set()
+            self._rag_cancel_event = None
         if self._rag_worker and self._rag_worker.is_running:
             self._rag_worker.cancel()
             self._rag_worker = None
+        if self._open_worker and self._open_worker.is_running:
+            self._open_worker.cancel()
+            self._open_worker = None
 
+        self._open_seq += 1
+        seq = self._open_seq
         normalized = _normalize_path(path)
+        self.sub_title = f"Opening {normalized.name}..."
+        self.query_one(PDFViewer).show_loading(f"Opening {normalized.name}...")
+        self._open_worker = self.run_worker(
+            partial(self._open_pdf_async, normalized, seq),
+            exclusive=True,
+            group="pdf-open",
+        )
+
+    async def _open_pdf_async(self, normalized: Path, seq: int) -> None:
         book_path = str(normalized)
-        engine = PDFEngine(normalized)
+
+        def _load_book_state():
+            engine = PDFEngine(normalized)
+            try:
+                session = self._session_mgr.get_or_create_for_book(book_path)
+                start_page = min(
+                    max(0, session.current_page),
+                    max(0, engine.page_count - 1),
+                )
+                self._recent_files.record_open(book_path, current_page=start_page)
+                rag_status = self._rag_service.get_index_status(book_path)
+                toc_entries = engine.get_toc()
+                toc_outline = engine.get_toc_outline()
+                return (
+                    engine,
+                    session,
+                    start_page,
+                    rag_status,
+                    toc_entries,
+                    toc_outline,
+                )
+            except Exception:
+                engine.close()
+                raise
+
+        try:
+            (
+                engine,
+                session,
+                start_page,
+                rag_status,
+                toc_entries,
+                toc_outline,
+            ) = await asyncio.to_thread(_load_book_state)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if seq == self._open_seq:
+                viewer = self.query_one(PDFViewer)
+                viewer.restore_state()
+                if viewer.engine:
+                    self.sub_title = (
+                        f"{viewer.engine.filename}  "
+                        f"p.{viewer.current_page + 1}/{viewer.engine.page_count}"
+                    )
+                else:
+                    self.sub_title = ""
+                self.notify(f"Failed to open PDF: {exc}", severity="error")
+            return
+
+        if seq != self._open_seq or not self.is_running:
+            engine.close()
+            return
+
         viewer = self.query_one(PDFViewer)
-        viewer.load_pdf(engine)
+        viewer.load_pdf(engine, initial_page=start_page)
         self._active_book_path = book_path
 
         toc_panel = self.query_one(TOCPanel)
-        toc_entries = engine.get_toc()
         toc_panel.load_toc(toc_entries)
 
         self._ai_service.clear_all()
         self._ai_service.set_pdf_metadata(
             filename=engine.filename,
             page_count=engine.page_count,
-            toc_outline=engine.get_toc_outline(),
+            toc_outline=toc_outline,
         )
-
-        session = self._session_mgr.get_or_create_for_book(book_path)
         self._ai_service.bind_session(session)
-
-        # Restore reading progress
-        start_page = min(max(0, session.current_page), max(0, engine.page_count - 1))
-        if start_page > 0:
-            viewer.go_to_page(start_page)
 
         sidebar = self.query_one(AISidebar)
         sidebar.update_session_bar(session)
@@ -158,20 +228,20 @@ class AuraApp(App):
         self._update_ai_location()
 
         self.sub_title = f"{engine.filename}  p.{start_page + 1}/{engine.page_count}"
-        self._recent_files.record_open(book_path, current_page=start_page)
         self._update_bookmark_indicator()
 
-        status = self._rag_service.get_index_status(book_path)
-        if status.ready:
+        if rag_status.ready:
             self._rag_indexing = False
-            chunk_text = f" ({status.chunk_count} chunks)" if status.chunk_count else ""
+            chunk_text = f" ({rag_status.chunk_count} chunks)" if rag_status.chunk_count else ""
             sidebar.update_rag_status(f"{_INDEX_READY_MSG}{chunk_text}", ready=True)
         else:
             self._rag_indexing = True
-            start_msg = _INDEX_STALE_MSG if status.stale else _INDEX_BUILDING_MSG
+            start_msg = _INDEX_STALE_MSG if rag_status.stale else _INDEX_BUILDING_MSG
             sidebar.update_rag_status(start_msg, ready=False)
+            cancel_event = threading.Event()
+            self._rag_cancel_event = cancel_event
             self._rag_worker = self.run_worker(
-                self._build_rag_index(engine, book_path),
+                self._build_rag_index(engine, book_path, cancel_event),
                 exclusive=True,
                 group="rag-index",
             )
@@ -235,7 +305,12 @@ class AuraApp(App):
 
     # ── RAG indexing ────────────────────────────────────────────
 
-    async def _build_rag_index(self, engine: PDFEngine, book_path: str) -> None:
+    async def _build_rag_index(
+        self,
+        engine: PDFEngine,
+        book_path: str,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
         sidebar = self.query_one(AISidebar)
 
         def _on_progress(done: int, total: int) -> None:
@@ -246,9 +321,16 @@ class AuraApp(App):
 
         try:
             count = await self._rag_service.build_index(
-                engine, book_path, on_progress=_on_progress
+                engine,
+                book_path,
+                on_progress=_on_progress,
+                cancel_event=cancel_event,
             )
-            status = self._rag_service.get_index_status(book_path)
+            if cancel_event is not None and cancel_event.is_set():
+                return
+            status = await asyncio.to_thread(
+                self._rag_service.get_index_status, book_path
+            )
             if self._active_book_path == book_path:
                 chunk_count = status.chunk_count or count
                 chunk_text = f" ({chunk_count} chunks)" if chunk_count else ""
@@ -256,6 +338,8 @@ class AuraApp(App):
                     f"{_INDEX_READY_MSG}{chunk_text}", ready=True
                 )
         except asyncio.CancelledError:
+            if cancel_event is not None:
+                cancel_event.set()
             raise
         except Exception as exc:
             if self._active_book_path == book_path:

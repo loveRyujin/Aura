@@ -30,14 +30,20 @@ class PDFEngine:
         max_image_cache: int = 24,
     ) -> None:
         self._path = Path(os.path.abspath(os.path.expanduser(str(path))))
-        self._lock = threading.RLock()
+        self._doc_lock = threading.RLock()
+        self._lock = self._doc_lock
+        self._cache_lock = threading.Lock()
         self._closed = False
         self._max_text_cache = max(0, max_text_cache)
         self._max_image_cache = max(0, max_image_cache)
         self._cache: OrderedDict[int, str] = OrderedDict()
         self._image_cache: OrderedDict[tuple[int, int], Any] = OrderedDict()
-        self._toc_cache: list[TOCEntry] | None = None
         self._doc = pymupdf.open(str(self._path))
+        self._page_count: int = len(self._doc)
+        self._toc_cache: tuple[TOCEntry, ...] | None = tuple(
+            TOCEntry(level=level, title=title, page=page - 1)
+            for level, title, page in self._doc.get_toc()
+        )
 
     @property
     def path(self) -> Path:
@@ -49,43 +55,56 @@ class PDFEngine:
 
     @property
     def page_count(self) -> int:
-        with self._lock:
-            return len(self._doc)
+        return self._page_count
 
     def is_page_cached(self, page_num: int) -> bool:
-        with self._lock:
+        with self._cache_lock:
             return page_num in self._cache
 
     def is_image_cached(self, page_num: int, width: int) -> bool:
-        with self._lock:
+        with self._cache_lock:
             return (page_num, width) in self._image_cache
 
     def get_page_markdown(self, page_num: int) -> str:
         """Return Markdown text for a single page (0-indexed)."""
-        with self._lock:
+        with self._cache_lock:
             if page_num in self._cache:
                 self._cache.move_to_end(page_num)
                 return self._cache[page_num]
 
+        with self._doc_lock:
+            if self._closed or self._doc.is_closed:
+                raise ValueError("document closed")
+            with self._cache_lock:
+                if page_num in self._cache:
+                    self._cache.move_to_end(page_num)
+                    return self._cache[page_num]
             md = pymupdf4llm.to_markdown(
                 self._doc, pages=[page_num], use_ocr=False
             )
-            if self._max_text_cache > 0:
+
+        with self._cache_lock:
+            if not self._closed and self._max_text_cache > 0:
                 self._cache[page_num] = md
                 self._cache.move_to_end(page_num)
                 while len(self._cache) > self._max_text_cache:
                     self._cache.popitem(last=False)
-            return md
+        return md
 
     def get_toc(self) -> list[TOCEntry]:
         """Extract the document's table of contents."""
-        with self._lock:
+        toc_cache = self._toc_cache
+        if toc_cache is not None:
+            return list(toc_cache)
+        with self._doc_lock:
+            if self._closed or self._doc.is_closed:
+                return []
             if self._toc_cache is None:
                 raw_toc = self._doc.get_toc()
-                self._toc_cache = [
+                self._toc_cache = tuple(
                     TOCEntry(level=level, title=title, page=page - 1)
                     for level, title, page in raw_toc
-                ]
+                )
             return list(self._toc_cache)
 
     def get_toc_outline(self, max_depth: int = 2) -> str:
@@ -117,11 +136,10 @@ class PDFEngine:
         The returned range is capped at *max_pages* and handles empty TOC or
         out-of-range page numbers cleanly.
         """
-        with self._lock:
-            total = len(self._doc)
-            if total <= 0 or max_pages <= 0 or page_num < 0 or page_num >= total:
-                return (0, 0)
-            entries = self.get_toc()
+        total = self._page_count
+        if total <= 0 or max_pages <= 0 or page_num < 0 or page_num >= total:
+            return (0, 0)
+        entries = self.get_toc()
 
         sec_start = 0
         sec_end = total
@@ -189,8 +207,8 @@ class PDFEngine:
     def render_page_image(self, page_num: int, width: int) -> Any:
         """Rasterize a page to a PIL image (pdf2image first, PyMuPDF fallback)."""
         cache_key = (page_num, width)
-        with self._lock:
-            if self._closed or self._doc.is_closed:
+        with self._cache_lock:
+            if self._closed:
                 raise ValueError("document closed")
             if cache_key in self._image_cache:
                 self._image_cache.move_to_end(cache_key)
@@ -200,14 +218,16 @@ class PDFEngine:
         if image is None:
             from PIL import Image as PILImage  # type: ignore[reportMissingImports]
 
-            with self._lock:
+            with self._doc_lock:
+                if self._closed or self._doc.is_closed:
+                    raise ValueError("document closed")
                 pix = self.render_page_pixmap(page_num, width)
                 image = PILImage.frombytes(
                     "RGB", (pix.width, pix.height), bytes(pix.samples)
                 )
 
-        with self._lock:
-            if not self._closed and not self._doc.is_closed and self._max_image_cache > 0:
+        with self._cache_lock:
+            if not self._closed and self._max_image_cache > 0:
                 self._image_cache[cache_key] = image
                 self._image_cache.move_to_end(cache_key)
                 while len(self._image_cache) > self._max_image_cache:
@@ -256,17 +276,16 @@ class PDFEngine:
         return results
 
     def close(self) -> None:
-        with self._lock:
-            if self._closed:
-                return
-            self._closed = True
-            try:
-                if not self._doc.is_closed:
-                    self._doc.close()
-            finally:
+        with self._doc_lock:
+            with self._cache_lock:
+                if self._closed:
+                    return
+                self._closed = True
                 self._cache.clear()
                 self._image_cache.clear()
                 self._toc_cache = None
+            if not self._doc.is_closed:
+                self._doc.close()
 
     def __del__(self) -> None:
         try:

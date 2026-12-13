@@ -14,6 +14,7 @@ from textual.widgets import Input, Label, ListView
 from aura.app import AuraApp
 from aura.bookmarks import Bookmark
 from aura.config import AIConfig, AppConfig, EmbeddingConfig
+from aura.pdf_engine import PDFEngine
 from aura.widgets.ai_sidebar import AISidebar
 from aura.widgets.file_dialog import FileDialog, RecentFileItem
 from aura.widgets.modals import (
@@ -64,6 +65,8 @@ class TestAuraAppIntegration:
             ):
                 app = AuraApp(file_path=pdf_path, config=config)
                 async with app.run_test() as pilot:
+                    if app._open_worker:
+                        await app._open_worker.wait()
                     await pilot.pause()
                     viewer = app.query_one(PDFViewer)
                     assert viewer.engine is not None
@@ -115,6 +118,8 @@ class TestAuraAppIntegration:
             ):
                 app = AuraApp(file_path=pdf_path, config=config)
                 async with app.run_test() as pilot:
+                    if app._open_worker:
+                        await app._open_worker.wait()
                     await pilot.pause()
 
                     # Bookmark modal with bracket-heavy title
@@ -210,6 +215,8 @@ class TestAuraAppIntegration:
                 app = AuraApp(file_path=pdf_path, config=config)
                 with patch.object(app._ai_service, "stream_response", side_effect=_fake_stream):
                     async with app.run_test() as pilot:
+                        if app._open_worker:
+                            await app._open_worker.wait()
                         await pilot.pause()
                         await asyncio.sleep(0.05)
                         await pilot.pause()
@@ -256,6 +263,8 @@ class TestAuraAppIntegration:
             ):
                 app = AuraApp(file_path=pdf_path, config=config)
                 async with app.run_test() as pilot:
+                    if app._open_worker:
+                        await app._open_worker.wait()
                     await pilot.pause()
                     await pilot.press("slash")
                     await pilot.pause()
@@ -277,5 +286,66 @@ class TestAuraAppIntegration:
                     await pilot.press("enter")
                     await pilot.pause()
                     assert app.query_one(PDFViewer).current_page == 2
+
+        asyncio.run(_run())
+
+    def test_async_open_resumes_initial_page_cancels_stale_and_handles_invalid_pdf(
+        self, isolated_aura_env: Path
+    ):
+        pdf_a = _create_sample_pdf(isolated_aura_env / "book_a.pdf", pages=5)
+        pdf_b = _create_sample_pdf(isolated_aura_env / "book_b.pdf", pages=10)
+        bad_pdf = isolated_aura_env / "corrupt.pdf"
+        bad_pdf.write_text("not a pdf")
+        config = AppConfig(
+            ai=AIConfig(provider="openai", model="gpt-4o-mini"),
+            embedding=EmbeddingConfig(dimension=3),
+        )
+
+        async def _run():
+            with patch(
+                "aura.rag.RAGService.get_index_status",
+                return_value=SimpleNamespace(exists=True, ready=True, stale=False, chunk_count=10),
+            ):
+                app = AuraApp(config=config)
+                # Pre-create session for pdf_b resuming on page 6 (0-indexed).
+                session_b = app._session_mgr.create_session(str(pdf_b))
+                session_b.current_page = 6
+                app._session_mgr.save_session(session_b)
+
+                rendered_pages: list[int] = []
+                orig_get_md = PDFEngine.get_page_markdown
+
+                def _spy_get_md(self: PDFEngine, page_num: int) -> str:
+                    if self.filename == "book_b.pdf":
+                        rendered_pages.append(page_num)
+                    return orig_get_md(self, page_num)
+
+                with patch.object(PDFEngine, "get_page_markdown", _spy_get_md):
+                    async with app.run_test() as pilot:
+                        # Trigger rapid sequential opens: pdf_a then pdf_b; pdf_a must be discarded.
+                        app._open_pdf(pdf_a)
+                        app._open_pdf(pdf_b)
+                        if app._open_worker:
+                            await app._open_worker.wait()
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+
+                        viewer = app.query_one(PDFViewer)
+                        assert viewer.engine is not None
+                        assert viewer.engine.path == pdf_b
+                        assert viewer.current_page == 6
+                        # Page 0 must not be rendered before resuming to page 6.
+                        assert 0 not in rendered_pages
+                        assert 6 in rendered_pages
+
+                        # Opening an invalid PDF notifies and restores active pdf_b state.
+                        with patch.object(app, "notify") as mock_notify:
+                            app._open_pdf(bad_pdf)
+                            if app._open_worker:
+                                await app._open_worker.wait()
+                            await pilot.pause()
+                            mock_notify.assert_called()
+                            assert "Failed to open PDF" in mock_notify.call_args.args[0]
+                            assert viewer.engine.path == pdf_b
 
         asyncio.run(_run())

@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass
+
+import pymupdf
 
 from aura.pdf_engine import PDFEngine
 
@@ -19,28 +22,41 @@ def chunk_document(
     engine: PDFEngine,
     chunk_size: int = 1024,
     chunk_overlap: int = 128,
+    cancel_event: threading.Event | None = None,
 ) -> list[Chunk]:
     """Split every page of *engine* into overlapping text chunks."""
     chunks: list[Chunk] = []
     idx = 0
 
-    for page_num in range(engine.page_count):
-        page_md = engine.get_page_markdown(page_num)
-        if not page_md.strip():
-            continue
-
+    def _append_page(page_num: int, page_text: str) -> None:
+        nonlocal idx
+        if not page_text.strip():
+            return
         section = engine.get_section_for_page(page_num)
-        paragraphs = _split_paragraphs(page_md)
+        paragraphs = _split_paragraphs(page_text)
         page_chunks = _merge_and_split(paragraphs, chunk_size, chunk_overlap)
-
         for text in page_chunks:
-            chunks.append(Chunk(
-                text=text,
-                page_num=page_num,
-                section=section,
-                chunk_index=idx,
-            ))
+            chunks.append(
+                Chunk(
+                    text=text,
+                    page_num=page_num,
+                    section=section,
+                    chunk_index=idx,
+                )
+            )
             idx += 1
+
+    if isinstance(engine, PDFEngine):
+        with pymupdf.open(str(engine.path)) as doc:
+            for page_num in range(len(doc)):
+                if cancel_event is not None and cancel_event.is_set():
+                    return []
+                _append_page(page_num, doc[page_num].get_text("text"))
+    else:
+        for page_num in range(engine.page_count):
+            if cancel_event is not None and cancel_event.is_set():
+                return []
+            _append_page(page_num, engine.get_page_markdown(page_num))
 
     return chunks
 

@@ -165,6 +165,7 @@ class PDFViewer(Widget):
         self._loading_pages: set[int] = set()
         self._pending_removals: list[tuple[AwaitRemove, Widget]] = []
         self._pending_scroll_target: int | None = None
+        self._pending_render: bool = False
         self._render_seq: int = 0
         self._text_render_seq: int = 0
         self._image_render_seq: int = 0
@@ -246,7 +247,37 @@ class PDFViewer(Widget):
 
     # ── Lifecycle ────────────────────────────────────────────────
 
-    def load_pdf(self, engine: PDFEngine) -> None:
+    def show_loading(self, message: str = "Loading PDF...") -> None:
+        """Show immediate loading state while a PDF opens off the UI thread."""
+        self._stop_timers()
+        self._pending_render = False
+        self._render_seq += 1
+        self._text_render_seq += 1
+        self._image_render_seq += 1
+        self._clear_dynamic_pages()
+
+        self.query_one("#welcome-label").display = False
+        self.query_one("#pdf-scroll").display = True
+        self.query_one("#pdf-image").display = False
+        md_widget = self.query_one("#pdf-content", Markdown)
+        md_widget.display = True
+        md_widget.update(message)
+
+    def restore_state(self) -> None:
+        """Restore the active PDF view or welcome label if an open fails."""
+        if self._engine:
+            self.query_one("#welcome-label").display = False
+            self.query_one("#pdf-scroll").display = True
+            self.query_one("#page-bar").display = True
+            self._rebuild()
+        else:
+            self.query_one("#pdf-scroll").display = False
+            self.query_one("#page-bar").display = False
+            self.query_one("#pdf-image").display = False
+            self.query_one("#pdf-content").display = False
+            self.query_one("#welcome-label").display = True
+
+    def load_pdf(self, engine: PDFEngine, initial_page: int = 0) -> None:
         self._stop_timers()
         self._last_image_width = 0
         if self._engine:
@@ -257,10 +288,11 @@ class PDFViewer(Widget):
         self.query_one("#pdf-scroll").display = True
         self.query_one("#page-bar").display = True
 
+        target = min(max(0, initial_page), max(0, engine.page_count - 1))
         indicator = self.query_one(PageIndicator)
         indicator.total = engine.page_count
-        indicator.page = 0
-        self.current_page = 0
+        indicator.page = target
+        self.current_page = target
         self._rebuild()
 
     # ── Reactive watchers ────────────────────────────────────────
@@ -304,6 +336,7 @@ class PDFViewer(Widget):
         if not self._engine:
             return
 
+        self._pending_render = False
         self._render_seq += 1
         if self.view_mode != ViewMode.IMAGE:
             self._image_render_seq += 1
@@ -552,7 +585,11 @@ class PDFViewer(Widget):
                     )
                     self._load_dynamic_pages(max_loaded + 1, next_end)
 
-            if self._pending_scroll_target is None and not self._loading_pages:
+            if (
+                not self._pending_render
+                and self._pending_scroll_target is None
+                and not self._loading_pages
+            ):
                 self._update_visible_page()
             self._evict_far_pages()
         except Exception:
@@ -685,6 +722,7 @@ class PDFViewer(Widget):
         """Debounce: coalesce rapid page flips into a single render."""
         if self._get_app() is None:
             return
+        self._pending_render = True
         self._render_seq += 1
         seq = self._render_seq
         self.set_timer(0.04, lambda: self._do_deferred_render(seq))
@@ -692,6 +730,7 @@ class PDFViewer(Widget):
     def _do_deferred_render(self, seq: int) -> None:
         if seq != self._render_seq:
             return
+        self._pending_render = False
         if not self._engine:
             return
         if self._get_app() is None:
