@@ -233,7 +233,7 @@ requires-dist = [
     { name = "pytest", marker = "extra == 'test'", specifier = ">=9.0" },
     { name = "sqlite-vec", specifier = ">=0.1.9" },
     { name = "textual", specifier = ">=8.0.0" },
-    { name = "textual-image", extras = ["textual"], specifier = ">=0.14.0" },
+    { name = "textual-image", extras = ["textual"], specifier = ">=0.14.4" },
 ]
 provides-extras = ["build", "test"]
 

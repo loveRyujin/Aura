@@ -23,7 +23,7 @@ classifiers = [
 ]
 dependencies = [
     "textual>=8.0.0",
-    "textual-image[textual]>=0.14.0",
+    "textual-image[textual]>=0.14.4",
     "pillow>=12.0.0",
     "pdf2image>=1.17.1",
     "pymupdf>=2.2",
