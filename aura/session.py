@@ -229,15 +229,19 @@ class SessionManager:
             self._active = None
 
     def rename_session(self, session_id: str, title: str) -> ChatSession | None:
-        session = self.get_session(session_id)
         cleaned = title.strip()
-        if not session or not cleaned:
+        if not cleaned:
             return None
+        if self._active and self._active.id == session_id:
+            session = self._active
+        else:
+            loaded = self.get_session(session_id)
+            if not loaded:
+                return None
+            session = loaded
 
         session.title = cleaned[:40]
         self.save_session(session)
-        if self._active and self._active.id == session_id:
-            self._active = session
         return session
 
     def save_session(self, session: ChatSession | None = None) -> None:
@@ -304,6 +308,8 @@ class SessionManager:
         if message_index < 0 or message_index >= len(session.messages):
             return None
         msg = session.messages[message_index]
+        if msg.role != "assistant":
+            return None
         msg.pinned = not msg.pinned
         self.save_session(session)
         return msg.pinned

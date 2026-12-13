@@ -717,6 +717,7 @@ class AISidebar(Widget):
         super().__init__()
         self._streaming = False
         self._ready_for_questions = False
+        self._has_document = False
         self._current_bubble: ChatBubble | None = None
         self._ai_tokens: list[str] = []
         self._stream_flush_pending = False
@@ -1209,6 +1210,9 @@ class AISidebar(Widget):
 
     # ── RAG status ────────────────────────────────────────────────
 
+    def set_has_document(self, has_doc: bool) -> None:
+        self._has_document = has_doc
+
     def update_rag_status(
         self,
         text: str,
@@ -1216,8 +1220,9 @@ class AISidebar(Widget):
         allow_questions: bool | None = None,
     ) -> None:
         can_ask = ready if allow_questions is None else allow_questions
+        self._has_document = True
         label = self.query_one("#rag-status", Label)
-        label.update(text)
+        label.update(_escape_markup(text))
         self._ready_for_questions = can_ask
         input_widget = self.query_one("#ai-input", ChatInput)
         input_widget.disabled = not can_ask
@@ -1239,10 +1244,15 @@ class AISidebar(Widget):
     def show_index_blocked_hint(self) -> None:
         scroll = self.query_one("#chat-scroll", VerticalScroll)
         hint = ChatBubble(classes="ai-msg")
-        hint.update(
-            "[dim]The retrieval index for this book is still being built. "
-            "Please wait until indexing finishes before asking questions.[/]"
-        )
+        if not self._has_document:
+            hint.update(
+                "[dim]No document loaded. Press 'o' to open a document first.[/]"
+            )
+        else:
+            hint.update(
+                "[dim]The retrieval index for this book is still being built. "
+                "Please wait until indexing finishes before asking questions.[/]"
+            )
         scroll.mount(hint)
         scroll.scroll_end(animate=False)
 

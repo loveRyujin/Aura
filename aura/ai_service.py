@@ -380,10 +380,10 @@ class AIService:
         )
         prompt_chars = sum(len(m.content) for m in messages)
 
+        user_msg: ChatMessage | None = None
         if target_session is not None:
-            target_session.messages.append(
-                ChatMessage(role="user", content=user_input)
-            )
+            user_msg = ChatMessage(role="user", content=user_input)
+            target_session.messages.append(user_msg)
 
         api_messages: list[dict[str, Any]] = [
             {"role": m.role, "content": m.content} for m in messages
@@ -416,30 +416,40 @@ class AIService:
         full_response: list[str] = []
         captured_usage: TokenUsage | None = None
         try:
-            response = await acompletion(**kwargs)
-        except Exception as exc:
-            if "stream_options" in kwargs and _is_unsupported_param_error(exc):
-                kwargs.pop("stream_options", None)
+            try:
                 response = await acompletion(**kwargs)
-            else:
-                raise
+            except Exception as exc:
+                if "stream_options" in kwargs and _is_unsupported_param_error(exc):
+                    kwargs.pop("stream_options", None)
+                    response = await acompletion(**kwargs)
+                else:
+                    raise
 
-        async for chunk in response:
-            usage_obj = getattr(chunk, "usage", None)
-            if usage_obj is not None:
-                parsed_usage = _usage_from_obj(usage_obj)
-                if parsed_usage is not None:
-                    captured_usage = parsed_usage
-            choices = getattr(chunk, "choices", None)
-            if not choices:
-                continue
-            delta_obj = getattr(choices[0], "delta", None)
-            delta = (
-                getattr(delta_obj, "content", None) if delta_obj is not None else None
-            )
-            if delta:
-                full_response.append(delta)
-                yield delta
+            async for chunk in response:
+                usage_obj = getattr(chunk, "usage", None)
+                if usage_obj is not None:
+                    parsed_usage = _usage_from_obj(usage_obj)
+                    if parsed_usage is not None:
+                        captured_usage = parsed_usage
+                choices = getattr(chunk, "choices", None)
+                if not choices:
+                    continue
+                delta_obj = getattr(choices[0], "delta", None)
+                delta = (
+                    getattr(delta_obj, "content", None) if delta_obj is not None else None
+                )
+                if delta:
+                    full_response.append(delta)
+                    yield delta
+        except (Exception, asyncio.CancelledError):
+            if (
+                target_session is not None
+                and user_msg is not None
+                and target_session.messages
+                and target_session.messages[-1] is user_msg
+            ):
+                target_session.messages.pop()
+            raise
 
         assistant_text = "".join(full_response)
         assistant_msg = ChatMessage(role="assistant", content=assistant_text)
@@ -479,6 +489,11 @@ class AIService:
             conversation_text = "\n".join(
                 f"{m.role}: {m.content}" for m in older
             )
+            if session.compressed_summary.strip():
+                conversation_text = (
+                    f"Previous summary:\n{session.compressed_summary}\n\n"
+                    f"{conversation_text}"
+                )
 
             try:
                 kwargs: dict = {
