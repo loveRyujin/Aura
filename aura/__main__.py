@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import shutil
+import sys
 from pathlib import Path
 
 from aura import __version__
@@ -19,14 +20,14 @@ from aura.paths import (
 
 def _clear_cache_dir() -> int:
     cache_dir = get_cache_dir()
-    if not cache_dir.exists():
+    if not cache_dir.is_dir():
         return 0
     removed = 0
     for child in list(cache_dir.iterdir()):
-        if child.is_dir():
-            shutil.rmtree(child)
-        else:
+        if child.is_symlink() or not child.is_dir():
             child.unlink(missing_ok=True)
+        else:
+            shutil.rmtree(child)
         removed += 1
     return removed
 
@@ -66,11 +67,19 @@ def main() -> None:
         print(f"Cleared {count} cache entries under {get_cache_dir()}")
         return
 
+    file_path = Path(args.file) if args.file else None
+    if file_path is not None and not file_path.is_file():
+        print(f"Error: file not found: {file_path}", file=sys.stderr)
+        sys.exit(2)
+
+    config_path = Path(args.config) if args.config else None
+    if config_path is not None and not config_path.is_file():
+        print(f"Error: config file not found: {config_path}", file=sys.stderr)
+        sys.exit(2)
+
     from aura.app import AuraApp
     from aura.config import AppConfig
 
-    file_path = Path(args.file) if args.file else None
-    config_path = Path(args.config) if args.config else None
     config = AppConfig.load(config_path) if config_path else None
 
     app = AuraApp(file_path=file_path, config=config)

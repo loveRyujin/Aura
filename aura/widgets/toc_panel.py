@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from rich.text import Text
 from textual import events
 from textual.app import ComposeResult
 from textual.message import Message
@@ -127,14 +128,16 @@ class TOCPanel(Widget):
 
         node_stack: list[TreeNode] = []
         for i, entry in enumerate(entries):
-            while len(node_stack) >= entry.level:
+            level = max(1, entry.level)
+            while node_stack and len(node_stack) >= level:
                 node_stack.pop()
 
             parent = node_stack[-1] if node_stack else tree.root
+            label = Text(entry.title)
             if i in branches:
-                node = parent.add(entry.title, data=entry.page)
+                node = parent.add(label, data=entry.page)
             else:
-                node = parent.add_leaf(entry.title, data=entry.page)
+                node = parent.add_leaf(label, data=entry.page)
             node_stack.append(node)
 
         if len(entries) <= self._EXPAND_ALL_LIMIT:
@@ -148,7 +151,8 @@ class TOCPanel(Widget):
         return {
             i
             for i, entry in enumerate(entries)
-            if i + 1 < len(entries) and entries[i + 1].level > entry.level
+            if i + 1 < len(entries)
+            and max(1, entries[i + 1].level) > max(1, entry.level)
         }
 
     def _navigate_to(self, page: int | None) -> None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -14,6 +15,10 @@ from textual.widgets import DirectoryTree, Label, ListItem, ListView
 
 from aura.pdf_engine import is_supported_document
 from aura.recent_files import RecentFile
+
+
+def _escape_markup(text: str) -> str:
+    return re.sub(r"(?<!\\)\[", r"\\[", escape(text))
 
 
 class FilteredDirectoryTree(DirectoryTree):
@@ -35,8 +40,8 @@ class RecentFileItem(ListItem):
 
     def compose(self) -> ComposeResult:
         page = self.entry.current_page + 1 if self.entry.current_page >= 0 else 1
-        yield Label(f"[b]{escape(self.entry.title)}[/b]  [dim]p.{page}[/]")
-        yield Label(f"[dim]{escape(self.entry.path)}[/]")
+        yield Label(f"[b]{_escape_markup(self.entry.title)}[/b]  [dim]p.{page}[/]")
+        yield Label(f"[dim]{_escape_markup(self.entry.path)}[/]")
 
 
 class FileDialog(ModalScreen[Path | None]):

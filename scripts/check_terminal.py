@@ -36,13 +36,13 @@ def main() -> None:
     else:
         tgp_ok = False
 
-    # Environment-variable fallback detection (mirrors pdf_viewer.py logic)
+    # Environment-variable hints (diagnostic only; Aura auto-detects via escape probes)
     term_program = os.environ.get("TERM_PROGRAM", "")
     term = os.environ.get("TERM", "")
     wt_session = os.environ.get("WT_SESSION", "")
     wezterm_exe = os.environ.get("WEZTERM_EXECUTABLE", "")
 
-    print(f"\nEnvironment hints:")
+    print("\nEnvironment hints:")
     print(f"  TERM_PROGRAM:       {term_program or '(not set)'}")
     print(f"  TERM:               {term or '(not set)'}")
     print(f"  WT_SESSION:         {'set' if wt_session else '(not set)'}")
@@ -66,8 +66,15 @@ def main() -> None:
     elif tgp_ok:
         print("Result: TGP/Kitty renderer (pixel-level quality).")
     elif env_hint:
-        print(f"Result: Escape-sequence probe failed, but env vars suggest {env_hint.upper()}.")
-        print(f"  Aura will auto-select {env_hint.upper()} based on environment detection.")
+        print(
+            f"Result: Escape-sequence probe failed, though env vars suggest {env_hint.upper()}."
+        )
+        print(
+            "  Aura uses escape-sequence probes for auto-detection (falling back to halfcell);"
+        )
+        print(
+            f"  to force {env_hint.upper()}, run: AURA_RENDERER={env_hint} python -m aura"
+        )
     else:
         print("Result: No graphics protocol detected. Halfcell character renderer.")
         print()
