@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -11,6 +12,22 @@ from typing import Any
 
 import pymupdf
 import pymupdf4llm
+
+SUPPORTED_EXTENSIONS: frozenset[str] = frozenset(
+    {".pdf", ".epub", ".mobi", ".xps", ".cbz"}
+)
+
+
+def is_supported_document(path: Path | str) -> bool:
+    """Return True if *path* has a supported document extension."""
+    return Path(path).suffix.lower() in SUPPORTED_EXTENSIONS
+
+
+def _snippet_for_span(text: str, start: int, end: int) -> str:
+    ctx_start = max(0, start - 40)
+    ctx_end = min(len(text), end + 40)
+    snippet = text[ctx_start:ctx_end].replace("\n", " ")
+    return f"...{snippet}..."
 
 
 @dataclass
@@ -79,9 +96,12 @@ class PDFEngine:
                 if page_num in self._cache:
                     self._cache.move_to_end(page_num)
                     return self._cache[page_num]
-            md = pymupdf4llm.to_markdown(
-                self._doc, pages=[page_num], use_ocr=False
-            )
+            try:
+                md = pymupdf4llm.to_markdown(
+                    self._doc, pages=[page_num], use_ocr=False
+                )
+            except Exception:
+                md = self._doc[page_num].get_text("text")
 
         with self._cache_lock:
             if not self._closed and self._max_text_cache > 0:
@@ -214,7 +234,11 @@ class PDFEngine:
                 self._image_cache.move_to_end(cache_key)
                 return self._image_cache[cache_key]
 
-        image = self._render_with_pdf2image(page_num, width)
+        image = (
+            self._render_with_pdf2image(page_num, width)
+            if self._path.suffix.lower() == ".pdf"
+            else None
+        )
         if image is None:
             from PIL import Image as PILImage  # type: ignore[reportMissingImports]
 
@@ -254,25 +278,49 @@ class PDFEngine:
 
         return images[0] if images else None
 
-    def search_text(self, query: str) -> list[tuple[int, str]]:
+    def search_text(
+        self,
+        query: str,
+        *,
+        case_sensitive: bool = False,
+        regex: bool = False,
+    ) -> list[tuple[int, str]]:
         """Search all pages for query, return list of (page_num, snippet)."""
         if not query:
             return []
+
+        pattern: re.Pattern[str] | None = None
+        if regex:
+            flags = 0 if case_sensitive else re.IGNORECASE
+            try:
+                pattern = re.compile(query, flags)
+            except re.error as exc:
+                raise ValueError(f"Invalid regex: {exc}") from exc
+
         results: list[tuple[int, str]] = []
-        with self._lock:
+        with self._doc_lock:
             for i in range(len(self._doc)):
                 page = self._doc[i]
-                hits = page.search_for(query)
-                if hits:
+                if pattern is not None:
                     text = page.get_text()
-                    idx = text.lower().find(query.lower())
-                    if idx == -1:
-                        snippet = text[:80].replace("\n", " ")
-                    else:
-                        start = max(0, idx - 40)
-                        end = min(len(text), idx + len(query) + 40)
-                        snippet = text[start:end].replace("\n", " ")
-                    results.append((i, f"...{snippet}..."))
+                    match = pattern.search(text)
+                    if match:
+                        results.append((i, _snippet_for_span(text, match.start(), match.end())))
+                elif case_sensitive:
+                    text = page.get_text()
+                    idx = text.find(query)
+                    if idx != -1:
+                        results.append((i, _snippet_for_span(text, idx, idx + len(query))))
+                else:
+                    hits = page.search_for(query)
+                    if hits:
+                        text = page.get_text()
+                        idx = text.lower().find(query.lower())
+                        if idx == -1:
+                            snippet = text[:80].replace("\n", " ")
+                            results.append((i, f"...{snippet}..."))
+                        else:
+                            results.append((i, _snippet_for_span(text, idx, idx + len(query))))
         return results
 
     def close(self) -> None:

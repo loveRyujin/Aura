@@ -11,8 +11,9 @@ from pathlib import Path
 
 from rich.markup import escape as escape_markup
 from textual.app import App, ComposeResult
+from textual.binding import Binding
 from textual.timer import Timer
-from textual.widgets import Footer, Header
+from textual.widgets import Footer, Header, Input, ListView, Tree
 from textual.worker import Worker
 
 from aura.ai_service import AIService, parse_slash_command
@@ -32,14 +33,15 @@ from aura.widgets.modals import (
     GoToPageScreen,
     RenameSessionScreen,
 )
-from aura.widgets.pdf_viewer import PDFViewer
-from aura.widgets.search_dialog import SearchDialog
+from aura.widgets.pdf_viewer import PDFViewer, ViewMode
+from aura.widgets.search_dialog import SearchDialog, SearchSelection
 from aura.widgets.toc_panel import TOCPanel
 
 _INDEX_BUILDING_MSG = "Building retrieval index..."
 _INDEX_READY_MSG = "Index ready"
 _INDEX_STALE_MSG = "Document changed, rebuilding index..."
 _PROGRESS_SAVE_DELAY = 0.5
+_G_CHORD_TIMEOUT = 0.22
 
 
 def _normalize_path(path: Path | str) -> Path:
@@ -57,19 +59,33 @@ class AuraApp(App):
     CSS_PATH = "styles/app.tcss"
 
     BINDINGS = [
-        ("q", "quit", "Quit"),
-        ("o", "open_file", "Open"),
-        ("t", "toggle_toc", "TOC"),
-        ("a", "toggle_ai", "AI"),
-        ("v", "toggle_view", "View"),
-        ("c", "toggle_scroll", "Scroll"),
-        ("slash", "search", "Search"),
-        ("g", "go_to_page", "Go to"),
-        ("m", "toggle_bookmark", "Bookmark"),
-        ("M", "edit_bookmark", "Edit Bookmark"),
-        ("B", "show_bookmarks", "Bookmarks"),
-        ("right,l,n", "next_page", "Next"),
-        ("left,h,b", "prev_page", "Prev"),
+        Binding("q", "quit", "Quit"),
+        Binding("o", "open_file", "Open"),
+        Binding("t", "toggle_toc", "TOC"),
+        Binding("a", "toggle_ai", "AI"),
+        Binding("v", "toggle_view", "View"),
+        Binding("c", "toggle_scroll", "Scroll"),
+        Binding("slash", "search", "Search"),
+        Binding("g", "g_prefix", "Go to"),
+        Binding("G", "last_page", "Last Page", show=False),
+        Binding("m", "toggle_bookmark", "Bookmark"),
+        Binding("M", "edit_bookmark", "Edit Bookmark"),
+        Binding("B", "show_bookmarks", "Bookmarks"),
+        Binding("right,l", "next_page", "Next"),
+        Binding("left,h,b", "prev_page", "Prev"),
+        Binding("n", "next_match_or_page", "Next", show=False),
+        Binding("N", "prev_match", "Prev Match", show=False),
+        Binding("escape", "clear_search", "Clear Search", show=False),
+        Binding("j", "scroll_down", "Down", show=False),
+        Binding("k", "scroll_up", "Up", show=False),
+        Binding("ctrl+d", "half_page_down", "Half Down", show=False),
+        Binding("ctrl+u", "half_page_up", "Half Up", show=False),
+        Binding("ctrl+o", "jump_back", "Back", show=False),
+        Binding("ctrl+i", "jump_forward", "Forward", show=False),
+        Binding("plus,equals_sign", "zoom_in", "Zoom+", show=False),
+        Binding("minus", "zoom_out", "Zoom-", show=False),
+        Binding("0", "zoom_reset", "Zoom 100%", show=False),
+        Binding("f", "toggle_fit_mode", "Fit W/H", show=False),
     ]
 
     def __init__(self, file_path: Path | None = None, config: AppConfig | None = None):
@@ -88,6 +104,13 @@ class AuraApp(App):
         self._rag_cancel_event: threading.Event | None = None
         self._progress_timer: Timer | None = None
         self._pending_progress: tuple[str, int] | None = None
+        self._g_pending = False
+        self._g_timer: Timer | None = None
+        self._search_query = ""
+        self._search_case_sensitive = False
+        self._search_regex = False
+        self._search_matches: list[int] = []
+        self._search_match_idx = -1
         self._rag_indexing = False
         self._active_book_path = ""
 
@@ -101,12 +124,16 @@ class AuraApp(App):
     def on_mount(self) -> None:
         self.query_one(TOCPanel).add_class("hidden")
         self.query_one(AISidebar).add_class("hidden")
+        self.query_one("#pdf-scroll").focus()
 
         if self.file_path and self.file_path.exists():
             self._open_pdf(self.file_path)
 
     def on_unmount(self) -> None:
         self._flush_progress_save()
+        if self._g_timer is not None:
+            self._g_timer.stop()
+            self._g_timer = None
         if self._rag_cancel_event is not None:
             self._rag_cancel_event.set()
             self._rag_cancel_event = None
@@ -134,6 +161,7 @@ class AuraApp(App):
         if self._open_worker and self._open_worker.is_running:
             self._open_worker.cancel()
             self._open_worker = None
+        self._reset_search_state()
 
         self._open_seq += 1
         seq = self._open_seq
@@ -204,6 +232,8 @@ class AuraApp(App):
 
         viewer = self.query_one(PDFViewer)
         viewer.load_pdf(engine, initial_page=start_page)
+        if normalized.suffix.lower() == ".cbz":
+            viewer.view_mode = ViewMode.IMAGE
         self._active_book_path = book_path
 
         toc_panel = self.query_one(TOCPanel)
@@ -241,7 +271,7 @@ class AuraApp(App):
             cancel_event = threading.Event()
             self._rag_cancel_event = cancel_event
             self._rag_worker = self.run_worker(
-                self._build_rag_index(engine, book_path, cancel_event),
+                partial(self._build_rag_index, engine, book_path, cancel_event),
                 exclusive=True,
                 group="rag-index",
             )
@@ -367,7 +397,7 @@ class AuraApp(App):
         sidebar = self.query_one(AISidebar)
         sidebar.append_user_message(event.text)
         self._ai_worker = self.run_worker(
-            self._run_ai_query(event.text, raw_text=event.raw_text),
+            partial(self._run_ai_query, event.text, raw_text=event.raw_text),
             exclusive=True,
             group="ai-query",
         )
@@ -421,7 +451,7 @@ class AuraApp(App):
             self._session_mgr.save_session(session)
 
         self.run_worker(
-            self._maybe_compress_session(),
+            partial(self._maybe_compress_session),
             exclusive=False,
             group="ai-compress",
         )
@@ -576,17 +606,73 @@ class AuraApp(App):
 
     # ── Actions ──────────────────────────────────────────────────
 
+    def _reader_action_blocked(self) -> bool:
+        focused = self.focused
+        if isinstance(focused, (Input, ListView)):
+            return True
+        if isinstance(focused, Tree):
+            try:
+                return not self.query_one(TOCPanel).has_class("hidden")
+            except Exception:
+                return True
+        return False
+
+    def _reset_search_state(self, *, clear_viewer: bool = False) -> None:
+        self._search_query = ""
+        self._search_case_sensitive = False
+        self._search_regex = False
+        self._search_matches.clear()
+        self._search_match_idx = -1
+        if clear_viewer:
+            self.query_one(PDFViewer).clear_search_highlight()
+
     def action_search(self) -> None:
         viewer = self.query_one(PDFViewer)
         if not viewer.engine:
-            self.notify("No PDF loaded.", severity="warning")
+            self.notify("No document loaded.", severity="warning")
             return
-        dialog = SearchDialog()
+        dialog = SearchDialog(
+            initial_query=self._search_query,
+            case_sensitive=self._search_case_sensitive,
+            regex=self._search_regex,
+        )
         self.push_screen(dialog, callback=self._on_search_result)
 
-    def _on_search_result(self, page: int | None) -> None:
-        if page is not None:
-            self.query_one(PDFViewer).go_to_page(page)
+    def _on_search_result(self, result: SearchSelection | int | None) -> None:
+        if result is None:
+            return
+        viewer = self.query_one(PDFViewer)
+        if isinstance(result, int):
+            viewer.go_to_page(result, record_history=True)
+            return
+
+        self._search_query = result.query
+        self._search_case_sensitive = result.case_sensitive
+        self._search_regex = result.regex
+        unique_pages: list[int] = []
+        seen: set[int] = set()
+        for page, _snippet in result.results:
+            if page not in seen:
+                seen.add(page)
+                unique_pages.append(page)
+        self._search_matches = unique_pages
+
+        if result.page in unique_pages:
+            self._search_match_idx = unique_pages.index(result.page)
+        else:
+            self._search_match_idx = 0 if unique_pages else -1
+
+        viewer.set_search_highlight(
+            result.query,
+            case_sensitive=result.case_sensitive,
+            regex=result.regex,
+            refresh=False,
+        )
+        if self._search_matches and self._search_match_idx >= 0:
+            viewer.set_search_status(
+                f"[{self._search_match_idx + 1}/{len(self._search_matches)}]"
+            )
+        viewer.go_to_page(result.page, record_history=True)
 
     def on_search_dialog_search_requested(
         self, event: SearchDialog.SearchRequested
@@ -595,19 +681,48 @@ class AuraApp(App):
         if not viewer.engine:
             return
         self.run_worker(
-            self._run_search(viewer.engine, event.query),
+            partial(
+                self._run_search,
+                viewer.engine,
+                event.query,
+                case_sensitive=event.case_sensitive,
+                regex=event.regex,
+            ),
             exclusive=True,
             group="pdf-search",
         )
 
-    async def _run_search(self, engine: PDFEngine, query: str) -> None:
-        results = await asyncio.to_thread(engine.search_text, query)
+    async def _run_search(
+        self,
+        engine: PDFEngine,
+        query: str,
+        *,
+        case_sensitive: bool = False,
+        regex: bool = False,
+    ) -> None:
+        error_msg = ""
+        results: list[tuple[int, str]] = []
+        try:
+            results = await asyncio.to_thread(
+                partial(
+                    engine.search_text,
+                    query,
+                    case_sensitive=case_sensitive,
+                    regex=regex,
+                )
+            )
+        except ValueError as exc:
+            error_msg = str(exc)
+
         viewer = self.query_one(PDFViewer)
         if viewer.engine is not engine:
             return
         for screen in self.screen_stack:
             if isinstance(screen, SearchDialog):
-                screen.show_results(results)
+                if error_msg:
+                    screen.show_error(error_msg)
+                else:
+                    screen.show_results(results)
                 break
 
     def action_go_to_page(self) -> None:
@@ -621,7 +736,125 @@ class AuraApp(App):
 
     def _on_goto_page(self, page: int | None) -> None:
         if page is not None:
-            self.query_one(PDFViewer).go_to_page(page)
+            self.query_one(PDFViewer).go_to_page(page, record_history=True)
+
+    def action_g_prefix(self) -> None:
+        if self._reader_action_blocked():
+            return
+        if self._g_pending:
+            self._g_pending = False
+            if self._g_timer is not None:
+                self._g_timer.stop()
+                self._g_timer = None
+            self.query_one(PDFViewer).first_page()
+            return
+        self._g_pending = True
+        if self._g_timer is not None:
+            self._g_timer.stop()
+        self._g_timer = self.set_timer(
+            _G_CHORD_TIMEOUT, self._trigger_go_to_page_dialog
+        )
+
+    def _trigger_go_to_page_dialog(self) -> None:
+        self._g_timer = None
+        if not self._g_pending:
+            return
+        self._g_pending = False
+        self.action_go_to_page()
+
+    def action_last_page(self) -> None:
+        if self._reader_action_blocked():
+            return
+        self.query_one(PDFViewer).last_page()
+
+    def action_next_match_or_page(self) -> None:
+        if self._reader_action_blocked():
+            return
+        viewer = self.query_one(PDFViewer)
+        if self._search_matches:
+            self._search_match_idx = (self._search_match_idx + 1) % len(
+                self._search_matches
+            )
+            viewer.set_search_status(
+                f"[{self._search_match_idx + 1}/{len(self._search_matches)}]"
+            )
+            viewer.go_to_page(
+                self._search_matches[self._search_match_idx],
+                record_history=True,
+            )
+        else:
+            viewer.next_page()
+
+    def action_prev_match(self) -> None:
+        if self._reader_action_blocked() or not self._search_matches:
+            return
+        viewer = self.query_one(PDFViewer)
+        self._search_match_idx = (self._search_match_idx - 1) % len(
+            self._search_matches
+        )
+        viewer.set_search_status(
+            f"[{self._search_match_idx + 1}/{len(self._search_matches)}]"
+        )
+        viewer.go_to_page(
+            self._search_matches[self._search_match_idx],
+            record_history=True,
+        )
+
+    def action_clear_search(self) -> None:
+        if self._reader_action_blocked():
+            return
+        if self._search_matches or self._search_query:
+            self._reset_search_state(clear_viewer=True)
+
+    def action_scroll_down(self) -> None:
+        if self._reader_action_blocked():
+            return
+        self.query_one(PDFViewer).scroll_lines(3)
+
+    def action_scroll_up(self) -> None:
+        if self._reader_action_blocked():
+            return
+        self.query_one(PDFViewer).scroll_lines(-3)
+
+    def action_half_page_down(self) -> None:
+        if self._reader_action_blocked():
+            return
+        self.query_one(PDFViewer).scroll_half_page(1)
+
+    def action_half_page_up(self) -> None:
+        if self._reader_action_blocked():
+            return
+        self.query_one(PDFViewer).scroll_half_page(-1)
+
+    def action_jump_back(self) -> None:
+        if isinstance(self.focused, Input):
+            return
+        self.query_one(PDFViewer).jump_back()
+
+    def action_jump_forward(self) -> None:
+        if isinstance(self.focused, Input):
+            return
+        self.query_one(PDFViewer).jump_forward()
+
+    def action_zoom_in(self) -> None:
+        if self._reader_action_blocked():
+            return
+        self.query_one(PDFViewer).zoom_in()
+
+    def action_zoom_out(self) -> None:
+        if self._reader_action_blocked():
+            return
+        self.query_one(PDFViewer).zoom_out()
+
+    def action_zoom_reset(self) -> None:
+        if self._reader_action_blocked():
+            return
+        self.query_one(PDFViewer).zoom_reset()
+
+    def action_toggle_fit_mode(self) -> None:
+        if self._reader_action_blocked():
+            return
+        self.query_one(PDFViewer).toggle_fit_mode()
 
     def action_open_file(self) -> None:
         viewer = self.query_one(PDFViewer)
@@ -740,11 +973,17 @@ class AuraApp(App):
             self._open_pdf(path)
 
     def action_toggle_toc(self) -> None:
-        self.query_one(TOCPanel).toggle()
+        toc = self.query_one(TOCPanel)
+        toc.toggle()
+        if toc.has_class("hidden"):
+            self.query_one("#pdf-scroll").focus()
 
     def action_toggle_ai(self) -> None:
-        self.query_one(AISidebar).toggle()
-        if not self.query_one(AISidebar).has_class("hidden"):
+        sidebar = self.query_one(AISidebar)
+        sidebar.toggle()
+        if sidebar.has_class("hidden"):
+            self.query_one("#pdf-scroll").focus()
+        else:
             self._refresh_session_list()
 
     def action_toggle_view(self) -> None:
@@ -754,7 +993,11 @@ class AuraApp(App):
         self.query_one(PDFViewer).toggle_scroll_mode()
 
     def action_next_page(self) -> None:
+        if self._reader_action_blocked():
+            return
         self.query_one(PDFViewer).next_page()
 
     def action_prev_page(self) -> None:
+        if self._reader_action_blocked():
+            return
         self.query_one(PDFViewer).prev_page()

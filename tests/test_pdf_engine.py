@@ -3,22 +3,33 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import os
 import threading
+import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
 import pymupdf
 import pytest
+from PIL import Image
 from textual.app import App, ComposeResult
 from textual.events import Resize
 from textual.geometry import Size
 from textual.widgets import Tree
 
 from aura.chunker import chunk_document
-from aura.pdf_engine import PDFEngine, TOCEntry
-from aura.widgets.pdf_viewer import PDFViewer, ScrollMode, ViewMode
+from aura.pdf_engine import PDFEngine, TOCEntry, is_supported_document
+from aura.widgets.file_dialog import FilteredDirectoryTree
+from aura.widgets.pdf_viewer import (
+    PageIndicator,
+    PDFViewer,
+    ScrollMode,
+    ViewMode,
+    ZoomMode,
+    highlight_markdown,
+)
 from aura.widgets.toc_panel import TOCPanel
 
 
@@ -31,7 +42,11 @@ def _create_pdf(
     doc = pymupdf.open()
     for text in page_texts:
         page = doc.new_page()
-        page.insert_text((72, 72), text)
+        if "\n" in text:
+            rc = page.insert_textbox(pymupdf.Rect(50, 50, 545, 790), text, fontsize=9)
+            assert rc >= 0, f"Test text overflowed page box (rc={rc})"
+        else:
+            page.insert_text((72, 72), text)
     if toc is not None:
         doc.set_toc(toc)
     doc.save(str(path))
@@ -518,5 +533,219 @@ class TestTOCPanelLazyAndBounded:
                 assert len(tree.root.children) == 90
                 assert tree.root.is_expanded is True
                 assert tree.root.children[0].is_expanded is False
+
+        asyncio.run(_run())
+
+
+def _create_cbz(path: Path) -> Path:
+    buf = io.BytesIO()
+    Image.new("RGB", (120, 160), (40, 120, 200)).save(buf, format="PNG")
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("001.png", buf.getvalue())
+    return path
+
+
+def _create_epub(path: Path) -> Path:
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("mimetype", "application/epub+zip")
+        zf.writestr(
+            "META-INF/container.xml",
+            '<?xml version="1.0"?>'
+            '<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+            '<rootfiles><rootfile full-path="content.opf" '
+            'media-type="application/oebps-package+xml"/></rootfiles></container>',
+        )
+        zf.writestr(
+            "content.opf",
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<package xmlns="http://www.idpf.org/2007/opf" version="2.0" unique-identifier="id">'
+            '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+            "<dc:title>Test EPUB</dc:title><dc:language>en</dc:language></metadata>"
+            '<manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest>'
+            '<spine><itemref idref="c1"/></spine></package>',
+        )
+        zf.writestr(
+            "ch1.xhtml",
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<html xmlns="http://www.w3.org/1999/xhtml"><body>'
+            "<h1>Chapter One</h1><p>Hello EPUB reader.</p></body></html>",
+        )
+    return path
+
+
+class TestSearchOptionsAndFormats:
+    def test_search_case_sensitive_and_regex_and_invalid_regex(
+        self, tmp_path: Path
+    ) -> None:
+        pages = [
+            "apple Banana item_10",
+            "Apple banana item_25",
+            "cherry item_xyz",
+        ]
+        pdf_file = _create_pdf(tmp_path / "search_opts.pdf", pages)
+        engine = PDFEngine(pdf_file)
+        try:
+            assert [p for p, _ in engine.search_text("Apple", case_sensitive=False)] == [0, 1]
+            assert [p for p, _ in engine.search_text("Apple", case_sensitive=True)] == [1]
+
+            regex_hits = engine.search_text(r"item_\d+", regex=True)
+            assert [p for p, _ in regex_hits] == [0, 1]
+
+            case_regex_hits = engine.search_text(
+                r"\bApple\b", case_sensitive=True, regex=True
+            )
+            assert [p for p, _ in case_regex_hits] == [1]
+
+            with pytest.raises(ValueError, match="Invalid regex"):
+                engine.search_text("[unclosed", regex=True)
+        finally:
+            engine.close()
+
+    def test_supported_extensions_and_non_pdf_engines(self, tmp_path: Path) -> None:
+        for ext in (".pdf", ".epub", ".mobi", ".xps", ".cbz", ".EPUB"):
+            assert is_supported_document(tmp_path / f"book{ext}") is True
+        assert is_supported_document(tmp_path / "notes.txt") is False
+
+        subdir = tmp_path / "sub"
+        subdir.mkdir()
+        epub_path = _create_epub(tmp_path / "novel.epub")
+        cbz_path = _create_cbz(tmp_path / "comic.cbz")
+        ignored = tmp_path / "readme.txt"
+        ignored.write_text("ignore")
+
+        tree = FilteredDirectoryTree.__new__(FilteredDirectoryTree)
+        filtered = tree.filter_paths([subdir, epub_path, cbz_path, ignored])
+        assert set(filtered) == {subdir, epub_path, cbz_path}
+
+        epub_engine = PDFEngine(epub_path)
+        try:
+            assert epub_engine.page_count >= 1
+            assert "Hello EPUB reader" in epub_engine.get_page_markdown(0)
+        finally:
+            epub_engine.close()
+
+        cbz_engine = PDFEngine(cbz_path)
+        try:
+            assert cbz_engine.page_count == 1
+            with patch.object(cbz_engine, "_render_with_pdf2image") as mock_poppler:
+                img = cbz_engine.render_page_image(0, 400)
+                mock_poppler.assert_not_called()
+                assert img.width == 400
+        finally:
+            cbz_engine.close()
+
+
+class TestHighlightMarkdown:
+    def test_highlights_plain_text_and_preserves_code_and_links(self) -> None:
+        sample = (
+            "Hello aura world.\n\n"
+            "Check [aura link](https://example.com/aura) and `aura_inline`.\n\n"
+            "```python\nx = 'aura'\n```\n"
+        )
+        highlighted = highlight_markdown(sample, "aura")
+        assert "**`aura`** world." in highlighted
+        assert "[**`aura`** link](https://example.com/aura)" in highlighted
+        assert "`aura_inline`" in highlighted
+        assert "x = 'aura'" in highlighted
+
+        case_only = highlight_markdown("Aura vs aura", "Aura", case_sensitive=True)
+        assert case_only == "**`Aura`** vs aura"
+
+        regex_hl = highlight_markdown("v12 and v99", r"v\d+", regex=True)
+        assert regex_hl == "**`v12`** and **`v99`**"
+
+        assert highlight_markdown("unchanged", "[bad", regex=True) == "unchanged"
+
+
+class TestViewerHistoryZoomAndVimScroll:
+    def test_jump_history_zoom_and_vim_scroll_methods(self, tmp_path: Path) -> None:
+        long_text = "\n\n".join(
+            f"Paragraph {n} with enough words to wrap across multiple terminal rows."
+            for n in range(30)
+        )
+        pages = [long_text if i == 0 else f"Page {i}" for i in range(6)]
+        pdf_file = _create_pdf(tmp_path / "nav.pdf", pages)
+
+        async def _run() -> None:
+            app = _ViewerHostApp()
+            async with app.run_test(size=(80, 20)) as pilot:
+                viewer = app.query_one(PDFViewer)
+                engine = PDFEngine(pdf_file)
+                with patch.object(engine, "_render_with_pdf2image", return_value=None):
+                    viewer.load_pdf(engine)
+                    await app.workers.wait_for_complete()
+                    await pilot.pause()
+
+                    # Jump history
+                    assert viewer.jump_back() is False
+                    viewer.go_to_page(4)
+                    viewer.go_to_page(2)
+                    assert viewer._back_stack == [0, 4]
+                    assert viewer.jump_back() is True
+                    assert viewer.current_page == 4
+                    assert viewer._forward_stack == [2]
+                    assert viewer.jump_forward() is True
+                    assert viewer.current_page == 2
+
+                    viewer.first_page()
+                    assert viewer.current_page == 0
+                    viewer.last_page()
+                    assert viewer.current_page == 5
+                    await pilot.pause(0.08)
+                    await app.workers.wait_for_complete()
+
+                    # Scrolling methods
+                    viewer.first_page()
+                    await pilot.pause(0.08)
+                    await app.workers.wait_for_complete()
+                    await pilot.pause()
+                    scroll = viewer.query_one("#pdf-scroll")
+                    assert scroll.scroll_y == 0
+                    viewer.scroll_lines(5)
+                    await pilot.pause()
+                    assert scroll.scroll_y > 0
+                    viewer.scroll_half_page(1)
+                    await pilot.pause()
+                    mid_y = scroll.scroll_y
+                    viewer.scroll_half_page(-1)
+                    await pilot.pause()
+                    assert scroll.scroll_y < mid_y
+
+                    # Image zoom controls
+                    viewer.view_mode = ViewMode.IMAGE
+                    await app.workers.wait_for_complete()
+                    indicator = viewer.query_one(PageIndicator)
+                    assert indicator.zoom_label == "FIT-W"
+                    base_w = viewer._get_image_render_width()
+
+                    viewer.zoom_in()
+                    await app.workers.wait_for_complete()
+                    assert viewer._zoom_mode == ZoomMode.CUSTOM
+                    assert viewer._zoom_scale == 1.25
+                    assert indicator.zoom_label == "125%"
+                    assert viewer._get_image_render_width() > base_w
+
+                    viewer.zoom_out()
+                    await app.workers.wait_for_complete()
+                    assert viewer._zoom_scale == 1.0
+                    assert indicator.zoom_label == "100%"
+
+                    viewer.toggle_fit_mode()
+                    await app.workers.wait_for_complete()
+                    assert viewer._zoom_mode == ZoomMode.FIT_HEIGHT
+                    assert indicator.zoom_label == "FIT-H"
+
+                    viewer.zoom_reset()
+                    await app.workers.wait_for_complete()
+                    assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
+                    assert indicator.zoom_label == "FIT-W"
+
+                    # Reload clears jump stacks
+                    engine2 = PDFEngine(pdf_file)
+                    viewer.load_pdf(engine2)
+                    await app.workers.wait_for_complete()
+                    assert viewer._back_stack == []
+                    assert viewer._forward_stack == []
+                    engine2.close()
 
         asyncio.run(_run())

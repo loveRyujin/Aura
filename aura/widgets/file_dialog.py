@@ -11,16 +11,17 @@ from textual.message import Message
 from textual.screen import ModalScreen
 from textual.widgets import DirectoryTree, Label, ListItem, ListView
 
+from aura.pdf_engine import is_supported_document
 from aura.recent_files import RecentFile
 
 
 class FilteredDirectoryTree(DirectoryTree):
-    """DirectoryTree that only shows PDF files and directories."""
+    """DirectoryTree that only shows supported documents and directories."""
 
     def filter_paths(self, paths: list[Path]) -> list[Path]:
         return [
             p for p in paths
-            if p.is_dir() or p.suffix.lower() == ".pdf"
+            if p.is_dir() or is_supported_document(p)
         ]
 
 
@@ -102,8 +103,11 @@ class FileDialog(ModalScreen[Path | None]):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="dialog-container"):
-            yield Label("Open PDF File", id="dialog-title")
-            yield Label("Select a .pdf file (Escape to cancel)", id="dialog-hint")
+            yield Label("Open Document", id="dialog-title")
+            yield Label(
+                "Select a PDF / EPUB / MOBI / XPS / CBZ file (Escape to cancel)",
+                id="dialog-hint",
+            )
             if self._recent_files:
                 yield Label("Recent Files", id="recent-title")
                 with ListView(id="recent-list"):
@@ -120,7 +124,7 @@ class FileDialog(ModalScreen[Path | None]):
         self, event: DirectoryTree.FileSelected
     ) -> None:
         path = Path(str(event.path))
-        if path.suffix.lower() == ".pdf":
+        if is_supported_document(path):
             self.dismiss(path)
 
     def action_cancel(self) -> None:

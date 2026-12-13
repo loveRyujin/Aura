@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import io
+import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pymupdf
 import pytest
-from textual.widgets import Input, Label, ListView
+from PIL import Image
+from textual.widgets import Checkbox, Input, Label, ListView
 
 from aura.app import AuraApp
 from aura.bookmarks import Bookmark
@@ -21,9 +24,10 @@ from aura.widgets.modals import (
     BookmarksScreen,
     ConfirmDeleteScreen,
     EditBookmarkScreen,
+    GoToPageScreen,
     RenameSessionScreen,
 )
-from aura.widgets.pdf_viewer import PDFViewer
+from aura.widgets.pdf_viewer import PageIndicator, PDFViewer, ViewMode, ZoomMode
 from aura.widgets.search_dialog import SearchDialog, SearchResult
 
 
@@ -347,5 +351,236 @@ class TestAuraAppIntegration:
                             mock_notify.assert_called()
                             assert "Failed to open PDF" in mock_notify.call_args.args[0]
                             assert viewer.engine.path == pdf_b
+
+        asyncio.run(_run())
+
+    def test_jump_history_vim_navigation_and_gg_g_chord(
+        self, isolated_aura_env: Path
+    ):
+        doc = pymupdf.open()
+        for i in range(6):
+            pg = doc.new_page()
+            body = "\n\n".join(
+                f"Page {i + 1} paragraph {ln} with enough words to wrap across terminal rows."
+                for ln in range(30)
+            )
+            rc = pg.insert_textbox(pymupdf.Rect(50, 50, 545, 790), body, fontsize=9)
+            assert rc >= 0
+        pdf_path = isolated_aura_env / "vim_nav.pdf"
+        doc.save(str(pdf_path))
+        doc.close()
+
+        config = AppConfig(
+            ai=AIConfig(provider="openai", model="gpt-4o-mini"),
+            embedding=EmbeddingConfig(dimension=3),
+        )
+
+        async def _run():
+            with patch(
+                "aura.rag.RAGService.get_index_status",
+                return_value=SimpleNamespace(exists=True, ready=True, stale=False, chunk_count=6),
+            ):
+                app = AuraApp(file_path=pdf_path, config=config)
+                async with app.run_test(size=(80, 20)) as pilot:
+                    if app._open_worker:
+                        await app._open_worker.wait()
+                    await app.workers.wait_for_complete()
+                    await pilot.pause()
+
+                    viewer = app.query_one(PDFViewer)
+                    scroll = viewer.query_one("#pdf-scroll")
+                    assert viewer.current_page == 0
+
+                    # Vim line & half-page scroll
+                    await pilot.press("j")
+                    await pilot.pause()
+                    assert scroll.scroll_y > 0
+                    await pilot.press("ctrl+d")
+                    await pilot.pause()
+                    mid_y = scroll.scroll_y
+                    await pilot.press("ctrl+u")
+                    await pilot.pause()
+                    assert scroll.scroll_y < mid_y
+                    await pilot.press("k")
+                    await pilot.pause()
+
+                    # G jumps to last page, gg jumps to first page
+                    await pilot.press("G")
+                    await pilot.pause()
+                    assert viewer.current_page == 5
+
+                    await pilot.press("g")
+                    await pilot.press("g")
+                    await pilot.pause()
+                    assert viewer.current_page == 0
+
+                    # Jump history Ctrl+o / Ctrl+i
+                    await pilot.press("ctrl+o")
+                    await pilot.pause()
+                    assert viewer.current_page == 5
+
+                    await pilot.press("ctrl+i")
+                    await pilot.pause()
+                    assert viewer.current_page == 0
+
+                    # Single g opens GoToPageScreen after chord timeout
+                    await pilot.press("g")
+                    await asyncio.sleep(0.3)
+                    await pilot.pause()
+                    assert isinstance(app.screen, GoToPageScreen)
+                    await pilot.press("escape")
+                    await pilot.pause()
+
+        asyncio.run(_run())
+
+    def test_search_options_highlight_and_match_navigation(
+        self, isolated_aura_env: Path
+    ):
+        doc = pymupdf.open()
+        texts = [
+            "Intro page without token",
+            "Page two has Match_101 token",
+            "Page three has match_202 lowercase",
+            "Page four has Match_303 token",
+        ]
+        for text in texts:
+            pg = doc.new_page()
+            pg.insert_text((72, 72), text)
+        pdf_path = isolated_aura_env / "search_phase2.pdf"
+        doc.save(str(pdf_path))
+        doc.close()
+
+        config = AppConfig(
+            ai=AIConfig(provider="openai", model="gpt-4o-mini"),
+            embedding=EmbeddingConfig(dimension=3),
+        )
+
+        async def _run():
+            with patch(
+                "aura.rag.RAGService.get_index_status",
+                return_value=SimpleNamespace(exists=True, ready=True, stale=False, chunk_count=4),
+            ):
+                app = AuraApp(file_path=pdf_path, config=config)
+                async with app.run_test() as pilot:
+                    if app._open_worker:
+                        await app._open_worker.wait()
+                    await app.workers.wait_for_complete()
+                    await pilot.pause()
+
+                    viewer = app.query_one(PDFViewer)
+                    await pilot.press("slash")
+                    await pilot.pause()
+                    assert isinstance(app.screen, SearchDialog)
+
+                    # Enable Case sensitive and Regex
+                    app.screen.query_one("#opt-case", Checkbox).value = True
+                    app.screen.query_one("#opt-regex", Checkbox).value = True
+                    search_input = app.screen.query_one("#search-input", Input)
+
+                    # Invalid regex reports error without crashing
+                    search_input.value = "[bad"
+                    await pilot.press("enter")
+                    await asyncio.sleep(0.1)
+                    await pilot.pause()
+                    err_label = app.screen.query_one("#no-results", Label)
+                    assert err_label.display is True
+                    assert "Invalid regex" in str(err_label.content)
+
+                    # Valid case-sensitive regex matches only pages 1 and 3 (not lowercase page 2)
+                    search_input.value = r"Match_\d+"
+                    await pilot.press("enter")
+                    await asyncio.sleep(0.1)
+                    await pilot.pause()
+
+                    results_lv = app.screen.query_one("#search-results", ListView)
+                    assert results_lv.display is True
+                    assert len(results_lv.children) == 2
+
+                    results_lv.focus()
+                    await pilot.pause()
+                    await pilot.press("down")
+                    await pilot.press("enter")
+                    await app.workers.wait_for_complete()
+                    await pilot.pause()
+
+                    assert viewer.current_page == 1
+                    assert viewer._search_query == r"Match_\d+"
+                    indicator = viewer.query_one(PageIndicator)
+                    assert indicator.search_status == "[1/2]"
+
+                    # n cycles forward to page 3, N cycles back to page 1
+                    await pilot.press("n")
+                    await pilot.pause()
+                    assert viewer.current_page == 3
+                    assert indicator.search_status == "[2/2]"
+
+                    await pilot.press("N")
+                    await pilot.pause()
+                    assert viewer.current_page == 1
+                    assert indicator.search_status == "[1/2]"
+
+                    # Escape clears search, returning n to normal next_page
+                    await pilot.press("escape")
+                    await pilot.pause()
+                    assert viewer._search_query == ""
+                    assert indicator.search_status == ""
+
+                    await pilot.press("n")
+                    await pilot.pause()
+                    assert viewer.current_page == 2
+
+        asyncio.run(_run())
+
+    def test_image_zoom_shortcuts_and_cbz_auto_image_mode(
+        self, isolated_aura_env: Path
+    ):
+        cbz_path = isolated_aura_env / "comic.cbz"
+        buf = io.BytesIO()
+        Image.new("RGB", (120, 160), (20, 160, 80)).save(buf, format="PNG")
+        with zipfile.ZipFile(cbz_path, "w") as zf:
+            zf.writestr("001.png", buf.getvalue())
+
+        config = AppConfig(
+            ai=AIConfig(provider="openai", model="gpt-4o-mini"),
+            embedding=EmbeddingConfig(dimension=3),
+        )
+
+        async def _run():
+            with patch(
+                "aura.rag.RAGService.get_index_status",
+                return_value=SimpleNamespace(exists=True, ready=True, stale=False, chunk_count=1),
+            ):
+                app = AuraApp(file_path=cbz_path, config=config)
+                async with app.run_test(size=(80, 24)) as pilot:
+                    if app._open_worker:
+                        await app._open_worker.wait()
+                    await app.workers.wait_for_complete()
+                    await pilot.pause()
+
+                    viewer = app.query_one(PDFViewer)
+                    indicator = viewer.query_one(PageIndicator)
+                    assert viewer.view_mode == ViewMode.IMAGE
+                    assert indicator.zoom_label == "FIT-W"
+
+                    await pilot.press("plus")
+                    await app.workers.wait_for_complete()
+                    assert viewer._zoom_mode == ZoomMode.CUSTOM
+                    assert viewer._zoom_scale == 1.25
+                    assert indicator.zoom_label == "125%"
+
+                    await pilot.press("minus")
+                    await app.workers.wait_for_complete()
+                    assert viewer._zoom_scale == 1.0
+                    assert indicator.zoom_label == "100%"
+
+                    await pilot.press("f")
+                    await app.workers.wait_for_complete()
+                    assert viewer._zoom_mode == ZoomMode.FIT_HEIGHT
+                    assert indicator.zoom_label == "FIT-H"
+
+                    await pilot.press("0")
+                    await app.workers.wait_for_complete()
+                    assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
+                    assert indicator.zoom_label == "FIT-W"
 
         asyncio.run(_run())

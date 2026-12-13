@@ -12,12 +12,13 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 from enum import Enum
 from typing import TYPE_CHECKING
 
 import textual_image.renderable  # noqa: F401 — detect terminal caps before App starts
 from textual.app import App, ComposeResult
-from textual.containers import VerticalScroll
+from textual.containers import ScrollableContainer
 from textual.dom import NoActiveAppError
 from textual.events import Resize
 from textual.message import Message
@@ -80,12 +81,57 @@ class ScrollMode(Enum):
     CONTINUOUS = "continuous"
 
 
+class ZoomMode(Enum):
+    FIT_WIDTH = "fit-width"
+    FIT_HEIGHT = "fit-height"
+    CUSTOM = "custom"
+
+
+_MD_PROTECT_RE = re.compile(
+    r"(```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]+`|\]\([^)\n]+\))"
+)
+
+
+def highlight_markdown(
+    markdown: str,
+    query: str,
+    *,
+    case_sensitive: bool = False,
+    regex: bool = False,
+) -> str:
+    """Highlight search matches in plain Markdown text without touching code or links."""
+    if not markdown or not query:
+        return markdown
+
+    flags = 0 if case_sensitive else re.IGNORECASE
+    try:
+        pattern = re.compile(query if regex else re.escape(query), flags)
+    except re.error:
+        return markdown
+
+    def _wrap(match: re.Match[str]) -> str:
+        text = match.group(0)
+        if not text:
+            return text
+        if "`" in text:
+            return f"**{text}**"
+        return f"**`{text}`**"
+
+    segments = _MD_PROTECT_RE.split(markdown)
+    for idx in range(0, len(segments), 2):
+        if segments[idx]:
+            segments[idx] = pattern.sub(_wrap, segments[idx])
+    return "".join(segments)
+
+
 class PageIndicator(Static):
     page = reactive(0)
     total = reactive(0)
     mode = reactive(ViewMode.TEXT)
     scroll_mode = reactive(ScrollMode.PAGINATED)
     bookmarked = reactive(False)
+    zoom_label = reactive("FIT-W")
+    search_status = reactive("")
 
     def render(self) -> str:
         if self.total == 0:
@@ -93,13 +139,15 @@ class PageIndicator(Static):
         if self.mode == ViewMode.TEXT:
             mode_label = "TXT"
         else:
-            mode_label = _renderer_label()
+            zoom = f" {self.zoom_label}" if self.zoom_label else ""
+            mode_label = f"{_renderer_label()}{zoom}"
         scroll_label = "SCROLL" if self.scroll_mode == ScrollMode.CONTINUOUS else "PAGE"
         bookmark_label = "  BM" if self.bookmarked else ""
+        search_label = f"  {self.search_status}" if self.search_status else ""
         return (
             f" Page {self.page + 1}/{self.total}"
             f"  [{mode_label}]  [{scroll_label}]"
-            f"{bookmark_label}"
+            f"{bookmark_label}{search_label}"
             f"  [v]view [c]scroll "
         )
 
@@ -115,6 +163,10 @@ class PDFViewer(Widget):
     """
 
     _LOAD_AHEAD = 5
+    _MAX_JUMP_HISTORY = 100
+    _MIN_ZOOM = 0.5
+    _MAX_ZOOM = 2.5
+    _ZOOM_STEP = 0.25
 
     DEFAULT_CSS = """
     PDFViewer {
@@ -173,10 +225,17 @@ class PDFViewer(Widget):
         self._resize_timer: Timer | None = None
         self._prefetch_timer: Timer | None = None
         self._last_image_width: int = 0
+        self._zoom_mode: ZoomMode = ZoomMode.FIT_WIDTH
+        self._zoom_scale: float = 1.0
+        self._back_stack: list[int] = []
+        self._forward_stack: list[int] = []
+        self._search_query: str = ""
+        self._search_case_sensitive: bool = False
+        self._search_regex: bool = False
 
     def compose(self) -> ComposeResult:
-        yield Label("Press [b]o[/b] to open a PDF file", id="welcome-label")
-        with VerticalScroll(id="pdf-scroll"):
+        yield Label("Press [b]o[/b] to open a document", id="welcome-label")
+        with ScrollableContainer(id="pdf-scroll"):
             yield Markdown("", id="pdf-content")
             yield TIImage(id="pdf-image")
         yield PageIndicator(id="page-bar")
@@ -213,7 +272,38 @@ class PDFViewer(Widget):
             cols = self.query_one("#pdf-scroll").size.width
         except Exception:
             cols = 0
-        return max(800, cols * 10)
+        base = max(800, cols * 10)
+        if self._zoom_mode == ZoomMode.CUSTOM:
+            return max(400, int(base * self._zoom_scale))
+        return base
+
+    def _apply_image_zoom_styles(self, cols: int) -> None:
+        try:
+            img_widget = self.query_one("#pdf-image", TIImage)
+        except Exception:
+            return
+        if self._zoom_mode == ZoomMode.FIT_HEIGHT:
+            img_widget.styles.width = "auto"
+            img_widget.styles.height = "100%"
+        elif self._zoom_mode == ZoomMode.CUSTOM:
+            target_cols = max(20, int(max(cols, 80) * self._zoom_scale))
+            img_widget.styles.width = target_cols
+            img_widget.styles.height = "auto"
+        else:
+            img_widget.styles.width = "1fr"
+            img_widget.styles.height = "auto"
+
+    def _sync_zoom_indicator(self) -> None:
+        try:
+            indicator = self.query_one(PageIndicator)
+        except Exception:
+            return
+        if self._zoom_mode == ZoomMode.FIT_HEIGHT:
+            indicator.zoom_label = "FIT-H"
+        elif self._zoom_mode == ZoomMode.CUSTOM:
+            indicator.zoom_label = f"{int(round(self._zoom_scale * 100))}%"
+        else:
+            indicator.zoom_label = "FIT-W"
 
     def on_resize(self, event: Resize) -> None:
         """Debounced re-render when container width changes in IMAGE mode."""
@@ -280,6 +370,13 @@ class PDFViewer(Widget):
     def load_pdf(self, engine: PDFEngine, initial_page: int = 0) -> None:
         self._stop_timers()
         self._last_image_width = 0
+        self._back_stack.clear()
+        self._forward_stack.clear()
+        self._zoom_mode = ZoomMode.FIT_WIDTH
+        self._zoom_scale = 1.0
+        self._search_query = ""
+        self._search_case_sensitive = False
+        self._search_regex = False
         if self._engine:
             self._engine.close()
         self._engine = engine
@@ -290,6 +387,8 @@ class PDFViewer(Widget):
 
         target = min(max(0, initial_page), max(0, engine.page_count - 1))
         indicator = self.query_one(PageIndicator)
+        indicator.search_status = ""
+        self._sync_zoom_indicator()
         indicator.total = engine.page_count
         indicator.page = target
         self.current_page = target
@@ -505,9 +604,19 @@ class PDFViewer(Widget):
                     classes="page-sep",
                 )
             )
+            rendered = (
+                highlight_markdown(
+                    md,
+                    self._search_query,
+                    case_sensitive=self._search_case_sensitive,
+                    regex=self._search_regex,
+                )
+                if self._search_query
+                else md
+            )
             batch.append(
                 Markdown(
-                    md,
+                    rendered,
                     id=f"page-{p}",
                 )
             )
@@ -641,7 +750,7 @@ class PDFViewer(Widget):
 
         scroll_area = self.query_one("#pdf-scroll")
         cols = scroll_area.size.width
-        render_width = max(800, cols * 10)
+        render_width = self._get_image_render_width()
         page = self.current_page
         engine = self._engine
 
@@ -665,6 +774,7 @@ class PDFViewer(Widget):
         if cols > 0:
             self._last_image_width = cols
         try:
+            self._apply_image_zoom_styles(cols)
             img_widget = self.query_one("#pdf-image", TIImage)
             img_widget.image = pil_img
             self.query_one("#pdf-scroll").scroll_home(animate=False)
@@ -694,6 +804,13 @@ class PDFViewer(Widget):
             or self.scroll_mode != ScrollMode.PAGINATED
         ):
             return
+        if self._search_query:
+            markdown = highlight_markdown(
+                markdown,
+                self._search_query,
+                case_sensitive=self._search_case_sensitive,
+                regex=self._search_regex,
+            )
         try:
             self.query_one("#pdf-content", Markdown).update(markdown)
             self.query_one("#pdf-scroll").scroll_home(animate=False)
@@ -843,7 +960,7 @@ class PDFViewer(Widget):
             return
         self._prefetch_adjacent()
 
-    # ── Navigation ───────────────────────────────────────────────
+    # ── Navigation, History & Zoom ──────────────────────────────
 
     def next_page(self) -> None:
         if not self._engine:
@@ -863,11 +980,150 @@ class PDFViewer(Widget):
         self.current_page = target
         self._schedule_render()
 
-    def go_to_page(self, page: int) -> None:
+    def go_to_page(self, page: int, *, record_history: bool = True) -> None:
         if not self._engine or not (0 <= page < self._engine.page_count):
             return
+        if record_history and page != self.current_page:
+            if not self._back_stack or self._back_stack[-1] != self.current_page:
+                self._back_stack.append(self.current_page)
+                if len(self._back_stack) > self._MAX_JUMP_HISTORY:
+                    self._back_stack.pop(0)
+            self._forward_stack.clear()
         self.current_page = page
         self._schedule_render()
+
+    def jump_back(self) -> bool:
+        if not self._engine or not self._back_stack:
+            return False
+        target = self._back_stack.pop()
+        if target != self.current_page and (
+            not self._forward_stack or self._forward_stack[-1] != self.current_page
+        ):
+            self._forward_stack.append(self.current_page)
+            if len(self._forward_stack) > self._MAX_JUMP_HISTORY:
+                self._forward_stack.pop(0)
+        self.go_to_page(target, record_history=False)
+        return True
+
+    def jump_forward(self) -> bool:
+        if not self._engine or not self._forward_stack:
+            return False
+        target = self._forward_stack.pop()
+        if target != self.current_page and (
+            not self._back_stack or self._back_stack[-1] != self.current_page
+        ):
+            self._back_stack.append(self.current_page)
+            if len(self._back_stack) > self._MAX_JUMP_HISTORY:
+                self._back_stack.pop(0)
+        self.go_to_page(target, record_history=False)
+        return True
+
+    def first_page(self) -> None:
+        if not self._engine:
+            return
+        if self.current_page == 0:
+            self.query_one("#pdf-scroll").scroll_home(animate=False)
+            return
+        self.go_to_page(0)
+
+    def last_page(self) -> None:
+        if not self._engine or self._engine.page_count <= 0:
+            return
+        target = self._engine.page_count - 1
+        if self.current_page == target:
+            self.query_one("#pdf-scroll").scroll_end(animate=False)
+            return
+        self.go_to_page(target)
+
+    def scroll_lines(self, delta: int) -> None:
+        if not self._engine:
+            return
+        self.query_one("#pdf-scroll").scroll_relative(y=delta, animate=False)
+
+    def scroll_half_page(self, direction: int) -> None:
+        if not self._engine:
+            return
+        scroll = self.query_one("#pdf-scroll")
+        step = max(1, scroll.size.height // 2)
+        scroll.scroll_relative(y=direction * step, animate=False)
+
+    def zoom_in(self) -> None:
+        if not self._engine or self.view_mode != ViewMode.IMAGE:
+            return
+        base = 1.0 if self._zoom_mode != ZoomMode.CUSTOM else self._zoom_scale
+        self._zoom_mode = ZoomMode.CUSTOM
+        self._zoom_scale = min(self._MAX_ZOOM, round(base + self._ZOOM_STEP, 2))
+        self._sync_zoom_indicator()
+        self._schedule_image_render()
+        self._prefetch_adjacent()
+
+    def zoom_out(self) -> None:
+        if not self._engine or self.view_mode != ViewMode.IMAGE:
+            return
+        base = 1.0 if self._zoom_mode != ZoomMode.CUSTOM else self._zoom_scale
+        self._zoom_mode = ZoomMode.CUSTOM
+        self._zoom_scale = max(self._MIN_ZOOM, round(base - self._ZOOM_STEP, 2))
+        self._sync_zoom_indicator()
+        self._schedule_image_render()
+        self._prefetch_adjacent()
+
+    def zoom_reset(self) -> None:
+        if not self._engine or self.view_mode != ViewMode.IMAGE:
+            return
+        self._zoom_mode = ZoomMode.FIT_WIDTH
+        self._zoom_scale = 1.0
+        self._sync_zoom_indicator()
+        self._schedule_image_render()
+        self._prefetch_adjacent()
+
+    def toggle_fit_mode(self) -> None:
+        if not self._engine or self.view_mode != ViewMode.IMAGE:
+            return
+        if self._zoom_mode == ZoomMode.FIT_HEIGHT:
+            self._zoom_mode = ZoomMode.FIT_WIDTH
+        else:
+            self._zoom_mode = ZoomMode.FIT_HEIGHT
+        self._zoom_scale = 1.0
+        self._sync_zoom_indicator()
+        self._schedule_image_render()
+        self._prefetch_adjacent()
+
+    def set_search_highlight(
+        self,
+        query: str,
+        *,
+        case_sensitive: bool = False,
+        regex: bool = False,
+        refresh: bool = True,
+    ) -> None:
+        self._search_query = query
+        self._search_case_sensitive = case_sensitive
+        self._search_regex = regex
+        if self._engine and self.view_mode == ViewMode.TEXT:
+            if self.scroll_mode == ScrollMode.CONTINUOUS:
+                self._clear_dynamic_pages()
+            if refresh:
+                self._schedule_render()
+
+    def clear_search_highlight(self, *, refresh: bool = True) -> None:
+        self._search_query = ""
+        self._search_case_sensitive = False
+        self._search_regex = False
+        try:
+            self.query_one(PageIndicator).search_status = ""
+        except Exception:
+            pass
+        if self._engine and self.view_mode == ViewMode.TEXT:
+            if self.scroll_mode == ScrollMode.CONTINUOUS:
+                self._clear_dynamic_pages()
+            if refresh:
+                self._schedule_render()
+
+    def set_search_status(self, status: str) -> None:
+        try:
+            self.query_one(PageIndicator).search_status = status
+        except Exception:
+            pass
 
     def _scroll_to_loaded_page(self, page: int) -> None:
         """Ensure *page* is loaded and scroll to its separator."""

@@ -7,11 +7,12 @@ A modern terminal-based PDF reader built with [Textual](https://textual.textuali
 
 ## Features
 
-- **PDF Rendering** - Text mode (Markdown) and image mode (Sixel / Kitty TGP / Halfcell)
+- **Multi-Format Documents** - Read PDF, EPUB, MOBI, XPS, and CBZ files
+- **PDF Rendering** - Text mode (Markdown) and image mode (Sixel / Kitty TGP / Halfcell) with zoom controls
 - **Two Scroll Modes** - Paginated (classic single-page) and continuous scrolling, toggle with `c`
-- **Smooth Navigation** - Debounced page flipping with adjacent-page prefetch for zero-lag reading
-- **Table of Contents** - Collapsible, resizable TOC panel extracted from PDF outline
-- **Full-Text Search** - Search across all pages with `/`
+- **Smooth Navigation** - Vim scrolling (`j`/`k`/`Ctrl+d`/`Ctrl+u`/`gg`/`G`), jump history (`Ctrl+o`/`Ctrl+i`), and adjacent-page prefetch
+- **Table of Contents** - Collapsible, resizable TOC panel extracted from document outline
+- **Full-Text Search** - Case-sensitive and regex search with `/`, in-page highlighting, and `n`/`N` match navigation
 - **AI Assistant** - Keyboard-driven chat sidebar with whole-book semantic retrieval
 - **Session Management** - Create, rename, delete, and switch between per-book chat sessions
 - **Multi-LLM Support** - OpenAI, Anthropic, Ollama, and 100+ providers via LiteLLM
@@ -83,24 +84,31 @@ uv build
 
 ## Keybindings
 
-| Key              | Action                             |
-|------------------|------------------------------------|
-| `o`              | Open PDF file                      |
-| `t`              | Toggle TOC panel                   |
-| `a`              | Toggle AI sidebar                  |
-| `m`              | Toggle bookmark for current page   |
-| `M`              | Edit current bookmark title        |
-| `B`              | Open bookmark list                 |
-| `Ctrl+N`         | New chat session                   |
-| `Ctrl+R`         | Rename current session            |
-| `Ctrl+D`         | Delete current session            |
-| `v`              | Toggle view mode (text / image)    |
-| `c`              | Toggle scroll mode (page / scroll) |
-| `/`              | Search in PDF                      |
-| `g`              | Go to page                         |
-| `←` / `h` / `b`  | Previous page                      |
-| `→` / `l` / `n`  | Next page                          |
-| `q`              | Quit                               |
+| Key              | Action                                        |
+|------------------|-----------------------------------------------|
+| `o`              | Open document (PDF / EPUB / MOBI / XPS / CBZ) |
+| `t`              | Toggle TOC panel                              |
+| `a`              | Toggle AI sidebar                             |
+| `m`              | Toggle bookmark for current page              |
+| `M`              | Edit current bookmark title                   |
+| `B`              | Open bookmark list                            |
+| `Ctrl+N`         | New chat session                              |
+| `Ctrl+R`         | Rename current session                        |
+| `Ctrl+D`         | Delete current session (when AI focused)      |
+| `v`              | Toggle view mode (text / image)               |
+| `c`              | Toggle scroll mode (page / scroll)            |
+| `+` / `=` / `-`  | Zoom in / out (image mode)                    |
+| `0` / `f`        | Reset zoom / toggle fit width or height       |
+| `/`              | Search (case-sensitive & regex options)       |
+| `n` / `N`        | Next / previous search match (or next page)   |
+| `Esc`            | Clear active search highlights                |
+| `g` / `gg` / `G` | Go to page dialog / first page / last page    |
+| `j` / `k`        | Scroll down / up                              |
+| `Ctrl+d` / `Ctrl+u` | Half-page scroll down / up                 |
+| `Ctrl+o` / `Ctrl+i` | Jump back / forward in history             |
+| `←` / `h` / `b`  | Previous page                                 |
+| `→` / `l`        | Next page                                     |
+| `q`              | Quit                                          |
 
 ## Image Rendering
 

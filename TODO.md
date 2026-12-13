@@ -18,11 +18,11 @@
 
 ## Phase 2：阅读器核心体验打磨（近期优先）
 
-- [ ] **跳转历史栈（`Ctrl+o` / `Ctrl+i`）**：记录目录、书签、搜索、`g` 跳页前的阅读位置，支持一键后退与前进（`aura/widgets/pdf_viewer.py`、`aura/app.py`）
-- [ ] **搜索体验升级**：支持页内关键词高亮、主视图 `n` / `N` 跳转下一处/上一处匹配，以及大小写敏感与正则开关（`aura/pdf_engine.py`、`aura/widgets/search_dialog.py`）
-- [ ] **图像模式缩放**：补充 `+` / `-` / `0` 手动缩放及适应宽度/高度模式（`aura/widgets/pdf_viewer.py`）
-- [ ] **完整 Vim 导航键位**：增加 `j` / `k` 滚屏、`Ctrl+d` / `Ctrl+u` 半页滚动、`gg` / `G` 跳转首尾页（`aura/app.py`、`aura/widgets/pdf_viewer.py`）
-- [ ] **多格式电子书支持**：放开 `FileDialog` 过滤并适配 PyMuPDF 原生支持的 **EPUB / MOBI / XPS / CBZ** 格式（`aura/widgets/file_dialog.py`、`aura/pdf_engine.py`）
+- [x] **跳转历史栈（`Ctrl+o` / `Ctrl+i`）**：记录目录、书签、搜索、`g` 跳页前的阅读位置，支持一键后退与前进（`aura/widgets/pdf_viewer.py`、`aura/app.py`）
+- [x] **搜索体验升级**：支持页内关键词高亮、主视图 `n` / `N` 跳转下一处/上一处匹配，以及大小写敏感与正则开关（`aura/pdf_engine.py`、`aura/widgets/search_dialog.py`）
+- [x] **图像模式缩放**：补充 `+` / `-` / `0` 手动缩放及适应宽度/高度模式（`aura/widgets/pdf_viewer.py`）
+- [x] **完整 Vim 导航键位**：增加 `j` / `k` 滚屏、`Ctrl+d` / `Ctrl+u` 半页滚动、`gg` / `G` 跳转首尾页（`aura/app.py`、`aura/widgets/pdf_viewer.py`）
+- [x] **多格式电子书支持**：放开 `FileDialog` 过滤并适配 PyMuPDF 原生支持的 **EPUB / MOBI / XPS / CBZ** 格式（`aura/widgets/file_dialog.py`、`aura/pdf_engine.py`）
 
 ---
 
