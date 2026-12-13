@@ -1,0 +1,281 @@
+"""Integration tests for AuraApp and modal screens."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+import pymupdf
+import pytest
+from textual.widgets import Input, Label, ListView
+
+from aura.app import AuraApp
+from aura.bookmarks import Bookmark
+from aura.config import AIConfig, AppConfig, EmbeddingConfig
+from aura.widgets.ai_sidebar import AISidebar
+from aura.widgets.file_dialog import FileDialog, RecentFileItem
+from aura.widgets.modals import (
+    BookmarksScreen,
+    ConfirmDeleteScreen,
+    EditBookmarkScreen,
+    RenameSessionScreen,
+)
+from aura.widgets.pdf_viewer import PDFViewer
+from aura.widgets.search_dialog import SearchDialog, SearchResult
+
+
+def _create_sample_pdf(path: Path, pages: int = 4) -> Path:
+    doc = pymupdf.open()
+    for i in range(pages):
+        page = doc.new_page()
+        page.insert_text((72, 72), f"Chapter {i + 1}\n\nUnique keyword page_{i + 1} content [1].")
+    doc.set_toc([[1, "Intro [sec]", 1], [1, "Body", 3]])
+    doc.save(str(path))
+    doc.close()
+    return path
+
+
+@pytest.fixture()
+def isolated_aura_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setattr("aura.bookmarks._DEFAULT_PATH", tmp_path / "bookmarks.json")
+    monkeypatch.setattr("aura.recent_files._DEFAULT_PATH", tmp_path / "recent.json")
+    monkeypatch.setattr("aura.session._DEFAULT_DIR", tmp_path / "sessions")
+    monkeypatch.setattr("aura.rag._INDEX_DIR", tmp_path / "indexes")
+    return tmp_path
+
+
+class TestAuraAppIntegration:
+    def test_launch_and_vim_arrow_navigation(self, isolated_aura_env: Path):
+        pdf_path = _create_sample_pdf(isolated_aura_env / "sample.pdf", pages=4)
+        config = AppConfig(
+            ai=AIConfig(provider="openai", model="gpt-4o-mini"),
+            embedding=EmbeddingConfig(dimension=3),
+        )
+
+        async def _run():
+            with patch(
+                "aura.rag.RAGService.build_index",
+                AsyncMock(return_value=4),
+            ), patch(
+                "aura.rag.RAGService.get_index_status",
+                return_value=SimpleNamespace(exists=True, ready=True, stale=False, chunk_count=4),
+            ):
+                app = AuraApp(file_path=pdf_path, config=config)
+                async with app.run_test() as pilot:
+                    await pilot.pause()
+                    viewer = app.query_one(PDFViewer)
+                    assert viewer.engine is not None
+                    assert viewer.current_page == 0
+
+                    await pilot.press("l")
+                    await pilot.pause()
+                    assert viewer.current_page == 1
+
+                    await pilot.press("n")
+                    await pilot.pause()
+                    assert viewer.current_page == 2
+
+                    await pilot.press("h")
+                    await pilot.pause()
+                    assert viewer.current_page == 1
+
+                    await pilot.press("b")
+                    await pilot.pause()
+                    assert viewer.current_page == 0
+
+                    # Navigate forward so debounced progress save is pending, then unmount flushes it
+                    await pilot.press("l")
+                    await pilot.pause()
+                    assert viewer.current_page == 1
+
+                # Verify unmount flushed progress to session and recent files
+                recent = app._recent_files.list_recent()
+                assert len(recent) == 1
+                assert recent[0].current_page == 1
+                sessions = app._session_mgr.list_sessions(str(pdf_path))
+                assert len(sessions) == 1
+                assert sessions[0].current_page == 1
+
+        asyncio.run(_run())
+
+    def test_modals_render_brackets_without_markup_error(self, isolated_aura_env: Path):
+        pdf_path = _create_sample_pdf(isolated_aura_env / "brackets_[1].pdf", pages=2)
+        config = AppConfig(
+            ai=AIConfig(provider="openai", model="gpt-4o-mini"),
+            embedding=EmbeddingConfig(dimension=3),
+        )
+        evil = "[bold red]bad[/] [unclosed"
+
+        async def _run():
+            with patch(
+                "aura.rag.RAGService.get_index_status",
+                return_value=SimpleNamespace(exists=True, ready=True, stale=False, chunk_count=2),
+            ):
+                app = AuraApp(file_path=pdf_path, config=config)
+                async with app.run_test() as pilot:
+                    await pilot.pause()
+
+                    # Bookmark modal with bracket-heavy title
+                    bm = Bookmark(
+                        book_path=str(pdf_path),
+                        page=0,
+                        title=evil,
+                        created_at="2026-01-01T00:00:00Z",
+                    )
+                    app.push_screen(BookmarksScreen([bm]))
+                    await pilot.pause()
+                    assert isinstance(app.screen, BookmarksScreen)
+                    await pilot.press("escape")
+                    await pilot.pause()
+
+                    # ConfirmDeleteScreen modal with bracket-heavy title
+                    app.push_screen(ConfirmDeleteScreen(evil))
+                    await pilot.pause()
+                    assert isinstance(app.screen, ConfirmDeleteScreen)
+                    await pilot.press("escape")
+                    await pilot.pause()
+
+                    # EditBookmarkScreen and RenameSessionScreen
+                    app.push_screen(EditBookmarkScreen(evil))
+                    await pilot.pause()
+                    assert isinstance(app.screen, EditBookmarkScreen)
+                    await pilot.press("escape")
+                    await pilot.pause()
+
+                    app.push_screen(RenameSessionScreen(evil))
+                    await pilot.pause()
+                    assert isinstance(app.screen, RenameSessionScreen)
+                    await pilot.press("escape")
+                    await pilot.pause()
+
+                    # SearchDialog with bracket-heavy snippet & FileDialog with bracket-heavy recent path
+                    sd = SearchDialog()
+                    app.push_screen(sd)
+                    await pilot.pause()
+                    sd.show_results([(0, evil)])
+                    await pilot.pause()
+                    assert len(list(sd.query(SearchResult))) == 1
+                    await pilot.press("escape")
+                    await pilot.pause()
+
+                    recent = app._recent_files.list_recent()
+                    fd = FileDialog(start_dir=isolated_aura_env, recent_files=recent)
+                    app.push_screen(fd)
+                    await pilot.pause()
+                    assert len(list(fd.query(RecentFileItem))) >= 1
+                    await pilot.press("escape")
+                    await pilot.pause()
+
+        asyncio.run(_run())
+
+    def test_rag_failure_enables_current_page_fallback_and_slash_context(
+        self, isolated_aura_env: Path
+    ):
+        pdf_path = _create_sample_pdf(isolated_aura_env / "fallback.pdf", pages=3)
+        config = AppConfig(
+            ai=AIConfig(provider="openai", model="gpt-4o-mini"),
+            embedding=EmbeddingConfig(dimension=3),
+        )
+        captured_calls: list[dict[str, str]] = []
+
+        def _fake_stream(user_input: str, rag_context: str = "", page_context: str = ""):
+            captured_calls.append(
+                {
+                    "user_input": user_input,
+                    "rag_context": rag_context,
+                    "page_context": page_context,
+                }
+            )
+
+            async def _gen():
+                yield "Summary [1] ok."
+
+            return _gen()
+
+        async def _run():
+            with patch(
+                "aura.rag.RAGService.get_index_status",
+                return_value=SimpleNamespace(exists=False, ready=False, stale=False, chunk_count=0),
+            ), patch(
+                "aura.rag.RAGService.build_index",
+                AsyncMock(side_effect=RuntimeError("Ollama down")),
+            ), patch(
+                "aura.rag.RAGService.has_index_async",
+                AsyncMock(return_value=False),
+            ), patch.object(
+                AuraApp, "_maybe_compress_session", AsyncMock(return_value=None)
+            ):
+                app = AuraApp(file_path=pdf_path, config=config)
+                with patch.object(app._ai_service, "stream_response", side_effect=_fake_stream):
+                    async with app.run_test() as pilot:
+                        await pilot.pause()
+                        await asyncio.sleep(0.05)
+                        await pilot.pause()
+
+                        sidebar = app.query_one(AISidebar)
+                        ai_input = sidebar.query_one("#ai-input", Input)
+                        rag_label = sidebar.query_one("#rag-status", Label)
+
+                        assert ai_input.disabled is False
+                        assert sidebar._ready_for_questions is True
+                        assert not rag_label.has_class("ready")
+                        assert "current-page mode" in str(rag_label.content).lower()
+
+                        # Go to page 2 (0-indexed 1) and send /summary
+                        await pilot.press("l")
+                        await pilot.pause()
+                        assert app.query_one(PDFViewer).current_page == 1
+
+                        await pilot.press("a")
+                        await pilot.pause()
+                        ai_input.value = "/summary"
+                        sidebar._handle_input_submit()
+                        await pilot.pause()
+                        await asyncio.sleep(0.05)
+                        await pilot.pause()
+
+                        assert len(captured_calls) == 1
+                        assert captured_calls[0]["rag_context"] == ""
+                        assert "page_2" in captured_calls[0]["page_context"]
+
+        asyncio.run(_run())
+
+    def test_async_search_dialog_navigates_to_match(self, isolated_aura_env: Path):
+        pdf_path = _create_sample_pdf(isolated_aura_env / "search.pdf", pages=3)
+        config = AppConfig(
+            ai=AIConfig(provider="openai", model="gpt-4o-mini"),
+            embedding=EmbeddingConfig(dimension=3),
+        )
+
+        async def _run():
+            with patch(
+                "aura.rag.RAGService.get_index_status",
+                return_value=SimpleNamespace(exists=True, ready=True, stale=False, chunk_count=3),
+            ):
+                app = AuraApp(file_path=pdf_path, config=config)
+                async with app.run_test() as pilot:
+                    await pilot.pause()
+                    await pilot.press("slash")
+                    await pilot.pause()
+                    assert isinstance(app.screen, SearchDialog)
+
+                    search_input = app.screen.query_one("#search-input", Input)
+                    search_input.value = "page_3"
+                    await pilot.press("enter")
+                    await asyncio.sleep(0.1)
+                    await pilot.pause()
+
+                    results_lv = app.screen.query_one("#search-results", ListView)
+                    assert results_lv.display is True
+                    assert len(results_lv.children) == 1
+
+                    results_lv.focus()
+                    await pilot.pause()
+                    await pilot.press("down")
+                    await pilot.press("enter")
+                    await pilot.pause()
+                    assert app.query_one(PDFViewer).current_page == 2
+
+        asyncio.run(_run())

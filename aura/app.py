@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
+import os
+import re
 from pathlib import Path
 
+from rich.markup import escape as escape_markup
 from textual.app import App, ComposeResult
-from textual.containers import Vertical
-from textual.screen import ModalScreen
-from textual.widgets import Footer, Header, Input as TextInput, Label, ListItem, ListView
+from textual.timer import Timer
+from textual.widgets import Footer, Header
 from textual.worker import Worker
 
-from aura.ai_service import AIService
-from aura.bookmarks import Bookmark, BookmarkManager
+from aura.ai_service import AIService, parse_slash_command
+from aura.bookmarks import BookmarkManager
 from aura.config import AppConfig
 from aura.pdf_engine import PDFEngine
 from aura.rag import RAGService
@@ -19,266 +22,30 @@ from aura.recent_files import RecentFileManager
 from aura.session import SessionManager
 from aura.widgets.ai_sidebar import AISidebar
 from aura.widgets.file_dialog import FileDialog
+from aura.widgets.modals import (
+    BookmarkAction,
+    BookmarksScreen,
+    ConfirmDeleteScreen,
+    EditBookmarkScreen,
+    GoToPageScreen,
+    RenameSessionScreen,
+)
 from aura.widgets.pdf_viewer import PDFViewer
 from aura.widgets.search_dialog import SearchDialog
 from aura.widgets.toc_panel import TOCPanel
 
-_INDEX_BUILDING_MSG = "正在为本书建立检索索引，请等待完成后再提问"
-_INDEX_READY_MSG = "索引已就绪，可以开始提问"
-_INDEX_STALE_MSG = "文档已变更，正在重建索引，请稍候"
+_INDEX_BUILDING_MSG = "Building retrieval index..."
+_INDEX_READY_MSG = "Index ready"
+_INDEX_STALE_MSG = "Document changed, rebuilding index..."
+_PROGRESS_SAVE_DELAY = 0.5
 
 
-class _BookmarkAction:
-    def __init__(self, action: str, page: int) -> None:
-        self.action = action
-        self.page = page
+def _normalize_path(path: Path | str) -> Path:
+    return Path(os.path.abspath(os.path.expanduser(str(path))))
 
 
-class _BookmarkItem(ListItem):
-    """A single bookmark entry."""
-
-    def __init__(self, bookmark: Bookmark) -> None:
-        super().__init__()
-        self.bookmark = bookmark
-
-    def compose(self) -> ComposeResult:
-        yield Label(f"[b]p.{self.bookmark.page + 1}[/b]  {self.bookmark.title}")
-
-
-class _BookmarksScreen(ModalScreen[int | _BookmarkAction | None]):
-    """Modal to jump to a bookmark in the current book."""
-
-    DEFAULT_CSS = """
-    _BookmarksScreen {
-        align: center middle;
-    }
-
-    _BookmarksScreen #bookmarks-container {
-        width: 70%;
-        height: 60%;
-        border: thick $primary;
-        background: $surface;
-        padding: 1 2;
-    }
-
-    _BookmarksScreen #bookmarks-title {
-        text-style: bold;
-        padding: 1 0;
-        color: $accent;
-    }
-    """
-
-    BINDINGS = [
-        ("escape", "cancel", "Cancel"),
-        ("e", "edit_selected", "Edit"),
-        ("d", "delete_selected", "Delete"),
-    ]
-
-    def __init__(self, bookmarks: list[Bookmark]) -> None:
-        super().__init__()
-        self._bookmarks = bookmarks
-
-    def compose(self) -> ComposeResult:
-        with Vertical(id="bookmarks-container"):
-            yield Label("Bookmarks", id="bookmarks-title")
-            if self._bookmarks:
-                with ListView(id="bookmarks-list"):
-                    for item in self._bookmarks:
-                        yield _BookmarkItem(item)
-            else:
-                yield Label("No bookmarks for this document yet.")
-
-    def on_list_view_selected(self, event: ListView.Selected) -> None:
-        item = event.item
-        if isinstance(item, _BookmarkItem):
-            self.dismiss(item.bookmark.page)
-
-    def _selected_item(self) -> _BookmarkItem | None:
-        try:
-            list_view = self.query_one("#bookmarks-list", ListView)
-        except Exception:
-            return None
-        item = list_view.highlighted_child
-        return item if isinstance(item, _BookmarkItem) else None
-
-    def action_edit_selected(self) -> None:
-        item = self._selected_item()
-        if item:
-            self.dismiss(_BookmarkAction("edit", item.bookmark.page))
-
-    def action_delete_selected(self) -> None:
-        item = self._selected_item()
-        if item:
-            self.dismiss(_BookmarkAction("delete", item.bookmark.page))
-
-    def action_cancel(self) -> None:
-        self.dismiss(None)
-
-
-class _EditBookmarkScreen(ModalScreen[str | None]):
-    """Modal to edit a bookmark title."""
-
-    DEFAULT_CSS = """
-    _EditBookmarkScreen {
-        align: center middle;
-    }
-
-    _EditBookmarkScreen #bookmark-edit-container {
-        width: 60;
-        height: auto;
-        border: thick $primary;
-        background: $surface;
-        padding: 1 2;
-    }
-    """
-
-    BINDINGS = [("escape", "cancel", "Cancel")]
-
-    def __init__(self, title: str) -> None:
-        super().__init__()
-        self._title = title
-
-    def compose(self) -> ComposeResult:
-        with Vertical(id="bookmark-edit-container"):
-            yield Label("Edit bookmark title:")
-            yield TextInput(value=self._title, id="bookmark-title-input")
-
-    def on_mount(self) -> None:
-        input_widget = self.query_one("#bookmark-title-input", TextInput)
-        input_widget.focus()
-        input_widget.action_end()
-
-    def on_input_submitted(self, event: TextInput.Submitted) -> None:
-        value = event.value.strip()
-        self.dismiss(value or None)
-
-    def action_cancel(self) -> None:
-        self.dismiss(None)
-
-
-class _GoToPageScreen(ModalScreen[int | None]):
-    """Simple modal to enter a page number."""
-
-    DEFAULT_CSS = """
-    _GoToPageScreen {
-        align: center middle;
-    }
-
-    _GoToPageScreen #goto-container {
-        width: 40;
-        height: auto;
-        border: thick $primary;
-        background: $surface;
-        padding: 1 2;
-    }
-    """
-
-    BINDINGS = [("escape", "cancel", "Cancel")]
-
-    def __init__(self, total_pages: int) -> None:
-        super().__init__()
-        self._total = total_pages
-
-    def compose(self) -> ComposeResult:
-        with Vertical(id="goto-container"):
-            yield Label(f"Go to page (1-{self._total}):")
-            yield TextInput(placeholder="Page number", id="goto-input")
-
-    def on_mount(self) -> None:
-        self.query_one("#goto-input", TextInput).focus()
-
-    def on_input_submitted(self, event: TextInput.Submitted) -> None:
-        try:
-            page = int(event.value)
-            if 1 <= page <= self._total:
-                self.dismiss(page - 1)
-            else:
-                self.notify(f"Page must be 1-{self._total}", severity="error")
-        except ValueError:
-            self.notify("Enter a valid number", severity="error")
-
-    def action_cancel(self) -> None:
-        self.dismiss(None)
-
-
-class _RenameSessionScreen(ModalScreen[str | None]):
-    """Modal to rename the current chat session."""
-
-    DEFAULT_CSS = """
-    _RenameSessionScreen {
-        align: center middle;
-    }
-
-    _RenameSessionScreen #rename-container {
-        width: 60;
-        height: auto;
-        border: thick $primary;
-        background: $surface;
-        padding: 1 2;
-    }
-    """
-
-    BINDINGS = [("escape", "cancel", "Cancel")]
-
-    def __init__(self, current_title: str) -> None:
-        super().__init__()
-        self._current_title = current_title
-
-    def compose(self) -> ComposeResult:
-        with Vertical(id="rename-container"):
-            yield Label("Rename session:")
-            yield TextInput(value=self._current_title, id="rename-input")
-
-    def on_mount(self) -> None:
-        input_widget = self.query_one("#rename-input", TextInput)
-        input_widget.focus()
-        input_widget.action_end()
-
-    def on_input_submitted(self, event: TextInput.Submitted) -> None:
-        title = event.value.strip()
-        self.dismiss(title or None)
-
-    def action_cancel(self) -> None:
-        self.dismiss(None)
-
-
-class _ConfirmDeleteScreen(ModalScreen[bool]):
-    """Modal to confirm deleting the current chat session."""
-
-    DEFAULT_CSS = """
-    _ConfirmDeleteScreen {
-        align: center middle;
-    }
-
-    _ConfirmDeleteScreen #delete-container {
-        width: 60;
-        height: auto;
-        border: thick $error;
-        background: $surface;
-        padding: 1 2;
-    }
-    """
-
-    BINDINGS = [
-        ("escape", "cancel", "Cancel"),
-        ("y", "confirm", "Delete"),
-        ("n", "cancel", "Cancel"),
-    ]
-
-    def __init__(self, title: str) -> None:
-        super().__init__()
-        self._title = title
-
-    def compose(self) -> ComposeResult:
-        with Vertical(id="delete-container"):
-            yield Label(f"Delete session '{self._title}'?")
-            yield Label("Press Y to delete or Esc/N to cancel.")
-
-    def action_confirm(self) -> None:
-        self.dismiss(True)
-
-    def action_cancel(self) -> None:
-        self.dismiss(False)
+def _escape_markup(text: str) -> str:
+    return re.sub(r"(?<!\\)\[", r"\\[", escape_markup(text))
 
 
 class AuraApp(App):
@@ -286,15 +53,6 @@ class AuraApp(App):
 
     TITLE = "Aura PDF Reader"
     CSS_PATH = "styles/app.tcss"
-
-    DEFAULT_CSS = """
-    Screen { layout: horizontal; scrollbar-size: 1 1; }
-    * { scrollbar-size: 1 1; }
-    Header { dock: top; }
-    Footer { dock: bottom; }
-    PDFViewer { width: 1fr; }
-    Markdown { padding: 1 2; }
-    """
 
     BINDINGS = [
         ("q", "quit", "Quit"),
@@ -308,13 +66,13 @@ class AuraApp(App):
         ("m", "toggle_bookmark", "Bookmark"),
         ("M", "edit_bookmark", "Edit Bookmark"),
         ("B", "show_bookmarks", "Bookmarks"),
-        ("right,n", "next_page", "Next"),
-        ("left,b", "prev_page", "Prev"),
+        ("right,l,n", "next_page", "Next"),
+        ("left,h,b", "prev_page", "Prev"),
     ]
 
     def __init__(self, file_path: Path | None = None, config: AppConfig | None = None):
         super().__init__()
-        self.file_path = file_path
+        self.file_path = _normalize_path(file_path) if file_path else None
         self.config = config or AppConfig.load()
         self._ai_service = AIService(self.config.ai)
         self._bookmarks = BookmarkManager()
@@ -322,6 +80,9 @@ class AuraApp(App):
         self._recent_files = RecentFileManager()
         self._session_mgr = SessionManager()
         self._ai_worker: Worker | None = None
+        self._rag_worker: Worker | None = None
+        self._progress_timer: Timer | None = None
+        self._pending_progress: tuple[str, int] | None = None
         self._rag_indexing = False
         self._active_book_path = ""
 
@@ -339,13 +100,33 @@ class AuraApp(App):
         if self.file_path and self.file_path.exists():
             self._open_pdf(self.file_path)
 
+    def on_unmount(self) -> None:
+        self._flush_progress_save()
+        for worker in (self._ai_worker, self._rag_worker):
+            if worker and worker.is_running:
+                worker.cancel()
+        self._rag_service.close()
+        try:
+            viewer = self.query_one(PDFViewer)
+            if viewer.engine:
+                viewer.engine.close()
+        except Exception:
+            pass
+
     # ── PDF lifecycle ────────────────────────────────────────────
 
     def _open_pdf(self, path: Path) -> None:
-        engine = PDFEngine(path)
+        self._flush_progress_save()
+        if self._rag_worker and self._rag_worker.is_running:
+            self._rag_worker.cancel()
+            self._rag_worker = None
+
+        normalized = _normalize_path(path)
+        book_path = str(normalized)
+        engine = PDFEngine(normalized)
         viewer = self.query_one(PDFViewer)
         viewer.load_pdf(engine)
-        self._active_book_path = str(path)
+        self._active_book_path = book_path
 
         toc_panel = self.query_one(TOCPanel)
         toc_entries = engine.get_toc()
@@ -358,32 +139,41 @@ class AuraApp(App):
             toc_outline=engine.get_toc_outline(),
         )
 
-        session = self._session_mgr.get_or_create_for_book(str(path))
+        session = self._session_mgr.get_or_create_for_book(book_path)
         self._ai_service.bind_session(session)
 
         # Restore reading progress
-        start_page = session.current_page
+        start_page = min(max(0, session.current_page), max(0, engine.page_count - 1))
         if start_page > 0:
             viewer.go_to_page(start_page)
 
         sidebar = self.query_one(AISidebar)
         sidebar.update_session_bar(session)
         sidebar.rebuild_chat(session)
+        sidebar.update_context_info(
+            page=start_page,
+            section=engine.get_section_for_page(start_page),
+            compressed=bool(session.compressed_summary),
+        )
+        self._update_ai_location()
 
         self.sub_title = f"{engine.filename}  p.{start_page + 1}/{engine.page_count}"
-        self._recent_files.record_open(str(path), current_page=start_page)
+        self._recent_files.record_open(book_path, current_page=start_page)
         self._update_bookmark_indicator()
 
-        status = self._rag_service.get_index_status(str(path))
+        status = self._rag_service.get_index_status(book_path)
         if status.ready:
+            self._rag_indexing = False
             chunk_text = f" ({status.chunk_count} chunks)" if status.chunk_count else ""
             sidebar.update_rag_status(f"{_INDEX_READY_MSG}{chunk_text}", ready=True)
         else:
             self._rag_indexing = True
             start_msg = _INDEX_STALE_MSG if status.stale else _INDEX_BUILDING_MSG
             sidebar.update_rag_status(start_msg, ready=False)
-            self.run_worker(
-                self._build_rag_index(engine, str(path)), exclusive=False
+            self._rag_worker = self.run_worker(
+                self._build_rag_index(engine, book_path),
+                exclusive=True,
+                group="rag-index",
             )
 
     def _update_ai_location(self) -> None:
@@ -393,7 +183,31 @@ class AuraApp(App):
             section = viewer.engine.get_section_for_page(page)
             self._ai_service.update_location(page, section)
 
-    # ── Page change ──────────────────────────────────────────────
+    # ── Page change & debounced progress ─────────────────────────
+
+    def _schedule_progress_save(self, book_path: str, page: int) -> None:
+        self._pending_progress = (book_path, page)
+        if self._progress_timer is not None:
+            self._progress_timer.stop()
+        self._progress_timer = self.set_timer(
+            _PROGRESS_SAVE_DELAY, self._flush_progress_save
+        )
+
+    def _flush_progress_save(self) -> None:
+        if self._progress_timer is not None:
+            self._progress_timer.stop()
+            self._progress_timer = None
+        if not self._pending_progress:
+            return
+        book_path, page = self._pending_progress
+        self._pending_progress = None
+
+        session = self._session_mgr.active_session
+        if session and session.book_path == book_path:
+            session.current_page = page
+            self._session_mgr.save_session(session)
+        if book_path:
+            self._recent_files.update_progress(book_path, page)
 
     def on_pdfviewer_page_changed(self, event: PDFViewer.PageChanged) -> None:
         viewer = self.query_one(PDFViewer)
@@ -407,12 +221,8 @@ class AuraApp(App):
             session = self._session_mgr.active_session
             if session:
                 session.current_page = event.page
-                self._session_mgr.save_session(session)
             if self._active_book_path:
-                self._recent_files.update_progress(
-                    self._active_book_path,
-                    event.page,
-                )
+                self._schedule_progress_save(self._active_book_path, event.page)
             self._update_bookmark_indicator()
             sidebar.update_context_info(
                 page=event.page,
@@ -429,7 +239,10 @@ class AuraApp(App):
         sidebar = self.query_one(AISidebar)
 
         def _on_progress(done: int, total: int) -> None:
-            sidebar.update_rag_status(f"索引构建中：{done}/{total}", ready=False)
+            if self._active_book_path == book_path:
+                sidebar.update_rag_status(
+                    f"Building index: {done}/{total}", ready=False
+                )
 
         try:
             count = await self._rag_service.build_index(
@@ -439,12 +252,21 @@ class AuraApp(App):
             if self._active_book_path == book_path:
                 chunk_count = status.chunk_count or count
                 chunk_text = f" ({chunk_count} chunks)" if chunk_count else ""
-                sidebar.update_rag_status(f"{_INDEX_READY_MSG}{chunk_text}", ready=True)
+                sidebar.update_rag_status(
+                    f"{_INDEX_READY_MSG}{chunk_text}", ready=True
+                )
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
             if self._active_book_path == book_path:
-                sidebar.update_rag_status(f"索引构建失败：{exc!s:.40}", ready=False)
+                sidebar.update_rag_status(
+                    f"Index failed (current-page mode): {exc!s:.40}",
+                    ready=False,
+                    allow_questions=True,
+                )
         finally:
-            self._rag_indexing = False
+            if self._active_book_path == book_path:
+                self._rag_indexing = False
 
     def on_aisidebar_chat_message_sent(
         self, event: AISidebar.ChatMessageSent
@@ -461,21 +283,40 @@ class AuraApp(App):
         sidebar = self.query_one(AISidebar)
         sidebar.append_user_message(event.text)
         self._ai_worker = self.run_worker(
-            self._run_ai_query(event.text), exclusive=True
+            self._run_ai_query(event.text, raw_text=event.raw_text),
+            exclusive=True,
+            group="ai-query",
         )
 
-    async def _run_ai_query(self, text: str) -> None:
-        """Retrieve RAG context, then stream the AI response."""
+    async def _run_ai_query(self, text: str, raw_text: str = "") -> None:
+        """Resolve page/RAG context, then stream the AI response."""
         rag_context = ""
+        page_context = ""
         viewer = self.query_one(PDFViewer)
         if viewer.engine:
-            book_path = str(viewer.engine._path)
-            if await self._rag_service.has_index_async(book_path):
-                chunks = await self._rag_service.retrieve(text, book_path)
-                rag_context = RAGService.format_context(chunks)
+            engine = viewer.engine
+            book_path = str(engine.path)
+            current_page = viewer.current_page
+            cmd = parse_slash_command(raw_text)
+            if cmd and cmd.needs_page_context:
+                page_context = await asyncio.to_thread(
+                    engine.get_page_markdown, current_page
+                )
+            elif await self._rag_service.has_index_async(book_path):
+                try:
+                    chunks = await self._rag_service.retrieve(text, book_path)
+                    rag_context = RAGService.format_context(chunks)
+                except Exception:
+                    page_context = await asyncio.to_thread(
+                        engine.get_page_markdown, current_page
+                    )
+            else:
+                page_context = await asyncio.to_thread(
+                    engine.get_page_markdown, current_page
+                )
 
         stream = self._ai_service.stream_response(
-            text, rag_context=rag_context
+            text, rag_context=rag_context, page_context=page_context
         )
         await self._consume_stream(stream)
 
@@ -495,7 +336,25 @@ class AuraApp(App):
         if session:
             self._session_mgr.save_session(session)
 
-        self.run_worker(self._ai_service.maybe_compress(), exclusive=False)
+        self.run_worker(
+            self._maybe_compress_session(),
+            exclusive=False,
+            group="ai-compress",
+        )
+
+    async def _maybe_compress_session(self) -> None:
+        session = self._session_mgr.active_session
+        compressed = await self._ai_service.maybe_compress()
+        if compressed and session is self._session_mgr.active_session:
+            self._session_mgr.save_session(session)
+            viewer = self.query_one(PDFViewer)
+            if viewer.engine:
+                section = viewer.engine.get_section_for_page(viewer.current_page)
+                self.query_one(AISidebar).update_context_info(
+                    page=viewer.current_page,
+                    section=section,
+                    compressed=bool(session.compressed_summary),
+                )
 
     # ── Cancel ───────────────────────────────────────────────────
 
@@ -512,8 +371,9 @@ class AuraApp(App):
     def on_aisidebar_new_session_requested(
         self, event: AISidebar.NewSessionRequested
     ) -> None:
+        self._flush_progress_save()
         viewer = self.query_one(PDFViewer)
-        book_path = str(viewer.engine._path) if viewer.engine else ""
+        book_path = str(viewer.engine.path) if viewer.engine else ""
         self._session_mgr.save_session()
         session = self._session_mgr.create_session(book_path)
         self._activate_session(session)
@@ -521,6 +381,7 @@ class AuraApp(App):
     def on_aisidebar_session_switched(
         self, event: AISidebar.SessionSwitched
     ) -> None:
+        self._flush_progress_save()
         self._session_mgr.save_session()
         session = self._session_mgr.get_session(event.session_id)
         if not session:
@@ -535,7 +396,7 @@ class AuraApp(App):
             self.notify("No active session to rename.", severity="warning")
             return
         self.push_screen(
-            _RenameSessionScreen(session.title),
+            RenameSessionScreen(session.title),
             callback=self._on_session_renamed,
         )
 
@@ -549,7 +410,10 @@ class AuraApp(App):
         if not renamed:
             return
         self._activate_session(renamed)
-        self.notify(f"Renamed session to '{renamed.title}'.", severity="information")
+        self.notify(
+            f"Renamed session to '{_escape_markup(renamed.title)}'.",
+            severity="information",
+        )
 
     def on_aisidebar_delete_session_requested(
         self, event: AISidebar.DeleteSessionRequested
@@ -559,7 +423,7 @@ class AuraApp(App):
             self.notify("No active session to delete.", severity="warning")
             return
         self.push_screen(
-            _ConfirmDeleteScreen(session.title),
+            ConfirmDeleteScreen(session.title),
             callback=self._on_session_deleted,
         )
 
@@ -580,11 +444,14 @@ class AuraApp(App):
             fallback = self._session_mgr.create_session(book_path)
 
         self._activate_session(fallback)
-        self.notify(f"Deleted session '{deleted_title}'.", severity="information")
+        self.notify(
+            f"Deleted session '{_escape_markup(deleted_title)}'.",
+            severity="information",
+        )
 
     def _refresh_session_list(self) -> None:
         viewer = self.query_one(PDFViewer)
-        book_path = str(viewer.engine._path) if viewer.engine else None
+        book_path = str(viewer.engine.path) if viewer.engine else None
         sessions = self._session_mgr.list_sessions(book_path)
         active = self._session_mgr.active_session
         active_id = active.id if active else ""
@@ -595,7 +462,7 @@ class AuraApp(App):
         if not viewer.engine:
             return
         is_marked = self._bookmarks.is_bookmarked(
-            str(viewer.engine._path),
+            str(viewer.engine.path),
             viewer.current_page,
         )
         viewer.set_bookmarked(is_marked)
@@ -641,19 +508,30 @@ class AuraApp(App):
         self, event: SearchDialog.SearchRequested
     ) -> None:
         viewer = self.query_one(PDFViewer)
-        if viewer.engine:
-            results = viewer.engine.search_text(event.query)
-            for screen in self.screen_stack:
-                if isinstance(screen, SearchDialog):
-                    screen.show_results(results)
-                    break
+        if not viewer.engine:
+            return
+        self.run_worker(
+            self._run_search(viewer.engine, event.query),
+            exclusive=True,
+            group="pdf-search",
+        )
+
+    async def _run_search(self, engine: PDFEngine, query: str) -> None:
+        results = await asyncio.to_thread(engine.search_text, query)
+        viewer = self.query_one(PDFViewer)
+        if viewer.engine is not engine:
+            return
+        for screen in self.screen_stack:
+            if isinstance(screen, SearchDialog):
+                screen.show_results(results)
+                break
 
     def action_go_to_page(self) -> None:
         viewer = self.query_one(PDFViewer)
         if not viewer.engine:
             return
         self.push_screen(
-            _GoToPageScreen(viewer.engine.page_count),
+            GoToPageScreen(viewer.engine.page_count),
             callback=self._on_goto_page,
         )
 
@@ -664,7 +542,7 @@ class AuraApp(App):
     def action_open_file(self) -> None:
         viewer = self.query_one(PDFViewer)
         if viewer.engine:
-            start_dir = Path(str(viewer.engine._path)).parent
+            start_dir = viewer.engine.path.parent
         else:
             start_dir = self._recent_files.most_recent_dir() or Path.home()
         recent = self._recent_files.list_recent()
@@ -682,7 +560,7 @@ class AuraApp(App):
         page = viewer.current_page
         title = self._default_bookmark_title(viewer.engine, page)
         added = self._bookmarks.toggle_bookmark(
-            str(viewer.engine._path),
+            str(viewer.engine.path),
             page,
             title,
         )
@@ -699,7 +577,7 @@ class AuraApp(App):
             return
 
         bookmark = self._bookmarks.get_bookmark(
-            str(viewer.engine._path),
+            str(viewer.engine.path),
             viewer.current_page,
         )
         if not bookmark:
@@ -707,9 +585,9 @@ class AuraApp(App):
             return
 
         self.push_screen(
-            _EditBookmarkScreen(bookmark.title),
+            EditBookmarkScreen(bookmark.title),
             callback=lambda title: self._on_bookmark_title_edited(
-                str(viewer.engine._path),
+                str(viewer.engine.path),
                 viewer.current_page,
                 title,
             ),
@@ -720,20 +598,20 @@ class AuraApp(App):
         if not viewer.engine:
             self.notify("No PDF loaded.", severity="warning")
             return
-        bookmarks = self._bookmarks.list_bookmarks(str(viewer.engine._path))
+        bookmarks = self._bookmarks.list_bookmarks(str(viewer.engine.path))
         self.push_screen(
-            _BookmarksScreen(bookmarks),
+            BookmarksScreen(bookmarks),
             callback=self._on_bookmark_selected,
         )
 
     def _on_bookmark_selected(self, result) -> None:
         if result is None:
             return
-        if isinstance(result, _BookmarkAction):
+        if isinstance(result, BookmarkAction):
             viewer = self.query_one(PDFViewer)
             if not viewer.engine:
                 return
-            book_path = str(viewer.engine._path)
+            book_path = str(viewer.engine.path)
             if result.action == "delete":
                 removed = self._bookmarks.remove_bookmark(book_path, result.page)
                 if removed:
@@ -746,7 +624,7 @@ class AuraApp(App):
                 bookmark = self._bookmarks.get_bookmark(book_path, result.page)
                 if bookmark:
                     self.push_screen(
-                        _EditBookmarkScreen(bookmark.title),
+                        EditBookmarkScreen(bookmark.title),
                         callback=lambda title: self._on_bookmark_title_edited(
                             book_path,
                             result.page,
