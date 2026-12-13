@@ -83,24 +83,24 @@ uv build
 
 ## Keybindings
 
-| Key        | Action                             |
-|------------|------------------------------------|
-| `o`        | Open PDF file                      |
-| `t`        | Toggle TOC panel                   |
-| `a`        | Toggle AI sidebar                  |
-| `m`        | Toggle bookmark for current page   |
-| `M`        | Edit current bookmark title        |
-| `B`        | Open bookmark list                 |
-| `Ctrl+N`   | New chat session                   |
-| `Ctrl+R`   | Rename current session            |
-| `Ctrl+D`   | Delete current session            |
-| `v`        | Toggle view mode (text / image)    |
-| `c`        | Toggle scroll mode (page / scroll) |
-| `/`        | Search in PDF                      |
-| `g`        | Go to page                         |
-| `←` / `h`  | Previous page                      |
-| `→` / `l`  | Next page                          |
-| `q`        | Quit                               |
+| Key              | Action                             |
+|------------------|------------------------------------|
+| `o`              | Open PDF file                      |
+| `t`              | Toggle TOC panel                   |
+| `a`              | Toggle AI sidebar                  |
+| `m`              | Toggle bookmark for current page   |
+| `M`              | Edit current bookmark title        |
+| `B`              | Open bookmark list                 |
+| `Ctrl+N`         | New chat session                   |
+| `Ctrl+R`         | Rename current session            |
+| `Ctrl+D`         | Delete current session            |
+| `v`              | Toggle view mode (text / image)    |
+| `c`              | Toggle scroll mode (page / scroll) |
+| `/`              | Search in PDF                      |
+| `g`              | Go to page                         |
+| `←` / `h` / `b`  | Previous page                      |
+| `→` / `l` / `n`  | Next page                          |
+| `q`              | Quit                               |
 
 ## Image Rendering
 
@@ -160,7 +160,7 @@ Aura uses [LiteLLM](https://docs.litellm.ai/) under the hood, supporting 100+ LL
 
 Aura automatically builds a local retrieval index the first time you open a PDF. While indexing is running, AI questions are disabled and the sidebar shows progress. Once complete, later opens of the same file reuse the local index automatically.
 
-If the PDF file changes, Aura detects the change and rebuilds the index before allowing new questions.
+If the PDF file changes, Aura detects the change and rebuilds the index before allowing new questions. If RAG indexing fails, Aura falls back gracefully to current-page Q&A so you can still ask questions about the page you are reading.
 
 In the bookmark list, `Enter` jumps to the selected bookmark, `e` edits its title, and `d` removes it.
 

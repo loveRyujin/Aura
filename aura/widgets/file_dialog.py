@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from rich.markup import escape
 from textual.app import ComposeResult
 from textual.containers import Vertical
 from textual.message import Message
@@ -32,8 +33,8 @@ class RecentFileItem(ListItem):
 
     def compose(self) -> ComposeResult:
         page = self.entry.current_page + 1 if self.entry.current_page >= 0 else 1
-        yield Label(f"[b]{self.entry.title}[/b]  [dim]p.{page}[/]")
-        yield Label(f"[dim]{self.entry.path}[/]")
+        yield Label(f"[b]{escape(self.entry.title)}[/b]  [dim]p.{page}[/]")
+        yield Label(f"[dim]{escape(self.entry.path)}[/]")
 
 
 class FileDialog(ModalScreen[Path | None]):
