@@ -749,3 +749,91 @@ class TestViewerHistoryZoomAndVimScroll:
                     engine2.close()
 
         asyncio.run(_run())
+
+
+class TestPDFEngineSafetyAndEdgeCases:
+    def test_zero_page_documents_raise_and_close_handle(self, tmp_path: Path) -> None:
+        empty_pdf = tmp_path / "empty.pdf"
+        empty_pdf.write_bytes(
+            b"%PDF-1.4\n"
+            b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n"
+            b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n"
+            b"xref\n0 3\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n"
+            b"trailer\n<< /Size 3 /Root 1 0 R >>\nstartxref\n116\n%%EOF\n"
+        )
+        opened_docs: list[pymupdf.Document] = []
+        orig_open = pymupdf.open
+
+        def _spy_open(*args, **kwargs):
+            doc = orig_open(*args, **kwargs)
+            opened_docs.append(doc)
+            return doc
+
+        with patch("aura.pdf_engine.pymupdf.open", side_effect=_spy_open):
+            with pytest.raises(ValueError, match="Document contains no pages"):
+                PDFEngine(empty_pdf)
+        assert len(opened_docs) == 1
+        assert opened_docs[0].is_closed is True
+
+        empty_cbz = tmp_path / "empty.cbz"
+        with zipfile.ZipFile(empty_cbz, "w") as zf:
+            zf.writestr("notes.txt", "not an image")
+        with pytest.raises(ValueError, match="Document contains no pages"):
+            PDFEngine(empty_cbz)
+
+    def test_get_section_for_page_skips_unlinked_toc_entries(
+        self, tmp_path: Path
+    ) -> None:
+        pages = [f"Page {i}" for i in range(10)]
+        # PyMuPDF stores -1 for unlinked TOC items -> TOCEntry.page == -2.
+        toc = [
+            [1, "Unlinked Cover", -1],
+            [1, "Chapter 1", 3],  # 0-based page 2
+            [1, "Unlinked Divider", -1],
+            [1, "Chapter 2", 7],  # 0-based page 6
+        ]
+        pdf_file = _create_pdf(tmp_path / "unlinked_toc.pdf", pages, toc=toc)
+        engine = PDFEngine(pdf_file)
+        try:
+            assert engine.get_toc()[0].page == -2
+            assert engine.get_section_for_page(0) == ""
+            assert engine.get_section_for_page(1) == ""
+            assert engine.get_section_for_page(2) == "Chapter 1"
+            assert engine.get_section_for_page(4) == "Chapter 1"
+            assert engine.get_section_for_page(6) == "Chapter 2"
+        finally:
+            engine.close()
+
+    def test_full_and_range_text_closed_guard_and_fallback(
+        self, tmp_path: Path
+    ) -> None:
+        pages = ["Alpha page zero", "Beta page one", "Gamma page two"]
+        pdf_file = _create_pdf(tmp_path / "text_guard.pdf", pages)
+        engine = PDFEngine(pdf_file)
+        try:
+            with patch(
+                "aura.pdf_engine.pymupdf4llm.to_markdown",
+                side_effect=RuntimeError("to_markdown failed"),
+            ):
+                full_text = engine.get_full_text()
+                assert "Alpha page zero" in full_text
+                assert "Beta page one" in full_text
+                assert "Gamma page two" in full_text
+                assert "\n\n" in full_text
+
+                first_two = engine.get_full_text(max_pages=2)
+                assert "Alpha page zero" in first_two
+                assert "Beta page one" in first_two
+                assert "Gamma page two" not in first_two
+
+                range_text = engine.get_page_range_text(1, 3)
+                assert "Alpha page zero" not in range_text
+                assert "Beta page one" in range_text
+                assert "Gamma page two" in range_text
+        finally:
+            engine.close()
+
+        with pytest.raises(ValueError, match="document closed"):
+            engine.get_full_text()
+        with pytest.raises(ValueError, match="document closed"):
+            engine.get_page_range_text(0, 2)
