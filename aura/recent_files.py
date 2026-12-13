@@ -10,17 +10,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from aura.paths import normalize_path as _normalize_path
+
 if TYPE_CHECKING:
     from aura.storage import AuraDatabase
 
 _DEFAULT_PATH = Path.home() / ".config" / "aura" / "recent_files.json"
 _MAX_RECENT = 20
-
-
-def _normalize_path(path: str) -> str:
-    if not path:
-        return ""
-    return os.path.abspath(os.path.expanduser(path))
 
 
 def _atomic_write_json(target: Path, data: object) -> None:
@@ -64,6 +60,7 @@ class RecentFileManager:
         db: AuraDatabase | None = None,
     ) -> None:
         self._db: AuraDatabase | None = None
+        self._owns_db = False
         if db is not None:
             self._db = db
             self._path = db.db_path
@@ -71,10 +68,17 @@ class RecentFileManager:
             from aura.storage import AuraDatabase as _AuraDatabase
 
             self._db = _AuraDatabase(path, auto_migrate_legacy=False)
+            self._owns_db = True
             self._path = path
         else:
             self._path = path or _DEFAULT_PATH
             self._path.parent.mkdir(parents=True, exist_ok=True)
+
+    def close(self) -> None:
+        if self._owns_db and self._db is not None:
+            self._db.close()
+            self._db = None
+            self._owns_db = False
 
     def list_recent(self, limit: int = 8) -> list[RecentFile]:
         if self._db is not None:

@@ -414,6 +414,8 @@ class _SidebarTestApp(App):
         self.cited_pages: list[int] = []
         self.scope_changes: list[ContextScope] = []
         self.model_switch_requests: int = 0
+        self.delete_session_requests: int = 0
+        self.pin_events: list[tuple[int, bool]] = []
 
     def compose(self) -> ComposeResult:
         yield AISidebar()
@@ -437,6 +439,16 @@ class _SidebarTestApp(App):
         self, event: AISidebar.ModelSwitchRequested
     ) -> None:
         self.model_switch_requests += 1
+
+    def on_aisidebar_delete_session_requested(
+        self, event: AISidebar.DeleteSessionRequested
+    ) -> None:
+        self.delete_session_requests += 1
+
+    def on_aisidebar_message_pin_toggled(
+        self, event: AISidebar.MessagePinToggled
+    ) -> None:
+        self.pin_events.append((event.message_index, event.pinned))
 
 
 class TestAISidebar:
@@ -758,5 +770,82 @@ class TestPhase3AISidebar:
                 assert chat_input.value == "Second question"
                 await pilot.press("down")
                 assert chat_input.value == "Unsent draft"
+
+        asyncio.run(_run())
+
+    def test_stream_isolation_and_compress_preserves_pinned_qa(self):
+        # Mid-stream session switch must not write old reply into new session
+        svc = AIService(AIConfig(provider="openai", model="gpt-4o-mini", api_key="sk-test"))
+        sess_a = _make_session(num_rounds=0)
+        sess_b = _make_session(num_rounds=0)
+        svc.bind_session(sess_a)
+
+        async def _switching_acompletion(**kwargs):
+            async def _gen():
+                yield SimpleNamespace(
+                    choices=[SimpleNamespace(delta=SimpleNamespace(content="Old "))]
+                )
+                svc.bind_session(sess_b)
+                yield SimpleNamespace(
+                    choices=[SimpleNamespace(delta=SimpleNamespace(content="reply"))]
+                )
+
+            return _gen()
+
+        async def _run_stream():
+            with patch("aura.ai_service.acompletion", side_effect=_switching_acompletion):
+                return [tok async for tok in svc.stream_response("Question A")]
+
+        tokens = asyncio.run(_run_stream())
+        assert tokens == ["Old ", "reply"]
+        assert len(sess_a.messages) == 1  # user prompt only; assistant not appended after switch
+        assert sess_b.messages == []
+
+        # maybe_compress retains pinned assistant answers + preceding user prompts from older rounds
+        sess_c = _make_session(num_rounds=5)  # 10 msgs -> older_count=4
+        sess_c.messages[1].pinned = True
+        svc.bind_session(sess_c)
+        svc._rounds_since_compress = 5
+        mock_comp = AsyncMock(return_value=_fake_completion_result("Summary keeping pins"))
+        with patch("aura.ai_service.acompletion", mock_comp):
+            assert asyncio.run(svc.maybe_compress()) is True
+        assert sess_c.messages[0] == ChatMessage(role="user", content="user-0")
+        assert sess_c.messages[1] == ChatMessage(
+            role="assistant", content="assistant-0", pinned=True
+        )
+        assert [m.content for m in sess_c.messages] == [
+            "user-0",
+            "assistant-0",
+            "user-2",
+            "assistant-2",
+            "user-3",
+            "assistant-3",
+            "user-4",
+            "assistant-4",
+        ]
+
+    def test_ctrl_d_deletes_session_over_text_area_and_pin_event_stores_state(self):
+        async def _run():
+            app = _SidebarTestApp()
+            async with app.run_test() as pilot:
+                sidebar = app.query_one(AISidebar)
+                chat_input = sidebar.query_one("#ai-input", ChatInput)
+                chat_input.focus()
+                chat_input.value = "abc"
+                chat_input.move_cursor((0, 0))
+                await pilot.pause()
+
+                await pilot.press("ctrl+d")
+                await pilot.pause()
+                assert app.delete_session_requests == 1
+                assert chat_input.value == "abc"
+
+                sidebar.begin_ai_response("gpt-4o-mini")
+                sidebar.append_ai_token("Pinned reply")
+                sidebar.end_ai_response(message_index=1, pinned=False)
+                await pilot.pause()
+                sidebar.action_pin_last_message()
+                await pilot.pause()
+                assert app.pin_events == [(1, True)]
 
         asyncio.run(_run())

@@ -19,6 +19,31 @@ DEFAULT_CONFIG_PATHS = (
     if USER_CONFIG_PATH == _LEGACY_CONFIG_PATH
     else [Path.cwd() / CONFIG_FILENAME, USER_CONFIG_PATH, _LEGACY_CONFIG_PATH]
 )
+_INITIAL_USER_CONFIG_PATH = USER_CONFIG_PATH
+_INITIAL_DEFAULT_CONFIG_PATHS = list(DEFAULT_CONFIG_PATHS)
+
+
+def _effective_user_config_path() -> Path:
+    if USER_CONFIG_PATH != _INITIAL_USER_CONFIG_PATH:
+        return USER_CONFIG_PATH
+    return get_config_file()
+
+
+def _effective_default_config_paths() -> list[Path]:
+    if DEFAULT_CONFIG_PATHS != _INITIAL_DEFAULT_CONFIG_PATHS:
+        return list(DEFAULT_CONFIG_PATHS)
+    candidates = [
+        Path.cwd() / CONFIG_FILENAME,
+        _effective_user_config_path(),
+        get_legacy_config_dir() / CONFIG_FILENAME,
+    ]
+    seen: set[Path] = set()
+    unique: list[Path] = []
+    for path in candidates:
+        if path not in seen:
+            seen.add(path)
+            unique.append(path)
+    return unique
 
 ENV_API_KEY_MAP: dict[str, str] = {
     "openai": "OPENAI_API_KEY",
@@ -124,7 +149,7 @@ class AppConfig:
     def find_config_file(cls, path: Path | None = None) -> Path | None:
         if path is not None:
             return path if path.exists() else None
-        for candidate in DEFAULT_CONFIG_PATHS:
+        for candidate in _effective_default_config_paths():
             if candidate.exists():
                 return candidate
         return None
@@ -199,9 +224,8 @@ class AppConfig:
 
     def save(self, path: Path | None = None) -> Path:
         """Persist configuration atomically to TOML."""
-        target = Path(
-            os.path.abspath(os.path.expanduser(str(path or USER_CONFIG_PATH)))
-        )
+        target_base = path if path is not None else _effective_user_config_path()
+        target = Path(os.path.abspath(os.path.expanduser(str(target_base))))
         target.parent.mkdir(parents=True, exist_ok=True)
         content = self.to_toml()
         fd, tmp_path = tempfile.mkstemp(
@@ -212,6 +236,8 @@ class AppConfig:
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(content)
+                f.flush()
+                os.fsync(f.fileno())
             os.replace(tmp_path, target)
             try:
                 os.chmod(target, 0o600)
@@ -278,7 +304,11 @@ class AppConfig:
         colors: dict[str, str] = {}
         if isinstance(raw_colors, dict):
             for k, v in raw_colors.items():
-                if isinstance(k, str) and isinstance(v, str) and v.strip():
+                if not isinstance(k, str):
+                    continue
+                if isinstance(v, bool):
+                    colors[k.strip()] = "true" if v else "false"
+                elif isinstance(v, str) and v.strip():
                     colors[k.strip()] = v.strip()
 
         raw_keys = ui_data.get("keybindings", {})

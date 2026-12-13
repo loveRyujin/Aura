@@ -6,6 +6,8 @@ import json
 import os
 from pathlib import Path
 
+import pytest
+
 from aura.bookmarks import BookmarkManager
 from aura.paths import (
     get_cache_dir,
@@ -184,3 +186,44 @@ class TestUnifiedSQLiteStorage:
         assert bm_mgr.list_bookmarks(str(book)) == []
 
         db.close()
+
+    def test_db_path_managers_close_upsert_blank_title_and_conn_error_cleanup(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        db_path = tmp_path / "owned.db"
+        book = tmp_path / "doc.pdf"
+        book.write_text("pdf")
+
+        bm_mgr = BookmarkManager(db_path)
+        sess_mgr = SessionManager(db_path)
+        recent_mgr = RecentFileManager(db_path)
+
+        # Simulate legacy empty-title row in SQLite; upsert_note must fall back cleanly to p.N
+        conn = bm_mgr._db.connection()  # type: ignore[union-attr]
+        conn.execute(
+            "INSERT INTO bookmarks (book_path, page, title, note, excerpt, created_at, updated_at) "
+            "VALUES (?, ?, ?, '', '', '2026-01-01', '')",
+            (str(book), 1, "   "),
+        )
+        conn.commit()
+        updated = bm_mgr.upsert_note(str(book), 1, "", "Recovered note", "Quote")
+        assert updated.title == "p.2"
+        assert updated.note == "Recovered note"
+
+        bm_mgr.close()
+        sess_mgr.close()
+        recent_mgr.close()
+        assert bm_mgr._db is None
+        assert sess_mgr._db is None
+        assert recent_mgr._db is None
+
+        # Failed schema initialization leaves _conn unset
+        broken_db = AuraDatabase(tmp_path / "broken.db", auto_migrate_legacy=False)
+        monkeypatch.setattr(
+            broken_db,
+            "_ensure_schema",
+            lambda _c: (_ for _ in ()).throw(RuntimeError("schema boom")),
+        )
+        with pytest.raises(RuntimeError, match="schema boom"):
+            broken_db.connection()
+        assert broken_db._conn is None

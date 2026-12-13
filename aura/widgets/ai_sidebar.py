@@ -6,6 +6,7 @@ import re
 
 from rich.markup import escape as escape_markup
 from textual.app import ComposeResult
+from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.events import Key, MouseDown, MouseMove, MouseUp
 from textual.message import Message
@@ -708,6 +709,7 @@ class AISidebar(Widget):
         def __init__(self, message_index: int, pinned: bool) -> None:
             super().__init__()
             self.message_index = message_index
+            self.pinned = pinned
 
     # ── Init ─────────────────────────────────────────────────────
 
@@ -757,15 +759,21 @@ class AISidebar(Widget):
             )
 
     BINDINGS = [
-        ("escape", "cancel_stream", "Cancel"),
-        ("ctrl+l", "clear_chat", "Clear"),
-        ("ctrl+n", "new_session", "New Session"),
-        ("ctrl+r", "rename_session", "Rename Session"),
-        ("ctrl+d", "delete_session", "Delete Session"),
-        ("ctrl+s", "cycle_scope", "Scope"),
-        ("ctrl+t", "switch_model", "Model"),
-        ("ctrl+g", "jump_citation", "Jump Cite"),
-        ("ctrl+b", "pin_last_message", "Pin Q&A"),
+        Binding("escape", "cancel_stream", "Cancel", id="ai_cancel_stream"),
+        Binding("ctrl+l", "clear_chat", "Clear", id="ai_clear_chat"),
+        Binding("ctrl+n", "new_session", "New Session", id="ai_new_session"),
+        Binding("ctrl+r", "rename_session", "Rename Session", id="ai_rename_session"),
+        Binding(
+            "ctrl+d",
+            "delete_session",
+            "Delete Session",
+            priority=True,
+            id="ai_delete_session",
+        ),
+        Binding("ctrl+s", "cycle_scope", "Scope", id="ai_cycle_scope"),
+        Binding("ctrl+t", "switch_model", "Model", id="ai_switch_model"),
+        Binding("ctrl+g", "jump_citation", "Jump Cite", id="ai_jump_citation"),
+        Binding("ctrl+b", "pin_last_message", "Pin Q&A", id="ai_pin_message"),
     ]
 
     # ── Resize ───────────────────────────────────────────────────
@@ -845,6 +853,12 @@ class AISidebar(Widget):
                 return new_state
         return True
 
+    def set_message_pinned(self, message_index: int, pinned: bool) -> None:
+        """Synchronize the PinChip state for *message_index*."""
+        for bar in self.query(CitationBar):
+            if bar.message_index == message_index:
+                bar.set_pinned(pinned)
+
     def on__toolbar_button_pressed(self, event: _ToolbarButton.Pressed) -> None:
         event.stop()
         if event.button_id == "scope-btn":
@@ -880,6 +894,14 @@ class AISidebar(Widget):
         container = self.query_one("#session-list", VerticalScroll)
         self._session_list_open = not self._session_list_open
         container.display = self._session_list_open
+
+    def close_session_list(self) -> None:
+        """Collapse the session dropdown if currently open."""
+        self._session_list_open = False
+        try:
+            self.query_one("#session-list", VerticalScroll).display = False
+        except Exception:
+            pass
 
     def on_session_item_selected(self, event: SessionItem.Selected) -> None:
         self._session_list_open = False
@@ -1038,8 +1060,22 @@ class AISidebar(Widget):
         for qp in self.query(QuickPrompt):
             qp.display = True
 
+    def reset_streaming_state(self) -> None:
+        """Stop timers and clear any active streaming state cleanly."""
+        self._streaming = False
+        self._cancel_stream_flush_timer()
+        self._ai_tokens.clear()
+        if self._current_bubble is not None:
+            try:
+                self._current_bubble.remove()
+            except Exception:
+                pass
+            self._current_bubble = None
+        self._render_status_line()
+
     def rebuild_chat(self, session: ChatSession) -> None:
         """Rebuild bubbles from a loaded session's history."""
+        self.reset_streaming_state()
         scroll = self.query_one("#chat-scroll", VerticalScroll)
 
         for child in list(scroll.children):

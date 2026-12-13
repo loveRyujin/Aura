@@ -10,16 +10,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from aura.paths import normalize_path as _normalize_path
+
 if TYPE_CHECKING:
+    import sqlite3
+
     from aura.storage import AuraDatabase
 
 _DEFAULT_PATH = Path.home() / ".config" / "aura" / "bookmarks.json"
-
-
-def _normalize_path(path: str) -> str:
-    if not path:
-        return ""
-    return os.path.abspath(os.path.expanduser(path))
 
 
 def _atomic_write_json(target: Path, data: object) -> None:
@@ -66,6 +64,7 @@ class BookmarkManager:
         db: AuraDatabase | None = None,
     ) -> None:
         self._db: AuraDatabase | None = None
+        self._owns_db = False
         if db is not None:
             self._db = db
             self._path = db.db_path
@@ -73,6 +72,7 @@ class BookmarkManager:
             from aura.storage import AuraDatabase as _AuraDatabase
 
             self._db = _AuraDatabase(path, auto_migrate_legacy=False)
+            self._owns_db = True
             self._path = path
         else:
             self._path = path or _DEFAULT_PATH
@@ -80,17 +80,22 @@ class BookmarkManager:
         self._cache: list[Bookmark] | None = None
         self._cache_mtime_ns: int | None = None
 
+    def close(self) -> None:
+        if self._owns_db and self._db is not None:
+            self._db.close()
+            self._db = None
+            self._owns_db = False
+
     @staticmethod
-    def _row_to_bookmark(row: object) -> Bookmark:
-        r = row  # sqlite3.Row supports key indexing
+    def _row_to_bookmark(row: sqlite3.Row) -> Bookmark:
         return Bookmark(
-            book_path=str(r["book_path"]),  # type: ignore[index]
-            page=int(r["page"]),  # type: ignore[index]
-            title=str(r["title"]),  # type: ignore[index]
-            created_at=str(r["created_at"]),  # type: ignore[index]
-            note=str(r["note"]),  # type: ignore[index]
-            excerpt=str(r["excerpt"]),  # type: ignore[index]
-            updated_at=str(r["updated_at"]),  # type: ignore[index]
+            book_path=str(row["book_path"]),
+            page=int(row["page"]),
+            title=str(row["title"]),
+            created_at=str(row["created_at"]),
+            note=str(row["note"]),
+            excerpt=str(row["excerpt"]),
+            updated_at=str(row["updated_at"]),
         )
 
     def list_bookmarks(self, book_path: str) -> list[Bookmark]:
@@ -260,9 +265,33 @@ class BookmarkManager:
     ) -> Bookmark:
         """Create or update a bookmark with optional note and excerpt."""
         target = _normalize_path(book_path)
+        if self._db is not None:
+            with self._db.lock:
+                existing = self.get_bookmark(target, page)
+                if existing is not None:
+                    final_title = (
+                        title.strip() or existing.title.strip() or f"p.{page + 1}"
+                    )
+                    updated = self.update_bookmark(
+                        target,
+                        page,
+                        final_title,
+                        note=note,
+                        excerpt=excerpt,
+                    )
+                    assert updated is not None
+                    return updated
+                return self.add_bookmark(
+                    target,
+                    page,
+                    title,
+                    note=note,
+                    excerpt=excerpt,
+                )
+
         existing = self.get_bookmark(target, page)
         if existing is not None:
-            final_title = title.strip() or existing.title
+            final_title = title.strip() or existing.title.strip() or f"p.{page + 1}"
             updated = self.update_bookmark(
                 target,
                 page,

@@ -17,6 +17,13 @@ from aura.pdf_engine import PDFEngine
 from aura.vector_store import SearchResult, VectorStore
 
 _INDEX_DIR = get_index_dir()
+_INITIAL_INDEX_DIR = _INDEX_DIR
+
+
+def _effective_index_dir() -> Path:
+    if _INDEX_DIR != _INITIAL_INDEX_DIR:
+        return _INDEX_DIR
+    return get_index_dir()
 
 _EMBED_BATCH = 50
 
@@ -61,7 +68,7 @@ class RAGService:
     def _db_path(self, book_path: str) -> Path:
         normalized = self._normalize_path(book_path)
         h = hashlib.sha256(normalized.encode()).hexdigest()[:16]
-        return _INDEX_DIR / f"{h}.db"
+        return _effective_index_dir() / f"{h}.db"
 
     def _get_store(self, book_path: str) -> VectorStore:
         normalized = self._normalize_path(book_path)

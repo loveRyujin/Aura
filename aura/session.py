@@ -12,16 +12,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from aura.paths import normalize_path as _normalize_path
+
 if TYPE_CHECKING:
     import sqlite3
 
     from aura.storage import AuraDatabase
-
-
-def _normalize_path(path: str) -> str:
-    if not path:
-        return ""
-    return os.path.abspath(os.path.expanduser(path))
 
 
 def _atomic_write_json(target: Path, data: object) -> None:
@@ -94,6 +90,7 @@ class SessionManager:
         db: AuraDatabase | None = None,
     ) -> None:
         self._db: AuraDatabase | None = None
+        self._owns_db = False
         if db is not None:
             self._db = db
             self._base_dir = db.db_path
@@ -101,11 +98,18 @@ class SessionManager:
             from aura.storage import AuraDatabase as _AuraDatabase
 
             self._db = _AuraDatabase(base_dir, auto_migrate_legacy=False)
+            self._owns_db = True
             self._base_dir = base_dir
         else:
             self._base_dir = base_dir or _DEFAULT_DIR
             self._base_dir.mkdir(parents=True, exist_ok=True)
         self._active: ChatSession | None = None
+
+    def close(self) -> None:
+        if self._owns_db and self._db is not None:
+            self._db.close()
+            self._db = None
+            self._owns_db = False
 
     @property
     def active_session(self) -> ChatSession | None:
@@ -304,7 +308,9 @@ class SessionManager:
         self.save_session(session)
         return msg.pinned
 
-    def get_or_create_for_book(self, book_path: str) -> ChatSession:
+    def load_or_create_for_book(
+        self, book_path: str, *, set_active: bool = True
+    ) -> ChatSession:
         """Resume the most recent session for *book_path*, or create one."""
         normalized_path = _normalize_path(book_path)
         existing = self.list_sessions(normalized_path)
@@ -312,8 +318,13 @@ class SessionManager:
             session = existing[0]
         else:
             session = self.create_session(normalized_path)
-        self._active = session
+        if set_active:
+            self._active = session
         return session
+
+    def get_or_create_for_book(self, book_path: str) -> ChatSession:
+        """Resume the most recent session for *book_path*, or create one."""
+        return self.load_or_create_for_book(book_path, set_active=True)
 
     # ── Internal ─────────────────────────────────────────────────
 

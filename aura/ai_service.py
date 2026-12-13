@@ -311,6 +311,10 @@ class AIService:
         self._config = config
 
     @property
+    def model_name(self) -> str:
+        return self._config.resolved_model
+
+    @property
     def last_usage(self) -> TokenUsage:
         return self._last_usage
 
@@ -318,11 +322,15 @@ class AIService:
     def session_usage(self) -> TokenUsage:
         return self._session_usage
 
-    def bind_session(self, session: ChatSession) -> None:
-        self._session = session
+    def reset_session_stats(self) -> None:
+        """Reset per-session compression and token usage counters."""
         self._rounds_since_compress = 0
         self._last_usage = TokenUsage()
         self._session_usage = TokenUsage()
+
+    def bind_session(self, session: ChatSession) -> None:
+        self._session = session
+        self.reset_session_stats()
 
     @property
     def history(self) -> list[ChatMessage]:
@@ -363,6 +371,7 @@ class AIService:
         page_context_label: str = "",
     ) -> AsyncIterator[str]:
         """Stream an AI response token by token."""
+        target_session = self._session
         messages = self._build_messages(
             user_input,
             rag_context=rag_context,
@@ -371,8 +380,8 @@ class AIService:
         )
         prompt_chars = sum(len(m.content) for m in messages)
 
-        if self._session:
-            self._session.messages.append(
+        if target_session is not None:
+            target_session.messages.append(
                 ChatMessage(role="user", content=user_input)
             )
 
@@ -434,8 +443,8 @@ class AIService:
 
         assistant_text = "".join(full_response)
         assistant_msg = ChatMessage(role="assistant", content=assistant_text)
-        if self._session:
-            self._session.messages.append(assistant_msg)
+        if target_session is not None and self._session is target_session:
+            target_session.messages.append(assistant_msg)
             self._rounds_since_compress += 1
 
         if captured_usage is not None:
@@ -449,8 +458,9 @@ class AIService:
                 total_tokens=est_prompt + est_completion,
                 estimated=True,
             )
-        self._last_usage = turn_usage
-        self._session_usage.add(turn_usage)
+        if target_session is None or self._session is target_session:
+            self._last_usage = turn_usage
+            self._session_usage.add(turn_usage)
 
     # ── Context compression ──────────────────────────────────────
 
@@ -498,8 +508,16 @@ class AIService:
             if self._session is not session or len(session.messages) < older_count:
                 return False
 
+            keep_indices: set[int] = set()
+            for idx, msg in enumerate(older):
+                if msg.role == "assistant" and msg.pinned:
+                    keep_indices.add(idx)
+                    if idx > 0 and older[idx - 1].role == "user":
+                        keep_indices.add(idx - 1)
+            preserved_pinned = [older[idx] for idx in sorted(keep_indices)]
+
             session.compressed_summary = summary
-            session.messages = session.messages[older_count:]
+            session.messages = preserved_pinned + session.messages[older_count:]
             self._rounds_since_compress = 0
             return True
 

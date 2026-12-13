@@ -4,7 +4,6 @@ import os
 import sys
 from pathlib import Path
 
-import litellm
 import PyInstaller.__main__
 
 ROOT = Path(__file__).resolve().parent.parent

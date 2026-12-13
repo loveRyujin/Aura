@@ -327,3 +327,22 @@ class TestConfigEnvAndSave:
                 "next_page": "space",
                 "export_notes": "E",
             }
+
+    def test_ui_colors_native_bool_and_dynamic_xdg_paths(
+        self, tmp_path: Path, monkeypatch
+    ):
+        toml_file = tmp_path / "bool_colors.toml"
+        toml_file.write_text(
+            '[ui]\ntheme = "custom"\n\n[ui.colors]\nprimary = "#112233"\ndark = false\n',
+            encoding="utf-8",
+        )
+        loaded = AppConfig.load(toml_file)
+        assert loaded.ui.colors == {"primary": "#112233", "dark": "false"}
+
+        dyn_xdg = tmp_path / "dyn_xdg"
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(dyn_xdg))
+        monkeypatch.chdir(tmp_path)
+        saved = AppConfig().save()
+        assert saved == dyn_xdg / "aura" / "aura.toml"
+        assert saved.exists()
+        assert AppConfig.find_config_file() == saved

@@ -173,7 +173,7 @@ model = "claude-3-haiku-20240307"
 api_key = "sk-ant-..."
 ```
 
-The `provider` field controls how the model string is resolved. For Ollama, `api_base` defaults to `http://localhost:11434` and the `ollama/` prefix is auto-added (`gemini/` is auto-added for Gemini). If no `aura.toml` is present, Aura also detects `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, and `GEMINI_API_KEY` environment variables automatically, or launches a first-run Setup Wizard when opening the AI sidebar. Press `Ctrl+T` (or type `/model`) at any time to switch models or save settings to `~/.config/aura/aura.toml`.
+The `provider` field controls how the model string is resolved. For Ollama, `api_base` defaults to `http://localhost:11434` and the `ollama/` prefix is auto-added (`gemini/` is auto-added for Gemini). If no `aura.toml` is present, Aura also detects `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, and `GEMINI_API_KEY` environment variables automatically, or launches a first-run Setup Wizard when opening the AI sidebar. Press `Ctrl+T` (or type `/model`) at any time to switch models or save settings to your XDG config file (`aura --paths` prints exact locations).
 
 See `config.example.toml` for all options.
 

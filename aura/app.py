@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import re
 import threading
 from collections.abc import Callable, Coroutine
@@ -26,8 +25,9 @@ from aura.ai_service import (
     parse_slash_command,
 )
 from aura.bookmarks import Bookmark, BookmarkManager
-from aura.config import AppConfig
+from aura.config import EMBEDDING_PROVIDER_DEFAULTS, AppConfig
 from aura.exporter import default_export_path, export_book_notes, extract_qa_pairs
+from aura.paths import normalize_path
 from aura.pdf_engine import PDFEngine
 from aura.rag import RAGService, RetrievedChunk
 from aura.recent_files import RecentFileManager
@@ -60,7 +60,7 @@ _G_CHORD_TIMEOUT = 0.22
 
 
 def _normalize_path(path: Path | str) -> Path:
-    return Path(os.path.abspath(os.path.expanduser(str(path))))
+    return Path(normalize_path(path))
 
 
 def _escape_markup(text: str) -> str:
@@ -159,25 +159,35 @@ class AuraApp(App):
         }
         colors = self.config.ui.colors
         target_theme = self.config.ui.theme
-        if colors:
-            theme_kwargs: dict[str, Any] = {
-                k: v for k, v in colors.items() if k in theme_color_fields
-            }
-            if theme_kwargs:
-                primary = str(theme_kwargs.pop("primary", "#0178D4"))
-                dark = colors.get("dark", "true").lower() != "false"
-                self.register_theme(
-                    Theme(name="custom", primary=primary, dark=dark, **theme_kwargs)
-                )
-                if target_theme == "textual-dark":
-                    target_theme = "custom"
+        try:
+            if colors:
+                theme_kwargs: dict[str, Any] = {
+                    k: v for k, v in colors.items() if k in theme_color_fields
+                }
+                if theme_kwargs:
+                    primary = str(theme_kwargs.pop("primary", "#0178D4"))
+                    dark = colors.get("dark", "true").lower() != "false"
+                    custom_theme = Theme(
+                        name="custom", primary=primary, dark=dark, **theme_kwargs
+                    )
+                    custom_theme.to_color_system()
+                    self.register_theme(custom_theme)
+                    if target_theme == "textual-dark":
+                        target_theme = "custom"
 
-        if target_theme in self.available_themes:
-            self.theme = target_theme
+            if target_theme in self.available_themes:
+                self.theme = target_theme
+        except Exception as exc:
+            self.notify(
+                f"Invalid theme configuration: {_escape_markup(str(exc))}",
+                severity="warning",
+            )
 
         if self.config.ui.keybindings:
             valid_ids = {
-                b.id for b in self.BINDINGS if isinstance(b, Binding) and b.id
+                b.id
+                for b in (*self.BINDINGS, *AISidebar.BINDINGS)
+                if isinstance(b, Binding) and b.id
             }
             keymap = {
                 action_id: keys
@@ -220,8 +230,18 @@ class AuraApp(App):
 
     # ── PDF lifecycle ────────────────────────────────────────────
 
+    def _cancel_ai_stream_if_running(self) -> None:
+        if self._ai_worker and self._ai_worker.is_running:
+            self._ai_worker.cancel()
+        self._ai_worker = None
+        try:
+            self.query_one(AISidebar).reset_streaming_state()
+        except Exception:
+            pass
+
     def _open_pdf(self, path: Path) -> None:
         self._flush_progress_save()
+        self._cancel_ai_stream_if_running()
         if self._rag_cancel_event is not None:
             self._rag_cancel_event.set()
             self._rag_cancel_event = None
@@ -250,7 +270,9 @@ class AuraApp(App):
         def _load_book_state():
             engine = PDFEngine(normalized)
             try:
-                session = self._session_mgr.get_or_create_for_book(book_path)
+                session = self._session_mgr.load_or_create_for_book(
+                    book_path, set_active=False
+                )
                 start_page = min(
                     max(0, session.current_page),
                     max(0, engine.page_count - 1),
@@ -315,11 +337,14 @@ class AuraApp(App):
             page_count=engine.page_count,
             toc_outline=toc_outline,
         )
+        self._session_mgr.set_active(session)
         self._ai_service.bind_session(session)
 
         sidebar = self.query_one(AISidebar)
+        sidebar.close_session_list()
         sidebar.update_session_bar(session)
         sidebar.rebuild_chat(session)
+        self._refresh_session_list()
         sidebar.update_context_info(
             page=start_page,
             section=engine.get_section_for_page(start_page),
@@ -463,6 +488,17 @@ class AuraApp(App):
                 session.messages.clear()
                 session.compressed_summary = ""
                 self._session_mgr.save_session(session)
+            self._ai_service.reset_session_stats()
+            sidebar = self.query_one(AISidebar)
+            viewer = self.query_one(PDFViewer)
+            if viewer.engine:
+                sidebar.update_context_info(
+                    page=viewer.current_page,
+                    section=viewer.engine.get_section_for_page(viewer.current_page),
+                    compressed=False,
+                    token_usage=self._ai_service.session_usage,
+                )
+            self._refresh_session_list()
             return
 
         self._update_ai_location()
@@ -485,45 +521,51 @@ class AuraApp(App):
         scope = sidebar.context_scope
 
         viewer = self.query_one(PDFViewer)
-        if viewer.engine:
-            engine = viewer.engine
-            book_path = str(engine.path)
-            current_page = viewer.current_page
-            cmd = parse_slash_command(raw_text)
-            if cmd and cmd.needs_vision:
-                img = await asyncio.to_thread(
-                    engine.render_page_image, current_page, 1200
-                )
-                image_data_url = await asyncio.to_thread(
-                    encode_pil_image_data_url, img
-                )
-            elif scope == ContextScope.CHAPTER:
-                start, end = engine.get_section_page_range(
-                    current_page, max_pages=10
-                )
-                page_context = await asyncio.to_thread(
-                    engine.get_page_range_text, start, end
-                )
-                if page_context:
-                    page_context_label = (
-                        f"Current chapter content (p.{start + 1}-p.{end})"
+        try:
+            if viewer.engine:
+                engine = viewer.engine
+                book_path = str(engine.path)
+                current_page = viewer.current_page
+                cmd = parse_slash_command(raw_text)
+                if cmd and cmd.needs_vision:
+                    img = await asyncio.to_thread(
+                        engine.render_page_image, current_page, 1200
                     )
-            elif (cmd and cmd.needs_page_context) or scope == ContextScope.PAGE:
-                page_context = await asyncio.to_thread(
-                    engine.get_page_markdown, current_page
-                )
-            elif await self._rag_service.has_index_async(book_path):
-                try:
-                    retrieved_chunks = await self._rag_service.retrieve(text, book_path)
-                    rag_context = RAGService.format_context(retrieved_chunks)
-                except Exception:
+                    image_data_url = await asyncio.to_thread(
+                        encode_pil_image_data_url, img
+                    )
+                elif scope == ContextScope.CHAPTER:
+                    start, end = engine.get_section_page_range(
+                        current_page, max_pages=10
+                    )
+                    page_context = await asyncio.to_thread(
+                        engine.get_page_range_text, start, end
+                    )
+                    if page_context:
+                        page_context_label = (
+                            f"Current chapter content (p.{start + 1}-p.{end})"
+                        )
+                elif (cmd and cmd.needs_page_context) or scope == ContextScope.PAGE:
                     page_context = await asyncio.to_thread(
                         engine.get_page_markdown, current_page
                     )
-            else:
-                page_context = await asyncio.to_thread(
-                    engine.get_page_markdown, current_page
-                )
+                elif await self._rag_service.has_index_async(book_path):
+                    try:
+                        retrieved_chunks = await self._rag_service.retrieve(
+                            text, book_path
+                        )
+                        rag_context = RAGService.format_context(retrieved_chunks)
+                    except Exception:
+                        page_context = await asyncio.to_thread(
+                            engine.get_page_markdown, current_page
+                        )
+                else:
+                    page_context = await asyncio.to_thread(
+                        engine.get_page_markdown, current_page
+                    )
+        except Exception as exc:
+            sidebar.show_error(str(exc))
+            return
 
         stream_kwargs: dict[str, str] = {}
         if image_data_url:
@@ -543,8 +585,7 @@ class AuraApp(App):
         self, stream, *, sources: list[RetrievedChunk] | None = None
     ) -> None:
         sidebar = self.query_one(AISidebar)
-        model_name = self._ai_service._config.resolved_model
-        sidebar.begin_ai_response(model_name)
+        sidebar.begin_ai_response(self._ai_service.model_name)
         try:
             async for token in stream:
                 sidebar.append_ai_token(token)
@@ -608,10 +649,13 @@ class AuraApp(App):
             and session is self._session_mgr.active_session
         ):
             self._session_mgr.save_session(session)
+            sidebar = self.query_one(AISidebar)
+            if not sidebar._streaming:
+                sidebar.rebuild_chat(session)
             viewer = self.query_one(PDFViewer)
             if viewer.engine:
                 section = viewer.engine.get_section_for_page(viewer.current_page)
-                self.query_one(AISidebar).update_context_info(
+                sidebar.update_context_info(
                     page=viewer.current_page,
                     section=section,
                     compressed=bool(session.compressed_summary),
@@ -664,10 +708,14 @@ class AuraApp(App):
         session = self._session_mgr.active_session
         if not session:
             return
+        sidebar = self.query_one(AISidebar)
         pinned = self._session_mgr.toggle_message_pin(session, event.message_index)
-        if pinned is not None:
-            label = "Pinned" if pinned else "Unpinned"
-            self.notify(f"{label} Q&A for Markdown export.", severity="information")
+        if pinned is None:
+            sidebar.rebuild_chat(session)
+            return
+        sidebar.set_message_pinned(event.message_index, pinned)
+        label = "Pinned" if pinned else "Unpinned"
+        self.notify(f"{label} Q&A for Markdown export.", severity="information")
 
     def _on_model_configured(self, result: ModelConfigResult | None) -> None:
         if not result:
@@ -677,9 +725,28 @@ class AuraApp(App):
         self.config.ai.api_key = result.api_key
         self.config.ai.api_base = result.api_base
         self._ai_service.update_config(self.config.ai)
+
+        if (
+            result.provider in EMBEDDING_PROVIDER_DEFAULTS
+            and self.config.embedding.provider != result.provider
+            and not self.config.embedding.api_key
+        ):
+            emb_defaults = EMBEDDING_PROVIDER_DEFAULTS[result.provider]
+            self.config.embedding.provider = result.provider
+            self.config.embedding.model = emb_defaults.get(
+                "model", self.config.embedding.model
+            )
+            self.config.embedding.api_base = emb_defaults.get("api_base", "")
+            self._rag_service.close()
+            self._rag_service = RAGService(self.config.embedding)
+
         self.query_one(AISidebar).update_model_label(self.config.ai.resolved_model)
         if result.save_to_file:
-            saved_path = self.config.save()
+            try:
+                saved_path = self.config.save()
+            except OSError as exc:
+                self.notify(f"Failed to save config: {exc}", severity="error")
+                return
             self.notify(
                 f"Model switched to {self.config.ai.resolved_model} "
                 f"(saved to {saved_path.name}).",
@@ -707,6 +774,7 @@ class AuraApp(App):
         self, event: AISidebar.NewSessionRequested
     ) -> None:
         self._flush_progress_save()
+        self._cancel_ai_stream_if_running()
         viewer = self.query_one(PDFViewer)
         book_path = str(viewer.engine.path) if viewer.engine else ""
         self._session_mgr.save_session()
@@ -717,6 +785,7 @@ class AuraApp(App):
         self, event: AISidebar.SessionSwitched
     ) -> None:
         self._flush_progress_save()
+        self._cancel_ai_stream_if_running()
         self._session_mgr.save_session()
         session = self._session_mgr.get_session(event.session_id)
         if not session:
@@ -765,6 +834,7 @@ class AuraApp(App):
     def _on_session_deleted(self, confirmed: bool | None) -> None:
         if not confirmed:
             return
+        self._cancel_ai_stream_if_running()
         session = self._session_mgr.active_session
         if not session:
             return
@@ -812,6 +882,7 @@ class AuraApp(App):
         self._session_mgr.set_active(session)
         self._ai_service.bind_session(session)
         sidebar = self.query_one(AISidebar)
+        sidebar.close_session_list()
         sidebar.update_session_bar(session)
         sidebar.rebuild_chat(session)
         viewer = self.query_one(PDFViewer)

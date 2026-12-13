@@ -12,6 +12,20 @@ from aura.paths import get_legacy_config_dir, get_state_db_path, normalize_path
 
 _DEFAULT_DB_PATH = get_state_db_path()
 _LEGACY_DIR = get_legacy_config_dir()
+_INITIAL_DEFAULT_DB_PATH = _DEFAULT_DB_PATH
+_INITIAL_LEGACY_DIR = _LEGACY_DIR
+
+
+def _effective_default_db_path() -> Path:
+    if _DEFAULT_DB_PATH != _INITIAL_DEFAULT_DB_PATH:
+        return _DEFAULT_DB_PATH
+    return get_state_db_path()
+
+
+def _effective_legacy_dir() -> Path:
+    if _LEGACY_DIR != _INITIAL_LEGACY_DIR:
+        return _LEGACY_DIR
+    return get_legacy_config_dir()
 
 
 class AuraDatabase:
@@ -24,12 +38,12 @@ class AuraDatabase:
         auto_migrate_legacy: bool = True,
         legacy_dir: Path | None = None,
     ) -> None:
-        self._db_path = db_path if db_path is not None else _DEFAULT_DB_PATH
+        self._db_path = db_path if db_path is not None else _effective_default_db_path()
         self._auto_migrate = auto_migrate_legacy
         self._legacy_dir = (
             legacy_dir
             if legacy_dir is not None
-            else (_LEGACY_DIR if db_path is None else None)
+            else (_effective_legacy_dir() if db_path is None else None)
         )
         self._conn: sqlite3.Connection | None = None
         self._lock = threading.RLock()
@@ -47,13 +61,17 @@ class AuraDatabase:
             if self._conn is None:
                 self._db_path.parent.mkdir(parents=True, exist_ok=True)
                 conn = sqlite3.connect(str(self._db_path), check_same_thread=False)
-                conn.row_factory = sqlite3.Row
-                conn.execute("PRAGMA journal_mode=WAL")
-                conn.execute("PRAGMA foreign_keys=ON")
+                try:
+                    conn.row_factory = sqlite3.Row
+                    conn.execute("PRAGMA journal_mode=WAL")
+                    conn.execute("PRAGMA foreign_keys=ON")
+                    self._ensure_schema(conn)
+                    if self._auto_migrate and self._legacy_dir is not None:
+                        self._maybe_migrate_legacy(conn, self._legacy_dir)
+                except Exception:
+                    conn.close()
+                    raise
                 self._conn = conn
-                self._ensure_schema(conn)
-                if self._auto_migrate and self._legacy_dir is not None:
-                    self._maybe_migrate_legacy(conn, self._legacy_dir)
             return self._conn
 
     def _ensure_schema(self, conn: sqlite3.Connection) -> None:
@@ -151,7 +169,7 @@ class AuraDatabase:
 
     def migrate_legacy_json(self, legacy_dir: Path | None = None) -> dict[str, int]:
         """Run idempotent one-time import from legacy JSON files if not yet migrated."""
-        target_dir = legacy_dir or self._legacy_dir or _LEGACY_DIR
+        target_dir = legacy_dir or self._legacy_dir or _effective_legacy_dir()
         with self._lock:
             conn = self.connection()
             return self._maybe_migrate_legacy(conn, target_dir)

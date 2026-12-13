@@ -14,6 +14,7 @@ import pytest
 from PIL import Image
 from textual.widgets import Checkbox, Input, Label, ListView, TextArea
 
+from aura.ai_service import ContextScope
 from aura.app import AuraApp
 from aura.bookmarks import Bookmark
 from aura.config import AIConfig, AppConfig, EmbeddingConfig, UIConfig
@@ -740,8 +741,12 @@ class TestAuraAppIntegration:
 
                     assert app.config.ai.provider == "ollama"
                     assert app.config.ai.model == "qwen2.5"
-                    assert app._ai_service._config.resolved_model == "ollama/qwen2.5"
-                    assert (isolated_aura_env / "aura.toml").exists()
+                    assert app.config.embedding.provider == "ollama"
+                    assert app.config.embedding.model == "nomic-embed-text"
+                    assert app._ai_service.model_name == "ollama/qwen2.5"
+                    saved_toml = isolated_aura_env / "aura.toml"
+                    assert saved_toml.exists()
+                    assert AppConfig.load(saved_toml).embedding.provider == "ollama"
 
                     # Subsequent /model opens switcher without first-run wizard hint
                     sidebar = app.query_one(AISidebar)
@@ -902,5 +907,74 @@ class TestAuraAppIntegration:
                     await pilot.pause()
                     assert app.theme == "nord"
                     assert app.config.ui.theme == "nord"
+
+        asyncio.run(_run())
+
+    def test_invalid_theme_sidebar_keymap_prestream_error_and_clear_reset(
+        self, isolated_aura_env: Path
+    ):
+        pdf_path = _create_sample_pdf(isolated_aura_env / "audit.pdf", pages=2)
+        config = AppConfig(
+            ai=AIConfig(provider="openai", model="gpt-4o-mini", api_key="sk-test"),
+            embedding=EmbeddingConfig(dimension=3),
+            ui=UIConfig(
+                theme="custom",
+                colors={"primary": "not-a-valid-color"},
+                keybindings={"ai_cycle_scope": "f2"},
+            ),
+        )
+
+        async def _run():
+            with patch(
+                "aura.rag.RAGService.get_index_status",
+                return_value=SimpleNamespace(
+                    exists=True, ready=True, stale=False, chunk_count=2
+                ),
+            ), patch.object(
+                PDFEngine,
+                "render_page_image",
+                side_effect=RuntimeError("render boom"),
+            ):
+                app = AuraApp(file_path=pdf_path, config=config)
+                async with app.run_test() as pilot:
+                    if app._open_worker:
+                        await app._open_worker.wait()
+                    await pilot.pause()
+
+                    # Startup stays alive on invalid [ui.colors]
+                    assert app.is_running is True
+
+                    # Remapped AISidebar binding f2 cycles scope
+                    await pilot.press("a")
+                    await pilot.pause()
+                    sidebar = app.query_one(AISidebar)
+                    assert sidebar.context_scope == ContextScope.BOOK
+                    await pilot.press("f2")
+                    await pilot.pause()
+                    assert sidebar.context_scope == ContextScope.CHAPTER
+
+                    # Pre-stream exception inside _run_ai_query surfaces an error bubble
+                    ai_input = sidebar.query_one("#ai-input", ChatInput)
+                    ai_input.value = "/vision inspect chart"
+                    sidebar._handle_input_submit()
+                    await asyncio.sleep(0.05)
+                    await pilot.pause()
+                    err_bubbles = [
+                        b for b in sidebar.query(".error-msg")
+                    ]
+                    assert len(err_bubbles) == 1
+
+                    # __clear__ resets session stats and status line compressed flag
+                    app._ai_service._session_usage.total_tokens = 250
+                    app._ai_service._rounds_since_compress = 4
+                    assert app._session_mgr.active_session is not None
+                    app._session_mgr.active_session.compressed_summary = "Old summary"
+                    sidebar.action_clear_chat()
+                    await pilot.pause()
+                    assert app._ai_service.session_usage.total_tokens == 0
+                    assert app._ai_service._rounds_since_compress == 0
+                    assert "compressed" not in str(
+                        sidebar.query_one("#status-line", Label).content
+                    )
 
         asyncio.run(_run())
