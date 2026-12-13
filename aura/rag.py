@@ -195,10 +195,15 @@ class RAGService:
             return []
 
         k = top_k or self._config.top_k
-        query_emb = await self._embedder.embed_query(query)
-        results: list[SearchResult] = await asyncio.to_thread(
-            store.search, query_emb, k
-        )
+        results: list[SearchResult]
+        try:
+            query_emb = await self._embedder.embed_query(query)
+        except Exception:
+            results = await asyncio.to_thread(store.search_fts, query, k)
+        else:
+            results = await asyncio.to_thread(
+                store.search_hybrid, query, query_emb, k
+            )
         return [
             RetrievedChunk(
                 text=r.text,

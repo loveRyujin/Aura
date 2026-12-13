@@ -236,3 +236,26 @@ class TestRAGService:
             assert after_unlink_status.exists is True
             assert after_unlink_status.ready is True
             assert after_unlink_status.stale is False
+
+    def test_retrieve_falls_back_to_fts_when_embedder_fails(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            book_path = Path(tmpdir) / "book.pdf"
+            book_path.write_text("test")
+
+            rag = RAGService(EmbeddingConfig(dimension=3))
+            rag._embedder = FakeEmbedder(3)
+            rag._db_path = lambda _: Path(tmpdir) / "index.db"
+            engine = FakeEngine(book_path)
+
+            asyncio.run(rag.build_index(engine, str(book_path)))
+
+            class _FailingEmbedder(FakeEmbedder):
+                async def embed_query(self, text: str) -> list[float]:
+                    raise RuntimeError("embedding service offline")
+
+            rag._embedder = _FailingEmbedder(3)
+            hits = asyncio.run(rag.retrieve("Paragraph one", str(book_path)))
+            rag.close()
+
+            assert len(hits) >= 1
+            assert "Paragraph one" in hits[0].text

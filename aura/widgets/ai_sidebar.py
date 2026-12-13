@@ -6,14 +6,24 @@ import re
 
 from rich.markup import escape as escape_markup
 from textual.app import ComposeResult
-from textual.containers import VerticalScroll
-from textual.events import MouseDown, MouseMove, MouseUp
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.events import Key, MouseDown, MouseMove, MouseUp
 from textual.message import Message
 from textual.timer import Timer
 from textual.widget import Widget
-from textual.widgets import Input, Label, Markdown, Static
+from textual.widgets import Label, Markdown, Static, TextArea
 
-from aura.ai_service import SLASH_COMMANDS, expand_slash_command
+from aura.ai_service import (
+    SLASH_COMMANDS,
+    ContextScope,
+    TokenUsage,
+    expand_slash_command,
+    extract_cited_pages,
+    linkify_citations,
+    parse_citation_href,
+    parse_slash_command,
+)
+from aura.rag import RetrievedChunk
 from aura.session import ChatSession
 
 MIN_WIDTH = 30
@@ -52,6 +62,14 @@ class ChatBubble(Static):
     """
 
 
+class CitationSelected(Message):
+    """Internal message posted when any citation chip, source, or link is clicked."""
+
+    def __init__(self, page: int) -> None:
+        super().__init__()
+        self.page = page
+
+
 class AiMarkdownBubble(Markdown):
     """Rendered markdown bubble for finalized AI responses."""
 
@@ -64,6 +82,263 @@ class AiMarkdownBubble(Markdown):
         border-left: thick $success;
     }
     """
+
+    def on_markdown_link_clicked(self, event: Markdown.LinkClicked) -> None:
+        page = parse_citation_href(event.href)
+        if page is not None:
+            event.stop()
+            self.post_message(CitationSelected(page))
+
+
+class CitationChip(Static):
+    """Clickable inline citation badge (e.g. [p.12])."""
+
+    DEFAULT_CSS = """
+    CitationChip {
+        width: auto;
+        height: 1;
+        padding: 0 1;
+        margin-right: 1;
+        background: $primary-darken-2;
+        color: $accent;
+    }
+    CitationChip:hover {
+        background: $primary;
+        text-style: bold;
+    }
+    """
+
+    def __init__(self, page: int) -> None:
+        super().__init__()
+        self._page = page
+
+    def render(self) -> str:
+        return f"\\[p.{self._page + 1}]"
+
+    def on_click(self) -> None:
+        self.post_message(CitationSelected(self._page))
+
+
+class _SourcesToggle(Static):
+    """Toggle button to expand/collapse retrieved source snippets."""
+
+    DEFAULT_CSS = """
+    _SourcesToggle {
+        width: auto;
+        height: 1;
+        padding: 0 1;
+        color: $text-muted;
+    }
+    _SourcesToggle:hover {
+        color: $accent;
+        text-style: bold;
+    }
+    """
+
+    class Toggled(Message):
+        """Posted when the user toggles the source preview list."""
+
+    def __init__(self, count: int) -> None:
+        super().__init__()
+        self._count = count
+        self._expanded = False
+
+    def set_expanded(self, expanded: bool) -> None:
+        self._expanded = expanded
+        self.refresh()
+
+    def render(self) -> str:
+        arrow = "▾" if self._expanded else "▸"
+        return f"Sources ({self._count}) {arrow}"
+
+    def on_click(self) -> None:
+        self.post_message(self.Toggled())
+
+
+class SourcePreviewItem(Static):
+    """Clickable preview row for a retrieved RAG chunk."""
+
+    DEFAULT_CSS = """
+    SourcePreviewItem {
+        width: 100%;
+        height: auto;
+        padding: 0 1;
+        color: $text-muted;
+    }
+    SourcePreviewItem:hover {
+        background: $primary-darken-2;
+        color: $text;
+    }
+    """
+
+    def __init__(self, chunk: RetrievedChunk) -> None:
+        super().__init__()
+        self._chunk = chunk
+
+    def render(self) -> str:
+        snippet = " ".join(self._chunk.text.split())
+        if len(snippet) > 90:
+            snippet = snippet[:87] + "..."
+        sec = f" · {_escape_markup(self._chunk.section[:20])}" if self._chunk.section else ""
+        return f"[b]p.{self._chunk.page_num + 1}[/b]{sec}: {_escape_markup(snippet)}"
+
+    def on_click(self) -> None:
+        self.post_message(CitationSelected(self._chunk.page_num))
+
+
+class CitationBar(Widget):
+    """Citation badges and collapsible source-snippet previews below an AI reply."""
+
+    DEFAULT_CSS = """
+    CitationBar {
+        width: 100%;
+        height: auto;
+        margin: 0 0 1 0;
+        padding: 0 2;
+    }
+    CitationBar #citation-row {
+        width: 100%;
+        height: 1;
+        overflow-x: auto;
+    }
+    CitationBar #source-list {
+        width: 100%;
+        height: auto;
+        display: none;
+        padding: 0 1;
+        background: $surface-darken-1;
+        border-left: solid $accent;
+    }
+    """
+
+    def __init__(
+        self,
+        cited_pages: list[int],
+        sources: list[RetrievedChunk],
+    ) -> None:
+        super().__init__()
+        self._cited_pages = cited_pages
+        self._sources = sources
+        self._expanded = False
+
+    def compose(self) -> ComposeResult:
+        with Horizontal(id="citation-row"):
+            for page in self._cited_pages[:8]:
+                yield CitationChip(page)
+            if self._sources:
+                yield _SourcesToggle(len(self._sources))
+        with Vertical(id="source-list"):
+            for chunk in self._sources:
+                yield SourcePreviewItem(chunk)
+
+    def on__sources_toggle_toggled(self, event: _SourcesToggle.Toggled) -> None:
+        event.stop()
+        self._expanded = not self._expanded
+        self.query_one("#source-list", Vertical).display = self._expanded
+        try:
+            self.query_one(_SourcesToggle).set_expanded(self._expanded)
+        except Exception:
+            pass
+
+
+class _ToolbarButton(Static):
+    """Clickable compact button inside #ai-toolbar."""
+
+    class Pressed(Message):
+        def __init__(self, button_id: str | None) -> None:
+            super().__init__()
+            self.button_id = button_id
+
+    def on_click(self) -> None:
+        self.post_message(self.Pressed(self.id))
+
+
+class ChatInput(TextArea):
+    """Multi-line chat input with Enter-to-submit, newline shortcuts, and Up/Down history."""
+
+    class Submitted(Message):
+        def __init__(self, input_widget: ChatInput, value: str) -> None:
+            super().__init__()
+            self.input = input_widget
+            self.value = value
+
+    def __init__(
+        self,
+        text: str = "",
+        *,
+        placeholder: str = "",
+        id: str | None = None,
+    ) -> None:
+        super().__init__(
+            text,
+            soft_wrap=True,
+            show_line_numbers=False,
+            placeholder=placeholder,
+            id=id,
+        )
+        self._history: list[str] = []
+        self._history_idx: int | None = None
+        self._draft: str = ""
+
+    @property
+    def value(self) -> str:
+        return self.text
+
+    @value.setter
+    def value(self, val: str) -> None:
+        self.load_text(val)
+
+    def record_history(self, text: str) -> None:
+        stripped = text.strip()
+        if not stripped:
+            return
+        if not self._history or self._history[-1] != stripped:
+            self._history.append(stripped)
+        self._history_idx = None
+        self._draft = ""
+
+    async def _on_key(self, event: Key) -> None:
+        if self.disabled or self.read_only:
+            return
+        key = event.key
+        if key == "enter":
+            event.stop()
+            event.prevent_default()
+            self.post_message(self.Submitted(self, self.text))
+            return
+        if key in ("shift+enter", "ctrl+j", "alt+enter"):
+            event.stop()
+            event.prevent_default()
+            self.insert("\n")
+            return
+        if key == "up" and self.cursor_location[0] == 0 and self._history:
+            event.stop()
+            event.prevent_default()
+            if self._history_idx is None:
+                self._draft = self.text
+                self._history_idx = len(self._history) - 1
+            elif self._history_idx > 0:
+                self._history_idx -= 1
+            self.load_text(self._history[self._history_idx])
+            first_len = len(self.document.get_line(0))
+            self.move_cursor((0, first_len))
+            return
+        if (
+            key == "down"
+            and self.cursor_location[0] == self.document.line_count - 1
+            and self._history_idx is not None
+        ):
+            event.stop()
+            event.prevent_default()
+            if self._history_idx < len(self._history) - 1:
+                self._history_idx += 1
+                self.load_text(self._history[self._history_idx])
+            else:
+                self._history_idx = None
+                self.load_text(self._draft)
+            self.move_cursor(self.document.end)
+            return
+        await super()._on_key(event)
 
 
 # ── Quick-prompt suggestion chip ─────────────────────────────────
@@ -235,6 +510,27 @@ class AISidebar(Widget):
         color: $text;
     }
 
+    AISidebar #ai-toolbar {
+        height: 1;
+        padding: 0 1;
+        background: $surface-darken-1;
+        color: $text-muted;
+    }
+    AISidebar #scope-btn {
+        width: auto;
+        margin-right: 2;
+        color: $accent;
+    }
+    AISidebar #model-btn {
+        width: 1fr;
+        color: $text-muted;
+    }
+    AISidebar #scope-btn:hover,
+    AISidebar #model-btn:hover {
+        color: $text;
+        text-style: bold;
+    }
+
     AISidebar #session-list {
         height: auto;
         max-height: 8;
@@ -274,8 +570,11 @@ class AISidebar(Widget):
     }
     AISidebar #ai-input {
         dock: bottom;
-        height: 3;
+        height: auto;
+        min-height: 3;
+        max-height: 7;
         margin: 0 1 1 1;
+        border: tall $primary-darken-1;
     }
     """
 
@@ -304,6 +603,23 @@ class AISidebar(Widget):
     class DeleteSessionRequested(Message):
         """Ask the app to delete the current session."""
 
+    class CitationClicked(Message):
+        """Ask the app to jump to a 0-indexed cited page."""
+
+        def __init__(self, page: int) -> None:
+            super().__init__()
+            self.page = page
+
+    class ContextScopeChanged(Message):
+        """Notify the app that the AI context scope changed."""
+
+        def __init__(self, scope: ContextScope) -> None:
+            super().__init__()
+            self.scope = scope
+
+    class ModelSwitchRequested(Message):
+        """Ask the app to open the model switcher modal."""
+
     # ── Init ─────────────────────────────────────────────────────
 
     def __init__(self) -> None:
@@ -316,11 +632,26 @@ class AISidebar(Widget):
         self._stream_flush_timer: Timer | None = None
         self._session_list_open = False
         self._model_name = "AI"
+        self._context_scope = ContextScope.BOOK
+        self._last_cited_pages: list[int] = []
+        self._citation_cycle_idx: int = -1
+        self._has_context_info = False
+        self._ctx_page = 0
+        self._ctx_section = ""
+        self._ctx_compressed = False
+        self._ctx_usage: TokenUsage | None = None
+
+    @property
+    def context_scope(self) -> ContextScope:
+        return self._context_scope
 
     def compose(self) -> ComposeResult:
         yield SidebarDragHandle()
         with Widget(id="sidebar-body"):
             yield Label("Session ▾  [Ctrl+N] new", id="session-bar")
+            with Horizontal(id="ai-toolbar"):
+                yield _ToolbarButton("Scope: Book [^S]", id="scope-btn")
+                yield _ToolbarButton("Model: AI [^T]", id="model-btn")
             with VerticalScroll(id="session-list"):
                 pass
             with VerticalScroll(id="chat-scroll"):
@@ -330,7 +661,10 @@ class AISidebar(Widget):
             yield Label("", id="slash-hint")
             yield Label("", id="rag-status")
             yield Label("", id="status-line")
-            yield Input(id="ai-input", placeholder="Ask about the book... (/ for commands)")
+            yield ChatInput(
+                id="ai-input",
+                placeholder="Ask about the book... (/ commands, Shift+Enter newline)",
+            )
 
     BINDINGS = [
         ("escape", "cancel_stream", "Cancel"),
@@ -338,6 +672,9 @@ class AISidebar(Widget):
         ("ctrl+n", "new_session", "New Session"),
         ("ctrl+r", "rename_session", "Rename Session"),
         ("ctrl+d", "delete_session", "Delete Session"),
+        ("ctrl+s", "cycle_scope", "Scope"),
+        ("ctrl+t", "switch_model", "Model"),
+        ("ctrl+g", "jump_citation", "Jump Cite"),
     ]
 
     # ── Resize ───────────────────────────────────────────────────
@@ -350,13 +687,13 @@ class AISidebar(Widget):
 
     # ── Input handling ───────────────────────────────────────────
 
-    def on_input_changed(self, event: Input.Changed) -> None:
+    def on_text_area_changed(self, event: TextArea.Changed) -> None:
         """Show slash-command hints when input starts with /."""
-        if event.input.id != "ai-input":
+        if event.text_area.id != "ai-input":
             return
         hint_label = self.query_one("#slash-hint", Label)
-        text = event.value.strip()
-        if text.startswith("/") and not self._streaming:
+        text = event.text_area.text.strip()
+        if text.startswith("/") and "\n" not in text and not self._streaming:
             typed_cmd = text.split()[0][1:] if text else ""
             lines: list[str] = []
             for name, cmd in SLASH_COMMANDS.items():
@@ -370,13 +707,22 @@ class AISidebar(Widget):
 
     def _handle_input_submit(self) -> None:
         """Handle Enter key to submit the input."""
-        input_widget = self.query_one("#ai-input", Input)
+        input_widget = self.query_one("#ai-input", ChatInput)
         text = input_widget.value.strip()
         if not text or self._streaming:
+            return
+        parsed = parse_slash_command(text)
+        if parsed and parsed.is_local:
+            input_widget.record_history(text)
+            input_widget.value = ""
+            self.query_one("#slash-hint", Label).display = False
+            if parsed.name == "model":
+                self.post_message(self.ModelSwitchRequested())
             return
         if not self._ready_for_questions:
             self.show_index_blocked_hint()
             return
+        input_widget.record_history(text)
         input_widget.value = ""
         self.query_one("#slash-hint", Label).display = False
 
@@ -385,9 +731,20 @@ class AISidebar(Widget):
 
         self.post_message(self.ChatMessageSent(final_text, raw_text=text))
 
-    def on_input_submitted(self, event: Input.Submitted) -> None:
+    def on_chat_input_submitted(self, event: ChatInput.Submitted) -> None:
         if event.input.id == "ai-input":
             self._handle_input_submit()
+
+    def on_citation_selected(self, event: CitationSelected) -> None:
+        event.stop()
+        self.post_message(self.CitationClicked(event.page))
+
+    def on__toolbar_button_pressed(self, event: _ToolbarButton.Pressed) -> None:
+        event.stop()
+        if event.button_id == "scope-btn":
+            self.action_cycle_scope()
+        elif event.button_id == "model-btn":
+            self.action_switch_model()
 
     # ── Quick prompts ────────────────────────────────────────────
 
@@ -491,7 +848,7 @@ class AISidebar(Widget):
         self._current_bubble.update(f"[bold green]{model}[/]\n{text}▍")
         self.query_one("#chat-scroll", VerticalScroll).scroll_end(animate=False)
 
-    def end_ai_response(self) -> None:
+    def end_ai_response(self, sources: list[RetrievedChunk] | None = None) -> None:
         self._streaming = False
         self._cancel_stream_flush_timer()
         text = "".join(self._ai_tokens)
@@ -499,11 +856,28 @@ class AISidebar(Widget):
         if self._current_bubble:
             self._current_bubble.remove()
             self._current_bubble = None
-        md_bubble = AiMarkdownBubble(text)
+        cited_pages = extract_cited_pages(text)
+        linked_text = linkify_citations(text)
+        md_bubble = AiMarkdownBubble(linked_text)
         scroll.mount(md_bubble)
+
+        source_list = list(sources) if sources else []
+        if cited_pages or source_list:
+            scroll.mount(CitationBar(cited_pages, source_list))
+
+        jump_targets = list(cited_pages)
+        if not jump_targets and source_list:
+            seen_src: set[int] = set()
+            for chunk in source_list:
+                if chunk.page_num not in seen_src:
+                    seen_src.add(chunk.page_num)
+                    jump_targets.append(chunk.page_num)
+        self._last_cited_pages = jump_targets
+        self._citation_cycle_idx = -1
+
         scroll.scroll_end(animate=False)
         self._ai_tokens.clear()
-        self.query_one("#status-line", Label).update("")
+        self._render_status_line()
 
     def end_ai_response_cancelled(self) -> None:
         """Finalize a partial response after cancellation."""
@@ -517,7 +891,7 @@ class AISidebar(Widget):
             )
         self._current_bubble = None
         self._ai_tokens.clear()
-        self.query_one("#status-line", Label).update("")
+        self._render_status_line()
 
     def show_error(self, error: str) -> None:
         self._streaming = False
@@ -532,7 +906,7 @@ class AISidebar(Widget):
         bubble.update(f"[bold red]Error[/]\n{_escape_markup(error)}")
         scroll.mount(bubble)
         scroll.scroll_end(animate=False)
-        self.query_one("#status-line", Label).update("")
+        self._render_status_line()
 
     def _show_empty_state(self) -> None:
         """Re-show the initial empty-state label and quick prompts."""
@@ -548,8 +922,11 @@ class AISidebar(Widget):
         scroll = self.query_one("#chat-scroll", VerticalScroll)
 
         for child in list(scroll.children):
-            if isinstance(child, (ChatBubble, AiMarkdownBubble)):
+            if isinstance(child, (ChatBubble, AiMarkdownBubble, CitationBar)):
                 child.remove()
+
+        self._last_cited_pages = []
+        self._citation_cycle_idx = -1
 
         if not session.messages:
             self._show_empty_state()
@@ -562,8 +939,12 @@ class AISidebar(Widget):
                 bubble.update(f"[bold cyan]You[/]\n{_escape_markup(msg.content)}")
                 scroll.mount(bubble)
             elif msg.role == "assistant":
-                md_bubble = AiMarkdownBubble(msg.content)
+                cited = extract_cited_pages(msg.content)
+                md_bubble = AiMarkdownBubble(linkify_citations(msg.content))
                 scroll.mount(md_bubble)
+                if cited:
+                    scroll.mount(CitationBar(cited, []))
+                    self._last_cited_pages = cited
         scroll.scroll_end(animate=False)
 
     # ── Actions ──────────────────────────────────────────────────
@@ -577,8 +958,10 @@ class AISidebar(Widget):
             return
         scroll = self.query_one("#chat-scroll", VerticalScroll)
         for child in list(scroll.children):
-            if isinstance(child, (ChatBubble, AiMarkdownBubble)):
+            if isinstance(child, (ChatBubble, AiMarkdownBubble, CitationBar)):
                 child.remove()
+        self._last_cited_pages = []
+        self._citation_cycle_idx = -1
         self._show_empty_state()
         self.post_message(self.ChatMessageSent("__clear__"))
 
@@ -595,6 +978,47 @@ class AISidebar(Widget):
             return
         self.post_message(self.DeleteSessionRequested())
 
+    def set_context_scope(self, scope: ContextScope) -> None:
+        self._context_scope = scope
+        try:
+            self.query_one("#scope-btn", _ToolbarButton).update(
+                f"Scope: {scope.label} [^S]"
+            )
+        except Exception:
+            pass
+        self._render_status_line()
+        self.post_message(self.ContextScopeChanged(scope))
+
+    def action_cycle_scope(self) -> None:
+        self.set_context_scope(self._context_scope.next())
+
+    def update_model_label(self, model_name: str) -> None:
+        self._model_name = model_name or "AI"
+        short = self._model_name
+        if len(short) > 16:
+            short = short[:14] + ".."
+        try:
+            self.query_one("#model-btn", _ToolbarButton).update(
+                f"Model: {_escape_markup(short)} [^T]"
+            )
+        except Exception:
+            pass
+
+    def action_switch_model(self) -> None:
+        if self._streaming:
+            return
+        self.post_message(self.ModelSwitchRequested())
+
+    def action_jump_citation(self) -> None:
+        if not self._last_cited_pages:
+            return
+        self._citation_cycle_idx = (self._citation_cycle_idx + 1) % len(
+            self._last_cited_pages
+        )
+        self.post_message(
+            self.CitationClicked(self._last_cited_pages[self._citation_cycle_idx])
+        )
+
     # ── Toggle ───────────────────────────────────────────────────
 
     def toggle(self) -> None:
@@ -604,7 +1028,7 @@ class AISidebar(Widget):
 
     def _focus_input(self) -> None:
         try:
-            self.query_one("#ai-input", Input).focus()
+            self.query_one("#ai-input", ChatInput).focus()
         except Exception:
             pass
 
@@ -620,7 +1044,7 @@ class AISidebar(Widget):
         label = self.query_one("#rag-status", Label)
         label.update(text)
         self._ready_for_questions = can_ask
-        input_widget = self.query_one("#ai-input", Input)
+        input_widget = self.query_one("#ai-input", ChatInput)
         input_widget.disabled = not can_ask
         if not can_ask:
             input_widget.placeholder = (
@@ -649,14 +1073,37 @@ class AISidebar(Widget):
 
     # ── Context indicator ────────────────────────────────────────
 
-    def update_context_info(
-        self, page: int, section: str, compressed: bool
-    ) -> None:
-        parts = [f"p.{page + 1}"]
-        if section:
-            parts.append(_escape_markup(section[:20]))
-        if compressed:
+    def _render_status_line(self) -> None:
+        if self._streaming:
+            return
+        try:
+            status_label = self.query_one("#status-line", Label)
+        except Exception:
+            return
+        usage_str = self._ctx_usage.format_compact() if self._ctx_usage else ""
+        if not self._has_context_info:
+            status_label.update(usage_str)
+            return
+        parts = [f"p.{self._ctx_page + 1}", self._context_scope.label]
+        if self._ctx_section:
+            parts.append(_escape_markup(self._ctx_section[:16]))
+        if self._ctx_compressed:
             parts.append("compressed")
-        self.query_one("#status-line", Label).update(
-            " | ".join(parts) if not self._streaming else ""
-        )
+        if usage_str:
+            parts.append(usage_str)
+        status_label.update(" | ".join(parts))
+
+    def update_context_info(
+        self,
+        page: int,
+        section: str,
+        compressed: bool,
+        token_usage: TokenUsage | None = None,
+    ) -> None:
+        self._has_context_info = True
+        self._ctx_page = page
+        self._ctx_section = section
+        self._ctx_compressed = compressed
+        if token_usage is not None:
+            self._ctx_usage = token_usage
+        self._render_status_line()

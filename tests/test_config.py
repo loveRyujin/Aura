@@ -229,3 +229,78 @@ model = "nomic-embed-text"
             assert config.embedding.model == "nomic-embed-text"
 
             os.unlink(f.name)
+
+
+class TestConfigEnvAndSave:
+    """Tests for env-var API key resolution, provider detection, and TOML save."""
+
+    def test_resolved_api_key_prefers_explicit_then_env_fallback(self, monkeypatch):
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-from-env")
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-env")
+        monkeypatch.setenv("GEMINI_API_KEY", "gem-env")
+
+        cfg_env = AIConfig(provider="openai", api_key="")
+        assert cfg_env.resolved_api_key == "sk-from-env"
+
+        cfg_explicit = AIConfig(provider="openai", api_key="sk-explicit")
+        assert cfg_explicit.resolved_api_key == "sk-explicit"
+
+        emb_env = EmbeddingConfig(provider="openai", api_key="")
+        assert emb_env.resolved_api_key == "sk-from-env"
+
+        ant = AIConfig(provider="anthropic")
+        assert ant.resolved_api_key == "sk-ant-env"
+
+        gem = AIConfig(provider="gemini", model="gemini-2.5-flash")
+        assert gem.resolved_api_key == "gem-env"
+        assert gem.resolved_model == "gemini/gemini-2.5-flash"
+
+    def test_detect_and_apply_env_provider_fallback(self, monkeypatch):
+        for var in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY"):
+            monkeypatch.delenv(var, raising=False)
+
+        cfg = AppConfig()
+        assert cfg.is_ai_configured() is False
+        assert AppConfig.detect_env_provider() is None
+        assert cfg.apply_env_provider_fallback() is False
+
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test")
+        assert AppConfig.detect_env_provider() == ("anthropic", "ANTHROPIC_API_KEY")
+        assert cfg.apply_env_provider_fallback() is True
+        assert cfg.ai.provider == "anthropic"
+        assert cfg.ai.model == "claude-3-haiku-20240307"
+        assert cfg.is_ai_configured() is True
+
+    def test_save_and_reload_round_trip(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            target = Path(tmpdir) / "nested" / "aura.toml"
+            cfg = AppConfig(
+                ai=AIConfig(
+                    provider="anthropic",
+                    model="claude-3-5-sonnet",
+                    api_key='sk-"quoted"\\test',
+                    api_base="https://proxy.example/v1",
+                    temperature=0.25,
+                    max_tokens=4096,
+                ),
+                embedding=EmbeddingConfig(
+                    provider="ollama",
+                    model="nomic-embed-text",
+                    dimension=768,
+                    top_k=8,
+                ),
+            )
+            saved = cfg.save(target)
+            assert saved.exists()
+
+            reloaded = AppConfig.load(saved)
+            assert reloaded.ai.provider == "anthropic"
+            assert reloaded.ai.model == "claude-3-5-sonnet"
+            assert reloaded.ai.api_key == 'sk-"quoted"\\test'
+            assert reloaded.ai.api_base == "https://proxy.example/v1"
+            assert reloaded.ai.temperature == 0.25
+            assert reloaded.ai.max_tokens == 4096
+            assert reloaded.embedding.provider == "ollama"
+            assert reloaded.embedding.model == "nomic-embed-text"
+            assert reloaded.embedding.dimension == 768
+            assert reloaded.embedding.top_k == 8

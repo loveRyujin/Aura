@@ -1,6 +1,6 @@
 # Aura 开发路线与 TODO 清单
 
-> 当前状态：`v0.1.0 Alpha`（Phase 1 已完成并合并至 `main`，Ruff 0 报错，145 项测试全绿）
+> 当前状态：`v0.1.0 Alpha`（Phase 1 / Phase 2 / Phase 3 已完成并合并至 `main`，Ruff 0 报错）
 > 版本号原则：遵循语义化版本——Bug 修复、性能优化与小幅体验增强走修订号（如 `0.1.1`、`0.1.2`），较大功能里程碑或结构变更再升次版本号（如 `0.2.0`）。
 
 ---
@@ -28,14 +28,14 @@
 
 ## Phase 3：AI 阅读能力质变（核心差异化）
 
-- [ ] **RAG 引用溯源一键跳转（Citation Jump）**：引导模型在回答中附带 `[p.42]` 页码标记，在 `AISidebar` 中支持点击或快捷键直达 `PDFViewer` 对应页并预览命中片段（`aura/ai_service.py`、`aura/widgets/ai_sidebar.py`）
-- [ ] **混合检索（FTS5 + `sqlite-vec`）**：引入 SQLite 原生 FTS5 全文检索并与向量检索结果做 RRF 融合排序，提升代码标识符、公式和专有名词召回率（`aura/vector_store.py`、`aura/rag.py`）
-- [ ] **多模态视觉问答（`/vision`）**：复用 `PDFEngine.render_page_image()` 将当前页渲染图发送给支持 Vision 的模型，解决复杂公式、架构图、表格与扫描版 PDF 阅读痛点（`aura/ai_service.py`、`aura/app.py`）
-- [ ] **上下文作用域切换与配置体验优化**：
-  - 侧栏支持显式切换作用域（当前页 / 当前章节 / 全书 RAG）
-  - 自动读取 `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` 等环境变量兜底，提供无配置首次启动向导
-  - 支持运行时切换模型与显示 Token 消耗统计
-- [ ] **对话输入增强**：侧栏输入框支持 `↑` / `↓` 历史提问翻阅与多行输入（`aura/widgets/ai_sidebar.py`）
+- [x] **RAG 引用溯源一键跳转（Citation Jump）**：引导模型在回答中附带 `[p.42]` 页码标记，在 `AISidebar` 中支持点击链接/页码胶囊或 `Ctrl+G` 快捷键直达 `PDFViewer` 对应页并折叠预览命中片段（`aura/ai_service.py`、`aura/widgets/ai_sidebar.py`）
+- [x] **混合检索（FTS5 + `sqlite-vec`）**：引入 SQLite 原生 FTS5 全文检索并与向量检索结果做 RRF 融合排序，支持离线 FTS5 降级并自动补建历史索引，提升代码标识符、公式和专有名词召回率（`aura/vector_store.py`、`aura/rag.py`）
+- [x] **多模态视觉问答（`/vision`）**：复用 `PDFEngine.render_page_image()` 将当前页渲染图发送给支持 Vision 的模型，解决复杂公式、架构图、表格与扫描版 PDF 阅读痛点（`aura/ai_service.py`、`aura/app.py`）
+- [x] **上下文作用域切换与配置体验优化**：
+  - 侧栏支持 `Ctrl+S` / 工具栏点击显式切换作用域（全书 RAG / 当前章节 / 当前页）
+  - 自动读取 `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` / `GEMINI_API_KEY` 环境变量兜底，提供无配置首次启动向导
+  - 支持 `Ctrl+T` / `/model` 运行时切换模型、原子保存配置与显示 Token 消耗统计
+- [x] **对话输入增强**：侧栏 `ChatInput` 支持 `↑` / `↓` 历史提问翻阅（保留未发送草稿）与 `Shift+Enter` / `Ctrl+J` 多行输入（`aura/widgets/ai_sidebar.py`）
 
 ---
 

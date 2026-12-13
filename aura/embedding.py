@@ -36,8 +36,9 @@ class EmbeddingService:
             "model": self._config.resolved_model,
             "input": inputs,
         }
-        if self._config.api_key:
-            kwargs["api_key"] = self._config.api_key
+        api_key = self._config.resolved_api_key
+        if api_key:
+            kwargs["api_key"] = api_key
         api_base = self._config.resolved_api_base
         if api_base:
             kwargs["api_base"] = api_base

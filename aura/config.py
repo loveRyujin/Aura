@@ -2,21 +2,31 @@
 
 from __future__ import annotations
 
+import json
+import os
+import tempfile
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
 CONFIG_FILENAME = "aura.toml"
+USER_CONFIG_PATH = Path.home() / ".config" / "aura" / CONFIG_FILENAME
 DEFAULT_CONFIG_PATHS = [
     Path.cwd() / CONFIG_FILENAME,
-    Path.home() / ".config" / "aura" / CONFIG_FILENAME,
+    USER_CONFIG_PATH,
 ]
 
+ENV_API_KEY_MAP: dict[str, str] = {
+    "openai": "OPENAI_API_KEY",
+    "anthropic": "ANTHROPIC_API_KEY",
+    "gemini": "GEMINI_API_KEY",
+}
 
 PROVIDER_DEFAULTS: dict[str, dict[str, str]] = {
     "ollama": {"api_base": "http://localhost:11434", "model": "llama3"},
     "openai": {"api_base": "", "model": "gpt-4o-mini"},
     "anthropic": {"api_base": "", "model": "claude-3-haiku-20240307"},
+    "gemini": {"api_base": "", "model": "gemini/gemini-2.5-flash"},
 }
 
 EMBEDDING_PROVIDER_DEFAULTS: dict[str, dict[str, str]] = {
@@ -39,6 +49,8 @@ class AIConfig:
         """Return the LiteLLM model string with provider prefix when needed."""
         if self.provider == "ollama" and not self.model.startswith("ollama/"):
             return f"ollama/{self.model}"
+        if self.provider == "gemini" and not self.model.startswith("gemini/"):
+            return f"gemini/{self.model}"
         if self.provider == "anthropic" and not self.model.startswith("anthropic/"):
             return self.model
         return self.model
@@ -49,6 +61,14 @@ class AIConfig:
         if self.api_base:
             return self.api_base
         return PROVIDER_DEFAULTS.get(self.provider, {}).get("api_base", "")
+
+    @property
+    def resolved_api_key(self) -> str:
+        """Return explicit api_key or fall back to provider env var."""
+        if self.api_key:
+            return self.api_key
+        env_var = ENV_API_KEY_MAP.get(self.provider, "")
+        return os.environ.get(env_var, "").strip() if env_var else ""
 
 
 @dataclass
@@ -74,6 +94,14 @@ class EmbeddingConfig:
             return self.api_base
         return EMBEDDING_PROVIDER_DEFAULTS.get(self.provider, {}).get("api_base", "")
 
+    @property
+    def resolved_api_key(self) -> str:
+        """Return explicit api_key or fall back to provider env var."""
+        if self.api_key:
+            return self.api_key
+        env_var = ENV_API_KEY_MAP.get(self.provider, "")
+        return os.environ.get(env_var, "").strip() if env_var else ""
+
 
 @dataclass
 class AppConfig:
@@ -81,14 +109,100 @@ class AppConfig:
     embedding: EmbeddingConfig = field(default_factory=EmbeddingConfig)
 
     @classmethod
-    def load(cls, path: Path | None = None) -> AppConfig:
-        if path and path.exists():
-            return cls._from_file(path)
-
+    def find_config_file(cls, path: Path | None = None) -> Path | None:
+        if path is not None:
+            return path if path.exists() else None
         for candidate in DEFAULT_CONFIG_PATHS:
             if candidate.exists():
-                return cls._from_file(candidate)
+                return candidate
+        return None
 
+    @classmethod
+    def has_config_file(cls) -> bool:
+        return cls.find_config_file() is not None
+
+    @classmethod
+    def detect_env_provider(cls) -> tuple[str, str] | None:
+        """Return (provider, env_var) for the first non-empty provider key env var."""
+        for provider, env_var in ENV_API_KEY_MAP.items():
+            if os.environ.get(env_var, "").strip():
+                return (provider, env_var)
+        return None
+
+    def is_ai_configured(self) -> bool:
+        """Return True when the active AI provider is ready to make calls."""
+        if self.ai.provider == "ollama":
+            return True
+        return bool(self.ai.resolved_api_key or self.ai.api_base)
+
+    def apply_env_provider_fallback(self) -> bool:
+        """Switch to an available env-var provider if current AI config lacks credentials."""
+        if self.is_ai_configured():
+            return False
+        detected = self.detect_env_provider()
+        if not detected:
+            return False
+        provider, _ = detected
+        defaults = PROVIDER_DEFAULTS.get(provider, {})
+        self.ai.provider = provider
+        if defaults.get("model"):
+            self.ai.model = defaults["model"]
+        return True
+
+    def to_toml(self) -> str:
+        lines = [
+            "[ai]",
+            f"provider = {json.dumps(self.ai.provider)}",
+            f"model = {json.dumps(self.ai.model)}",
+            f"api_key = {json.dumps(self.ai.api_key)}",
+            f"api_base = {json.dumps(self.ai.api_base)}",
+            f"temperature = {self.ai.temperature}",
+            f"max_tokens = {self.ai.max_tokens}",
+            "",
+            "[embedding]",
+            f"provider = {json.dumps(self.embedding.provider)}",
+            f"model = {json.dumps(self.embedding.model)}",
+            f"api_key = {json.dumps(self.embedding.api_key)}",
+            f"api_base = {json.dumps(self.embedding.api_base)}",
+            f"dimension = {self.embedding.dimension}",
+            f"chunk_size = {self.embedding.chunk_size}",
+            f"chunk_overlap = {self.embedding.chunk_overlap}",
+            f"top_k = {self.embedding.top_k}",
+            "",
+        ]
+        return "\n".join(lines)
+
+    def save(self, path: Path | None = None) -> Path:
+        """Persist configuration atomically to TOML."""
+        target = Path(
+            os.path.abspath(os.path.expanduser(str(path or USER_CONFIG_PATH)))
+        )
+        target.parent.mkdir(parents=True, exist_ok=True)
+        content = self.to_toml()
+        fd, tmp_path = tempfile.mkstemp(
+            dir=target.parent,
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(content)
+            os.replace(tmp_path, target)
+            try:
+                os.chmod(target, 0o600)
+            except OSError:
+                pass
+        except Exception:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+            raise
+        return target
+
+    @classmethod
+    def load(cls, path: Path | None = None) -> AppConfig:
+        found = cls.find_config_file(path)
+        if found is not None:
+            return cls._from_file(found)
         return cls()
 
     @classmethod

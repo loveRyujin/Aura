@@ -13,14 +13,19 @@ from rich.markup import escape as escape_markup
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.timer import Timer
-from textual.widgets import Footer, Header, Input, ListView, Tree
+from textual.widgets import Footer, Header, Input, ListView, TextArea, Tree
 from textual.worker import Worker
 
-from aura.ai_service import AIService, parse_slash_command
+from aura.ai_service import (
+    AIService,
+    ContextScope,
+    encode_pil_image_data_url,
+    parse_slash_command,
+)
 from aura.bookmarks import BookmarkManager
 from aura.config import AppConfig
 from aura.pdf_engine import PDFEngine
-from aura.rag import RAGService
+from aura.rag import RAGService, RetrievedChunk
 from aura.recent_files import RecentFileManager
 from aura.session import SessionManager
 from aura.widgets.ai_sidebar import AISidebar
@@ -31,6 +36,8 @@ from aura.widgets.modals import (
     ConfirmDeleteScreen,
     EditBookmarkScreen,
     GoToPageScreen,
+    ModelConfigResult,
+    ModelConfigScreen,
     RenameSessionScreen,
 )
 from aura.widgets.pdf_viewer import PDFViewer, ViewMode
@@ -91,7 +98,11 @@ class AuraApp(App):
     def __init__(self, file_path: Path | None = None, config: AppConfig | None = None):
         super().__init__()
         self.file_path = _normalize_path(file_path) if file_path else None
+        self._explicit_config = config is not None
         self.config = config or AppConfig.load()
+        if not self._explicit_config and not AppConfig.has_config_file():
+            self.config.apply_env_provider_fallback()
+        self._setup_wizard_shown = False
         self._ai_service = AIService(self.config.ai)
         self._bookmarks = BookmarkManager()
         self._rag_service = RAGService(self.config.embedding)
@@ -123,7 +134,9 @@ class AuraApp(App):
 
     def on_mount(self) -> None:
         self.query_one(TOCPanel).add_class("hidden")
-        self.query_one(AISidebar).add_class("hidden")
+        sidebar = self.query_one(AISidebar)
+        sidebar.add_class("hidden")
+        sidebar.update_model_label(self.config.ai.resolved_model)
         self.query_one("#pdf-scroll").focus()
 
         if self.file_path and self.file_path.exists():
@@ -254,6 +267,7 @@ class AuraApp(App):
             page=start_page,
             section=engine.get_section_for_page(start_page),
             compressed=bool(session.compressed_summary),
+            token_usage=self._ai_service.session_usage,
         )
         self._update_ai_location()
 
@@ -328,6 +342,7 @@ class AuraApp(App):
                 page=event.page,
                 section=viewer.engine.get_section_for_page(event.page),
                 compressed=bool(session and session.compressed_summary),
+                token_usage=self._ai_service.session_usage,
             )
 
     def on_tocpanel_entry_selected(self, event: TOCPanel.EntrySelected) -> None:
@@ -403,23 +418,47 @@ class AuraApp(App):
         )
 
     async def _run_ai_query(self, text: str, raw_text: str = "") -> None:
-        """Resolve page/RAG context, then stream the AI response."""
+        """Resolve scope/RAG/vision context, then stream the AI response."""
         rag_context = ""
         page_context = ""
+        page_context_label = ""
+        image_data_url = ""
+        retrieved_chunks: list[RetrievedChunk] = []
+        sidebar = self.query_one(AISidebar)
+        scope = sidebar.context_scope
+
         viewer = self.query_one(PDFViewer)
         if viewer.engine:
             engine = viewer.engine
             book_path = str(engine.path)
             current_page = viewer.current_page
             cmd = parse_slash_command(raw_text)
-            if cmd and cmd.needs_page_context:
+            if cmd and cmd.needs_vision:
+                img = await asyncio.to_thread(
+                    engine.render_page_image, current_page, 1200
+                )
+                image_data_url = await asyncio.to_thread(
+                    encode_pil_image_data_url, img
+                )
+            elif scope == ContextScope.CHAPTER:
+                start, end = engine.get_section_page_range(
+                    current_page, max_pages=10
+                )
+                page_context = await asyncio.to_thread(
+                    engine.get_page_range_text, start, end
+                )
+                if page_context:
+                    page_context_label = (
+                        f"Current chapter content (p.{start + 1}-p.{end})"
+                    )
+            elif (cmd and cmd.needs_page_context) or scope == ContextScope.PAGE:
                 page_context = await asyncio.to_thread(
                     engine.get_page_markdown, current_page
                 )
             elif await self._rag_service.has_index_async(book_path):
                 try:
-                    chunks = await self._rag_service.retrieve(text, book_path)
-                    rag_context = RAGService.format_context(chunks)
+                    retrieved_chunks = await self._rag_service.retrieve(text, book_path)
+                    rag_context = RAGService.format_context(retrieved_chunks)
                 except Exception:
                     page_context = await asyncio.to_thread(
                         engine.get_page_markdown, current_page
@@ -429,12 +468,23 @@ class AuraApp(App):
                     engine.get_page_markdown, current_page
                 )
 
-        stream = self._ai_service.stream_response(
-            text, rag_context=rag_context, page_context=page_context
-        )
-        await self._consume_stream(stream)
+        stream_kwargs: dict[str, str] = {}
+        if image_data_url:
+            stream_kwargs["image_data_url"] = image_data_url
+        if page_context_label:
+            stream_kwargs["page_context_label"] = page_context_label
 
-    async def _consume_stream(self, stream) -> None:
+        stream = self._ai_service.stream_response(
+            text,
+            rag_context=rag_context,
+            page_context=page_context,
+            **stream_kwargs,
+        )
+        await self._consume_stream(stream, sources=retrieved_chunks)
+
+    async def _consume_stream(
+        self, stream, *, sources: list[RetrievedChunk] | None = None
+    ) -> None:
         sidebar = self.query_one(AISidebar)
         model_name = self._ai_service._config.resolved_model
         sidebar.begin_ai_response(model_name)
@@ -444,11 +494,20 @@ class AuraApp(App):
         except Exception as exc:
             sidebar.show_error(str(exc))
         else:
-            sidebar.end_ai_response()
+            sidebar.end_ai_response(sources=sources)
 
         session = self._session_mgr.active_session
         if session:
             self._session_mgr.save_session(session)
+
+        viewer = self.query_one(PDFViewer)
+        if viewer.engine:
+            sidebar.update_context_info(
+                page=viewer.current_page,
+                section=viewer.engine.get_section_for_page(viewer.current_page),
+                compressed=bool(session and session.compressed_summary),
+                token_usage=self._ai_service.session_usage,
+            )
 
         self.run_worker(
             partial(self._maybe_compress_session),
@@ -468,7 +527,52 @@ class AuraApp(App):
                     page=viewer.current_page,
                     section=section,
                     compressed=bool(session.compressed_summary),
+                    token_usage=self._ai_service.session_usage,
                 )
+
+    def on_aisidebar_citation_clicked(
+        self, event: AISidebar.CitationClicked
+    ) -> None:
+        viewer = self.query_one(PDFViewer)
+        if not viewer.engine:
+            return
+        if 0 <= event.page < viewer.engine.page_count:
+            viewer.go_to_page(event.page, record_history=True)
+        else:
+            self.notify(
+                f"Cited page p.{event.page + 1} is out of range.",
+                severity="warning",
+            )
+
+    def on_aisidebar_model_switch_requested(
+        self, event: AISidebar.ModelSwitchRequested
+    ) -> None:
+        self.push_screen(
+            ModelConfigScreen(self.config.ai, is_first_run=False),
+            callback=self._on_model_configured,
+        )
+
+    def _on_model_configured(self, result: ModelConfigResult | None) -> None:
+        if not result:
+            return
+        self.config.ai.provider = result.provider
+        self.config.ai.model = result.model
+        self.config.ai.api_key = result.api_key
+        self.config.ai.api_base = result.api_base
+        self._ai_service.update_config(self.config.ai)
+        self.query_one(AISidebar).update_model_label(self.config.ai.resolved_model)
+        if result.save_to_file:
+            saved_path = self.config.save()
+            self.notify(
+                f"Model switched to {self.config.ai.resolved_model} "
+                f"(saved to {saved_path.name}).",
+                severity="information",
+            )
+        else:
+            self.notify(
+                f"Model switched to {self.config.ai.resolved_model}.",
+                severity="information",
+            )
 
     # ── Cancel ───────────────────────────────────────────────────
 
@@ -593,6 +697,14 @@ class AuraApp(App):
         sidebar = self.query_one(AISidebar)
         sidebar.update_session_bar(session)
         sidebar.rebuild_chat(session)
+        viewer = self.query_one(PDFViewer)
+        if viewer.engine:
+            sidebar.update_context_info(
+                page=viewer.current_page,
+                section=viewer.engine.get_section_for_page(viewer.current_page),
+                compressed=bool(session.compressed_summary),
+                token_usage=self._ai_service.session_usage,
+            )
         self._refresh_session_list()
 
     def _next_session_after_delete(
@@ -608,7 +720,7 @@ class AuraApp(App):
 
     def _reader_action_blocked(self) -> bool:
         focused = self.focused
-        if isinstance(focused, (Input, ListView)):
+        if isinstance(focused, (Input, TextArea, ListView)):
             return True
         if isinstance(focused, Tree):
             try:
@@ -827,12 +939,12 @@ class AuraApp(App):
         self.query_one(PDFViewer).scroll_half_page(-1)
 
     def action_jump_back(self) -> None:
-        if isinstance(self.focused, Input):
+        if isinstance(self.focused, (Input, TextArea)):
             return
         self.query_one(PDFViewer).jump_back()
 
     def action_jump_forward(self) -> None:
-        if isinstance(self.focused, Input):
+        if isinstance(self.focused, (Input, TextArea)):
             return
         self.query_one(PDFViewer).jump_forward()
 
@@ -985,6 +1097,17 @@ class AuraApp(App):
             self.query_one("#pdf-scroll").focus()
         else:
             self._refresh_session_list()
+            if (
+                not self._explicit_config
+                and not self._setup_wizard_shown
+                and not AppConfig.has_config_file()
+                and not self.config.is_ai_configured()
+            ):
+                self._setup_wizard_shown = True
+                self.push_screen(
+                    ModelConfigScreen(self.config.ai, is_first_run=True),
+                    callback=self._on_model_configured,
+                )
 
     def action_toggle_view(self) -> None:
         self.query_one(PDFViewer).toggle_view_mode()

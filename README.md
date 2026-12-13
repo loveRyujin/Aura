@@ -13,8 +13,8 @@ A modern terminal-based PDF reader built with [Textual](https://textual.textuali
 - **Smooth Navigation** - Vim scrolling (`j`/`k`/`Ctrl+d`/`Ctrl+u`/`gg`/`G`), jump history (`Ctrl+o`/`Ctrl+i`), and adjacent-page prefetch
 - **Table of Contents** - Collapsible, resizable TOC panel extracted from document outline
 - **Full-Text Search** - Case-sensitive and regex search with `/`, in-page highlighting, and `n`/`N` match navigation
-- **AI Assistant** - Keyboard-driven chat sidebar with whole-book semantic retrieval
-- **Session Management** - Create, rename, delete, and switch between per-book chat sessions
+- **AI Assistant** - Hybrid RAG (SQLite FTS5 + `sqlite-vec` with RRF), clickable `[p.N]` citation jumps with collapsible source previews, explicit scope switcher (Book / Chapter / Page), multimodal `/vision` Q&A, multi-line input, and prompt history
+- **Session Management & Configuration** - Per-book chat sessions, runtime model switcher (`/model` / `Ctrl+T`), first-run setup wizard, environment API key fallback, and live token usage counter
 - **Multi-LLM Support** - OpenAI, Anthropic, Ollama, and 100+ providers via LiteLLM
 - **File Browser** - Open any PDF with the built-in file dialog
 - **Recent Files** - Reopen recently viewed PDFs and keep reading progress
@@ -95,6 +95,11 @@ uv build
 | `Ctrl+N`         | New chat session                              |
 | `Ctrl+R`         | Rename current session                        |
 | `Ctrl+D`         | Delete current session (when AI focused)      |
+| `Ctrl+S`         | Cycle AI context scope (Book / Chapter / Page)|
+| `Ctrl+T`         | Switch AI provider / model                    |
+| `Ctrl+G`         | Jump to cited page from latest AI reply       |
+| `Shift+Enter` / `Ctrl+J` | Insert newline in AI chat input       |
+| `↑` / `↓`        | Browse prompt history in AI chat input        |
 | `v`              | Toggle view mode (text / image)               |
 | `c`              | Toggle scroll mode (page / scroll)            |
 | `+` / `=` / `-`  | Zoom in / out (image mode)                    |
@@ -160,15 +165,27 @@ model = "claude-3-haiku-20240307"
 api_key = "sk-ant-..."
 ```
 
-The `provider` field controls how the model string is resolved. For Ollama, `api_base` defaults to `http://localhost:11434` and the `ollama/` prefix is auto-added. See `config.example.toml` for all options.
+The `provider` field controls how the model string is resolved. For Ollama, `api_base` defaults to `http://localhost:11434` and the `ollama/` prefix is auto-added (`gemini/` is auto-added for Gemini). If no `aura.toml` is present, Aura also detects `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, and `GEMINI_API_KEY` environment variables automatically, or launches a first-run Setup Wizard when opening the AI sidebar. Press `Ctrl+T` (or type `/model`) at any time to switch models or save settings to `~/.config/aura/aura.toml`.
+
+See `config.example.toml` for all options.
 
 Aura uses [LiteLLM](https://docs.litellm.ai/) under the hood, supporting 100+ LLM providers.
 
+### AI Slash Commands
+
+- `/summary` — Summarize the current page (or current chapter in Chapter scope)
+- `/keypoints` — Extract key bullet points
+- `/translate [lang]` — Translate content (default: Chinese ↔ English)
+- `/explain <concept>` — Explain a concept in document context
+- `/quiz` — Generate 3–5 quiz questions with answers
+- `/vision [question]` — Analyze the rendered image of the current page (formulas, diagrams, scans)
+- `/model` — Switch AI provider / model at runtime
+
 ## RAG Indexing
 
-Aura automatically builds a local retrieval index the first time you open a PDF. While indexing is running, AI questions are disabled and the sidebar shows progress. Once complete, later opens of the same file reuse the local index automatically.
+Aura automatically builds a local hybrid retrieval index (SQLite FTS5 + `sqlite-vec` fused via Reciprocal Rank Fusion) the first time you open a document. While indexing is running, AI questions are disabled and the sidebar shows progress. Once complete, later opens of the same file reuse the local index automatically.
 
-If the PDF file changes, Aura detects the change and rebuilds the index before allowing new questions. If RAG indexing fails, Aura falls back gracefully to current-page Q&A so you can still ask questions about the page you are reading.
+If the document changes, Aura detects the change and rebuilds the index before allowing new questions. If RAG indexing fails (or when querying offline), Aura falls back cleanly to FTS5 keyword matches or current-page Q&A so you can keep asking questions.
 
 In the bookmark list, `Enter` jumps to the selected bookmark, `e` edits its title, and `d` removes it.
 

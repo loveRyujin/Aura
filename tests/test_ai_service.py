@@ -6,24 +6,36 @@ import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from PIL import Image
 from textual.app import App, ComposeResult
 from textual.content import Content
-from textual.widgets import Input, Label
+from textual.widgets import Label
 
 from aura.ai_service import (
     SLASH_COMMANDS,
     AIService,
+    ContextScope,
     ParsedSlashCommand,
+    TokenUsage,
+    encode_pil_image_data_url,
     expand_slash_command,
+    extract_cited_pages,
+    linkify_citations,
+    parse_citation_href,
     parse_slash_command,
 )
 from aura.config import AIConfig
+from aura.rag import RetrievedChunk
 from aura.session import ChatMessage, ChatSession
 from aura.widgets.ai_sidebar import (
     AiMarkdownBubble,
     AISidebar,
     ChatBubble,
+    ChatInput,
+    CitationBar,
+    CitationChip,
     SessionItem,
+    SourcePreviewItem,
 )
 
 
@@ -33,12 +45,14 @@ def _fake_completion_result(text: str):
     )
 
 
-def _fake_stream_chunks(tokens: list[str]):
+def _fake_stream_chunks(tokens: list[str], usage=None):
     async def _gen():
         for tok in tokens:
             yield SimpleNamespace(
                 choices=[SimpleNamespace(delta=SimpleNamespace(content=tok))]
             )
+        if usage is not None:
+            yield SimpleNamespace(choices=[], usage=usage)
 
     return _gen()
 
@@ -66,16 +80,27 @@ class TestSlashCommands:
             "translate": True,
             "explain": False,
             "quiz": True,
+            "vision": False,
+            "model": False,
         }
         assert set(SLASH_COMMANDS.keys()) == set(expected_page_ctx.keys())
 
         for name, needs_ctx in expected_page_ctx.items():
-            raw = f"/{name} some arg" if name in ("translate", "explain") else f"/{name}"
+            raw = (
+                f"/{name} some arg"
+                if name in ("translate", "explain", "vision")
+                else f"/{name}"
+            )
             parsed = parse_slash_command(raw)
             assert isinstance(parsed, ParsedSlashCommand)
             assert parsed.name == name
             assert parsed.needs_page_context is needs_ctx
-            assert parsed.expanded_prompt != ""
+            assert parsed.needs_vision is (name == "vision")
+            assert parsed.is_local is (name == "model")
+            if parsed.is_local:
+                assert parsed.expanded_prompt == ""
+            else:
+                assert parsed.expanded_prompt != ""
             assert expand_slash_command(raw) == parsed.expanded_prompt
 
     def test_explain_substitutes_args(self):
@@ -383,6 +408,9 @@ class _SidebarTestApp(App):
     def __init__(self) -> None:
         super().__init__()
         self.sent_messages: list[AISidebar.ChatMessageSent] = []
+        self.cited_pages: list[int] = []
+        self.scope_changes: list[ContextScope] = []
+        self.model_switch_requests: int = 0
 
     def compose(self) -> ComposeResult:
         yield AISidebar()
@@ -391,6 +419,21 @@ class _SidebarTestApp(App):
         self, event: AISidebar.ChatMessageSent
     ) -> None:
         self.sent_messages.append(event)
+
+    def on_aisidebar_citation_clicked(
+        self, event: AISidebar.CitationClicked
+    ) -> None:
+        self.cited_pages.append(event.page)
+
+    def on_aisidebar_context_scope_changed(
+        self, event: AISidebar.ContextScopeChanged
+    ) -> None:
+        self.scope_changes.append(event.scope)
+
+    def on_aisidebar_model_switch_requested(
+        self, event: AISidebar.ModelSwitchRequested
+    ) -> None:
+        self.model_switch_requests += 1
 
 
 class TestAISidebar:
@@ -401,7 +444,7 @@ class TestAISidebar:
             app = _SidebarTestApp()
             async with app.run_test():
                 sidebar = app.query_one(AISidebar)
-                input_w = sidebar.query_one("#ai-input", Input)
+                input_w = sidebar.query_one("#ai-input", ChatInput)
                 rag_label = sidebar.query_one("#rag-status", Label)
 
                 # Blocked state
@@ -445,7 +488,7 @@ class TestAISidebar:
                 sidebar.update_rag_status(
                     "Fallback", ready=False, allow_questions=True
                 )
-                input_w = sidebar.query_one("#ai-input", Input)
+                input_w = sidebar.query_one("#ai-input", ChatInput)
                 input_w.value = "/summary"
                 sidebar._handle_input_submit()
                 await pilot.pause()
@@ -515,5 +558,202 @@ class TestAISidebar:
                 sidebar.show_error(evil)
                 assert sidebar._stream_flush_pending is False
                 assert sidebar._streaming is False
+
+        asyncio.run(_run())
+
+
+class TestPhase3AIService:
+    """Tests for citations, vision multimodal payloads, and token usage tracking."""
+
+    def test_citation_extraction_linkify_and_href_parsing(self):
+        md = (
+            "As shown in [p.12] and [p. 3], ignore [p.0], inline `[p.99]`, "
+            "and existing [p.7](https://example.com).\n"
+            "```python\n# not a citation [p.44]\n```\n"
+            "Second mention [p.12]."
+        )
+        assert extract_cited_pages(md) == [11, 2]
+        assert extract_cited_pages(md, max_page=10) == [2]
+
+        linked = linkify_citations(md)
+        assert "[p.12](aura://page/12)" in linked
+        assert "[p.3](aura://page/3)" in linked
+        assert "`[p.99]`" in linked
+        assert "[p.44]" in linked
+        assert "[p.44](aura://page/44)" not in linked
+        assert "[p.7](https://example.com)" in linked
+
+        assert parse_citation_href("aura://page/12") == 11
+        assert parse_citation_href("aura://page/0") is None
+        assert parse_citation_href("https://example.com") is None
+
+    def test_vision_payload_usage_tracking_and_stream_options_fallback(self):
+        img = Image.new("RGB", (32, 32), (10, 20, 30))
+        data_url = encode_pil_image_data_url(img)
+        assert data_url.startswith("data:image/png;base64,")
+
+        svc = AIService(AIConfig(provider="openai", model="gpt-4o-mini", api_key="sk-test"))
+        session = _make_session(num_rounds=0)
+        svc.bind_session(session)
+
+        seen_calls: list[dict] = []
+
+        async def _fake_acompletion(**kwargs):
+            seen_calls.append(dict(kwargs))
+            if "stream_options" in kwargs:
+                raise TypeError("unexpected keyword argument 'stream_options'")
+            return _fake_stream_chunks(
+                ["Formula", " clear"],
+                usage={"prompt_tokens": 120, "completion_tokens": 30, "total_tokens": 150},
+            )
+
+        async def _run():
+            with patch("aura.ai_service.acompletion", side_effect=_fake_acompletion):
+                return [
+                    tok
+                    async for tok in svc.stream_response(
+                        "Analyze the equation",
+                        image_data_url=data_url,
+                    )
+                ]
+
+        tokens = asyncio.run(_run())
+        assert tokens == ["Formula", " clear"]
+        assert len(seen_calls) == 2
+        assert "stream_options" not in seen_calls[-1]
+        last_msg = seen_calls[-1]["messages"][-1]
+        assert last_msg["role"] == "user"
+        assert isinstance(last_msg["content"], list)
+        assert last_msg["content"][0] == {"type": "text", "text": "Analyze the equation"}
+        assert last_msg["content"][1] == {"type": "image_url", "image_url": {"url": data_url}}
+        # Session persists plain text only
+        assert session.messages[0] == ChatMessage(role="user", content="Analyze the equation")
+        assert svc.last_usage == TokenUsage(120, 30, 150, estimated=False)
+        assert svc.session_usage.total_tokens == 150
+        assert svc.session_usage.format_compact() == "150 tok"
+
+    def test_usage_fallback_estimation_and_k_formatting(self):
+        svc = AIService(AIConfig(provider="ollama", model="llama3"))
+
+        async def _fake_acompletion(**kwargs):
+            return _fake_stream_chunks(["x" * 40])
+
+        async def _run():
+            with patch("aura.ai_service.acompletion", side_effect=_fake_acompletion):
+                return [tok async for tok in svc.stream_response("hello world")]
+
+        asyncio.run(_run())
+        assert svc.last_usage.estimated is True
+        assert svc.last_usage.total_tokens > 0
+        assert svc.last_usage.format_compact().startswith("~")
+
+        big = TokenUsage(prompt_tokens=800, completion_tokens=700, total_tokens=1500)
+        assert big.format_compact() == "1.5k tok"
+
+
+class TestPhase3AISidebar:
+    """Tests for CitationBar, markdown links, scope cycling, and ChatInput."""
+
+    def test_citations_sources_preview_and_markdown_link_jump(self):
+        async def _run():
+            app = _SidebarTestApp()
+            async with app.run_test() as pilot:
+                sidebar = app.query_one(AISidebar)
+                sources = [
+                    RetrievedChunk(text="Gradient descent snippet", page_num=3, section="Ch2", distance=0.1),
+                    RetrievedChunk(text="Backprop snippet", page_num=6, section="Ch3", distance=0.2),
+                ]
+                sidebar.begin_ai_response("gpt-4o-mini")
+                sidebar.append_ai_token("See [p.4] and [p.7].")
+                sidebar.end_ai_response(sources=sources)
+                await pilot.pause()
+
+                bar = sidebar.query_one(CitationBar)
+                chips = list(bar.query(CitationChip))
+                assert [c._page for c in chips] == [3, 6]
+                source_items = list(bar.query(SourcePreviewItem))
+                assert len(source_items) == 2
+
+                # Clicking chip emits CitationClicked
+                chips[0].on_click()
+                await pilot.pause()
+                assert app.cited_pages[-1] == 3
+
+                # Ctrl+G / jump_citation cycles through cited pages
+                sidebar.action_jump_citation()
+                sidebar.action_jump_citation()
+                await pilot.pause()
+                assert app.cited_pages[-2:] == [3, 6]
+
+                # Clicking an aura://page/N link inside AiMarkdownBubble emits CitationClicked
+                md_bubble = sidebar.query_one(AiMarkdownBubble)
+                md_child = md_bubble.children[0]
+                await pilot.click(md_child, offset=(6, 0))
+                await pilot.pause()
+                assert 3 in app.cited_pages
+
+        asyncio.run(_run())
+
+    def test_chat_input_multiline_history_and_scope_model_controls(self):
+        async def _run():
+            app = _SidebarTestApp()
+            async with app.run_test() as pilot:
+                sidebar = app.query_one(AISidebar)
+                sidebar.update_rag_status("Ready", ready=True)
+                chat_input = sidebar.query_one("#ai-input", ChatInput)
+                chat_input.focus()
+                await pilot.pause()
+
+                # Scope cycling
+                assert sidebar.context_scope == ContextScope.BOOK
+                sidebar.action_cycle_scope()
+                assert sidebar.context_scope == ContextScope.CHAPTER
+                sidebar.action_cycle_scope()
+                assert sidebar.context_scope == ContextScope.PAGE
+                sidebar.action_cycle_scope()
+                assert sidebar.context_scope == ContextScope.BOOK
+                await pilot.pause()
+                assert app.scope_changes == [
+                    ContextScope.CHAPTER,
+                    ContextScope.PAGE,
+                    ContextScope.BOOK,
+                ]
+
+                # /model works even when input is handled locally
+                chat_input.value = "/model"
+                await pilot.press("enter")
+                await pilot.pause()
+                assert app.model_switch_requests == 1
+
+                # Multi-line input with Ctrl+J and Enter to submit
+                chat_input.value = "First line"
+                chat_input.move_cursor((0, len("First line")))
+                await pilot.press("ctrl+j")
+                chat_input.insert("Second line")
+                assert chat_input.value == "First line\nSecond line"
+                await pilot.press("enter")
+                await pilot.pause()
+                assert app.sent_messages[-1].text == "First line\nSecond line"
+
+                # Submit a second single-line prompt
+                chat_input.value = "Second question"
+                chat_input.move_cursor((0, len("Second question")))
+                await pilot.press("enter")
+                await pilot.pause()
+
+                # Up/Down cycles prompt history while preserving unsent draft
+                chat_input.value = "Unsent draft"
+                chat_input.move_cursor((0, 0))
+                await pilot.press("up")
+                assert chat_input.value == "Second question"
+                await pilot.press("up")
+                assert chat_input.value == "First line\nSecond line"
+                # Cursor starts on line 0 when recalled so Up/Down behaves consistently
+                await pilot.press("down")
+                assert chat_input.cursor_location[0] == 1
+                await pilot.press("down")
+                assert chat_input.value == "Second question"
+                await pilot.press("down")
+                assert chat_input.value == "Unsent draft"
 
         asyncio.run(_run())

@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import io
+import re
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
+from enum import StrEnum
+from typing import Any
 
 from litellm import acompletion
 
@@ -19,7 +24,139 @@ The user is reading a PDF document and may ask you to summarize, \
 extract key points, translate, or answer questions about the content.
 Be concise, accurate, and helpful.
 When given document excerpts as context, base your answers on that content.
+When referencing document excerpts, cite the page number inline using [p.N] (e.g. [p.12]).
 {metadata}"""
+
+
+class ContextScope(StrEnum):
+    BOOK = "book"
+    CHAPTER = "chapter"
+    PAGE = "page"
+
+    @property
+    def label(self) -> str:
+        return _SCOPE_LABELS[self]
+
+    def next(self) -> ContextScope:
+        idx = _SCOPE_ORDER.index(self)
+        return _SCOPE_ORDER[(idx + 1) % len(_SCOPE_ORDER)]
+
+
+_SCOPE_ORDER = (ContextScope.BOOK, ContextScope.CHAPTER, ContextScope.PAGE)
+_SCOPE_LABELS = {
+    ContextScope.BOOK: "Book",
+    ContextScope.CHAPTER: "Chapter",
+    ContextScope.PAGE: "Page",
+}
+
+
+@dataclass
+class TokenUsage:
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    total_tokens: int = 0
+    estimated: bool = False
+
+    def add(self, other: TokenUsage) -> None:
+        self.prompt_tokens += other.prompt_tokens
+        self.completion_tokens += other.completion_tokens
+        self.total_tokens += other.total_tokens
+        self.estimated = self.estimated or other.estimated
+
+    def format_compact(self) -> str:
+        if self.total_tokens <= 0:
+            return ""
+        prefix = "~" if self.estimated else ""
+        if self.total_tokens >= 1000:
+            return f"{prefix}{self.total_tokens / 1000:.1f}k tok"
+        return f"{prefix}{self.total_tokens} tok"
+
+
+_CODE_OR_CITATION_RE = re.compile(
+    r"(```[\s\S]*?```|`[^`\n]*`|\[p\.?\s*(\d+)\](?!\())",
+    re.IGNORECASE,
+)
+_CITATION_HREF_RE = re.compile(r"aura://page/(\d+)")
+
+
+def extract_cited_pages(text: str, max_page: int | None = None) -> list[int]:
+    """Extract unique 0-indexed page numbers from ``[p.N]`` citations outside code blocks."""
+    pages: list[int] = []
+    seen: set[int] = set()
+    for match in _CODE_OR_CITATION_RE.finditer(text):
+        num_str = match.group(2)
+        if not num_str:
+            continue
+        page_1based = int(num_str)
+        if page_1based < 1:
+            continue
+        page_0based = page_1based - 1
+        if max_page is not None and page_0based >= max_page:
+            continue
+        if page_0based not in seen:
+            seen.add(page_0based)
+            pages.append(page_0based)
+    return pages
+
+
+def linkify_citations(text: str) -> str:
+    """Convert inline ``[p.N]`` citations into clickable ``aura://page/N`` Markdown links."""
+
+    def _replace(match: re.Match[str]) -> str:
+        num_str = match.group(2)
+        if not num_str:
+            return match.group(0)
+        page_1based = int(num_str)
+        if page_1based < 1:
+            return match.group(0)
+        return f"[p.{page_1based}](aura://page/{page_1based})"
+
+    return _CODE_OR_CITATION_RE.sub(_replace, text)
+
+
+def parse_citation_href(href: str) -> int | None:
+    """Parse an ``aura://page/<1-based>`` href into a 0-indexed page number."""
+    match = _CITATION_HREF_RE.fullmatch(href.strip())
+    if not match:
+        return None
+    page_1based = int(match.group(1))
+    if page_1based < 1:
+        return None
+    return page_1based - 1
+
+
+def encode_pil_image_data_url(image: Any) -> str:
+    """Encode a PIL Image as a base64 PNG data URL for multimodal requests."""
+    buf = io.BytesIO()
+    image.save(buf, format="PNG")
+    encoded = base64.b64encode(buf.getvalue()).decode("ascii")
+    return f"data:image/png;base64,{encoded}"
+
+
+def _usage_from_obj(usage_obj: Any) -> TokenUsage | None:
+    if isinstance(usage_obj, dict):
+        prompt = int(usage_obj.get("prompt_tokens") or 0)
+        completion = int(usage_obj.get("completion_tokens") or 0)
+        total = int(usage_obj.get("total_tokens") or (prompt + completion))
+    else:
+        prompt = int(getattr(usage_obj, "prompt_tokens", 0) or 0)
+        completion = int(getattr(usage_obj, "completion_tokens", 0) or 0)
+        total = int(getattr(usage_obj, "total_tokens", 0) or (prompt + completion))
+    if prompt == 0 and completion == 0 and total == 0:
+        return None
+    return TokenUsage(
+        prompt_tokens=prompt,
+        completion_tokens=completion,
+        total_tokens=total,
+        estimated=False,
+    )
+
+
+def _is_unsupported_param_error(exc: Exception) -> bool:
+    if isinstance(exc, TypeError):
+        return True
+    msg = str(exc).lower()
+    return "stream_options" in msg or "unsupported" in msg
 
 
 @dataclass
@@ -39,6 +176,8 @@ class SlashCommand:
     description: str
     prompt_template: str
     needs_page_context: bool = False
+    needs_vision: bool = False
+    is_local: bool = False
 
 
 @dataclass
@@ -46,6 +185,8 @@ class ParsedSlashCommand:
     name: str
     expanded_prompt: str
     needs_page_context: bool
+    needs_vision: bool = False
+    is_local: bool = False
 
 
 SLASH_COMMANDS: dict[str, SlashCommand] = {
@@ -87,6 +228,22 @@ SLASH_COMMANDS: dict[str, SlashCommand] = {
         ),
         needs_page_context=True,
     ),
+    "vision": SlashCommand(
+        name="vision",
+        description="Analyze current page image (formulas, diagrams, scans)",
+        prompt_template=(
+            "Analyze the attached image of the current document page. {args}"
+        ),
+        needs_page_context=False,
+        needs_vision=True,
+    ),
+    "model": SlashCommand(
+        name="model",
+        description="Switch AI provider / model",
+        prompt_template="",
+        needs_page_context=False,
+        is_local=True,
+    ),
 }
 
 
@@ -106,6 +263,8 @@ def parse_slash_command(raw_input: str) -> ParsedSlashCommand | None:
         name=cmd.name,
         expanded_prompt=expanded,
         needs_page_context=cmd.needs_page_context,
+        needs_vision=cmd.needs_vision,
+        is_local=cmd.is_local,
     )
 
 
@@ -136,12 +295,27 @@ class AIService:
         self._session: ChatSession | None = None
         self._rounds_since_compress: int = 0
         self._compress_lock = asyncio.Lock()
+        self._last_usage = TokenUsage()
+        self._session_usage = TokenUsage()
 
-    # ── Session binding ──────────────────────────────────────────
+    # ── Session & config ─────────────────────────────────────────
+
+    def update_config(self, config: AIConfig) -> None:
+        self._config = config
+
+    @property
+    def last_usage(self) -> TokenUsage:
+        return self._last_usage
+
+    @property
+    def session_usage(self) -> TokenUsage:
+        return self._session_usage
 
     def bind_session(self, session: ChatSession) -> None:
         self._session = session
         self._rounds_since_compress = 0
+        self._last_usage = TokenUsage()
+        self._session_usage = TokenUsage()
 
     @property
     def history(self) -> list[ChatMessage]:
@@ -168,6 +342,8 @@ class AIService:
     def clear_all(self) -> None:
         self._metadata = PDFMetadata()
         self._session = None
+        self._last_usage = TokenUsage()
+        self._session_usage = TokenUsage()
 
     # ── Streaming response ───────────────────────────────────────
 
@@ -176,46 +352,98 @@ class AIService:
         user_input: str,
         rag_context: str = "",
         page_context: str = "",
+        image_data_url: str = "",
+        page_context_label: str = "",
     ) -> AsyncIterator[str]:
         """Stream an AI response token by token."""
         messages = self._build_messages(
             user_input,
             rag_context=rag_context,
             page_context=page_context,
+            page_context_label=page_context_label,
         )
+        prompt_chars = sum(len(m.content) for m in messages)
 
         if self._session:
             self._session.messages.append(
                 ChatMessage(role="user", content=user_input)
             )
 
-        kwargs: dict = {
+        api_messages: list[dict[str, Any]] = [
+            {"role": m.role, "content": m.content} for m in messages
+        ]
+        if image_data_url:
+            api_messages[-1] = {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": user_input},
+                    {"type": "image_url", "image_url": {"url": image_data_url}},
+                ],
+            }
+
+        kwargs: dict[str, Any] = {
             "model": self._config.resolved_model,
-            "messages": [{"role": m.role, "content": m.content} for m in messages],
+            "messages": api_messages,
             "temperature": self._config.temperature,
             "max_tokens": self._config.max_tokens,
             "stream": True,
         }
-        if self._config.api_key:
-            kwargs["api_key"] = self._config.api_key
+        if self._config.provider != "ollama":
+            kwargs["stream_options"] = {"include_usage": True}
+        api_key = self._config.resolved_api_key
+        if api_key:
+            kwargs["api_key"] = api_key
         api_base = self._config.resolved_api_base
         if api_base:
             kwargs["api_base"] = api_base
 
         full_response: list[str] = []
-        response = await acompletion(**kwargs)
+        captured_usage: TokenUsage | None = None
+        try:
+            response = await acompletion(**kwargs)
+        except Exception as exc:
+            if "stream_options" in kwargs and _is_unsupported_param_error(exc):
+                kwargs.pop("stream_options", None)
+                response = await acompletion(**kwargs)
+            else:
+                raise
+
         async for chunk in response:
-            delta = chunk.choices[0].delta.content
+            usage_obj = getattr(chunk, "usage", None)
+            if usage_obj is not None:
+                parsed_usage = _usage_from_obj(usage_obj)
+                if parsed_usage is not None:
+                    captured_usage = parsed_usage
+            choices = getattr(chunk, "choices", None)
+            if not choices:
+                continue
+            delta_obj = getattr(choices[0], "delta", None)
+            delta = (
+                getattr(delta_obj, "content", None) if delta_obj is not None else None
+            )
             if delta:
                 full_response.append(delta)
                 yield delta
 
-        assistant_msg = ChatMessage(
-            role="assistant", content="".join(full_response)
-        )
+        assistant_text = "".join(full_response)
+        assistant_msg = ChatMessage(role="assistant", content=assistant_text)
         if self._session:
             self._session.messages.append(assistant_msg)
             self._rounds_since_compress += 1
+
+        if captured_usage is not None:
+            turn_usage = captured_usage
+        else:
+            est_prompt = max(1, prompt_chars // 4)
+            est_completion = max(1, len(assistant_text) // 4) if assistant_text else 0
+            turn_usage = TokenUsage(
+                prompt_tokens=est_prompt,
+                completion_tokens=est_completion,
+                total_tokens=est_prompt + est_completion,
+                estimated=True,
+            )
+        self._last_usage = turn_usage
+        self._session_usage.add(turn_usage)
 
     # ── Context compression ──────────────────────────────────────
 
@@ -248,8 +476,9 @@ class AIService:
                     "max_tokens": 1024,
                     "stream": False,
                 }
-                if self._config.api_key:
-                    kwargs["api_key"] = self._config.api_key
+                api_key = self._config.resolved_api_key
+                if api_key:
+                    kwargs["api_key"] = api_key
                 api_base = self._config.resolved_api_base
                 if api_base:
                     kwargs["api_base"] = api_base
@@ -287,6 +516,7 @@ class AIService:
         user_input: str,
         rag_context: str = "",
         page_context: str = "",
+        page_context_label: str = "",
     ) -> list[ChatMessage]:
         messages: list[ChatMessage] = [
             ChatMessage(role="system", content=self._build_system_prompt())
@@ -304,13 +534,16 @@ class AIService:
 
         if page_context:
             m = self._metadata
-            section_suffix = f", {m.current_section}" if m.current_section else ""
+            if page_context_label:
+                header = page_context_label
+            else:
+                section_suffix = (
+                    f", {m.current_section}" if m.current_section else ""
+                )
+                header = f"Current page content (p.{m.current_page + 1}{section_suffix})"
             messages.append(ChatMessage(
                 role="system",
-                content=(
-                    f"Current page content (p.{m.current_page + 1}{section_suffix}):\n"
-                    f"{page_context}"
-                ),
+                content=f"{header}:\n{page_context}",
             ))
 
         if rag_context:

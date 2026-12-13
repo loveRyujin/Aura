@@ -1,5 +1,6 @@
 """Tests for vector_store.py - SQLite vector storage."""
 
+import sqlite3
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -233,4 +234,101 @@ class TestVectorStore:
                 outcomes = list(pool.map(_worker, range(12)))
 
             assert all(indexed and val is not None and count == 1 for indexed, val, count in outcomes)
+            store.close()
+
+    def test_fts_search_and_punctuation_safety(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "test.db"
+            store = VectorStore(db_path, dimension=3)
+            chunks = [
+                Chunk(
+                    text="Overview of neural networks in general.",
+                    page_num=0,
+                    section="Intro",
+                    chunk_index=0,
+                ),
+                Chunk(
+                    text="Use calculate_loss_v2(y_hat, y) for cross entropy.",
+                    page_num=4,
+                    section="Loss Functions",
+                    chunk_index=1,
+                ),
+            ]
+            embeddings = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+            store.add_chunks(chunks, embeddings)
+
+            hits = store.search_fts("calculate_loss_v2()", top_k=3)
+            assert len(hits) == 1
+            assert hits[0].page_num == 4
+            assert "calculate_loss_v2" in hits[0].text
+
+            # Operators, quotes, and unmatched punctuation never raise FTS syntax errors
+            assert store.search_fts('"(foo OR AND NEAR * ^"', top_k=3) == []
+            assert store.search_fts("!!! ??? ---", top_k=3) == []
+
+            store.clear()
+            assert store.search_fts("calculate_loss_v2", top_k=3) == []
+            store.close()
+
+    def test_fts_auto_backfills_legacy_database(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "legacy.db"
+            store = VectorStore(db_path, dimension=3)
+            store.add_chunks(
+                [
+                    Chunk(
+                        text="Eigenvalue decomposition theorem",
+                        page_num=2,
+                        section="Linear Algebra",
+                        chunk_index=0,
+                    )
+                ],
+                [[1.0, 0.0, 0.0]],
+            )
+            store.close()
+
+            # Simulate an older DB whose chunks_fts table was never populated
+            raw = sqlite3.connect(str(db_path))
+            raw.execute("DROP TABLE chunks_fts")
+            raw.commit()
+            raw.close()
+
+            reopened = VectorStore(db_path, dimension=3)
+            hits = reopened.search_fts("Eigenvalue", top_k=3)
+            assert len(hits) == 1
+            assert hits[0].page_num == 2
+            reopened.close()
+
+    def test_hybrid_search_rrf_boosts_keyword_matches(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "hybrid.db"
+            store = VectorStore(db_path, dimension=3)
+            chunks = [
+                Chunk(
+                    text="General introduction without the specific identifier.",
+                    page_num=0,
+                    section="Intro",
+                    chunk_index=0,
+                ),
+                Chunk(
+                    text="Detailed formula using ALPHA_BETA_99 matrix scaling.",
+                    page_num=7,
+                    section="Appendix",
+                    chunk_index=1,
+                ),
+            ]
+            # Vector distances slightly favor chunk 0, while exact token ALPHA_BETA_99 hits chunk 1 strongly.
+            # Notice chunk 0 ranks #1 in vec (score 1/61), chunk 1 ranks #2 in vec (1/62) + #1 in FTS (1/61).
+            embeddings = [[1.0, 0.0, 0.0], [0.85, 0.2, 0.0]]
+            store.add_chunks(chunks, embeddings)
+
+            hits = store.search_hybrid(
+                "ALPHA_BETA_99 scaling",
+                [1.0, 0.0, 0.0],
+                top_k=2,
+            )
+            assert len(hits) == 2
+            assert hits[0].page_num == 7
+            assert "ALPHA_BETA_99" in hits[0].text
+            assert hits[0].distance > 0
             store.close()

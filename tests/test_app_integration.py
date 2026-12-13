@@ -18,13 +18,15 @@ from aura.app import AuraApp
 from aura.bookmarks import Bookmark
 from aura.config import AIConfig, AppConfig, EmbeddingConfig
 from aura.pdf_engine import PDFEngine
-from aura.widgets.ai_sidebar import AISidebar
+from aura.rag import RetrievedChunk
+from aura.widgets.ai_sidebar import AISidebar, ChatInput, CitationChip
 from aura.widgets.file_dialog import FileDialog, RecentFileItem
 from aura.widgets.modals import (
     BookmarksScreen,
     ConfirmDeleteScreen,
     EditBookmarkScreen,
     GoToPageScreen,
+    ModelConfigScreen,
     RenameSessionScreen,
 )
 from aura.widgets.pdf_viewer import PageIndicator, PDFViewer, ViewMode, ZoomMode
@@ -48,6 +50,8 @@ def isolated_aura_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr("aura.recent_files._DEFAULT_PATH", tmp_path / "recent.json")
     monkeypatch.setattr("aura.session._DEFAULT_DIR", tmp_path / "sessions")
     monkeypatch.setattr("aura.rag._INDEX_DIR", tmp_path / "indexes")
+    monkeypatch.setattr("aura.config.USER_CONFIG_PATH", tmp_path / "aura.toml")
+    monkeypatch.setattr("aura.config.DEFAULT_CONFIG_PATHS", [tmp_path / "aura.toml"])
     return tmp_path
 
 
@@ -226,7 +230,7 @@ class TestAuraAppIntegration:
                         await pilot.pause()
 
                         sidebar = app.query_one(AISidebar)
-                        ai_input = sidebar.query_one("#ai-input", Input)
+                        ai_input = sidebar.query_one("#ai-input", ChatInput)
                         rag_label = sidebar.query_one("#rag-status", Label)
 
                         assert ai_input.disabled is False
@@ -582,5 +586,169 @@ class TestAuraAppIntegration:
                     await app.workers.wait_for_complete()
                     assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
                     assert indicator.zoom_label == "FIT-W"
+
+        asyncio.run(_run())
+
+    def test_citation_jump_scope_switching_and_vision_query(
+        self, isolated_aura_env: Path
+    ):
+        pdf_path = _create_sample_pdf(isolated_aura_env / "phase3.pdf", pages=4)
+        config = AppConfig(
+            ai=AIConfig(provider="openai", model="gpt-4o-mini", api_key="sk-test"),
+            embedding=EmbeddingConfig(dimension=3),
+        )
+        calls: list[dict] = []
+
+        def _fake_stream(
+            user_input: str,
+            rag_context: str = "",
+            page_context: str = "",
+            **kwargs,
+        ):
+            calls.append(
+                {
+                    "user_input": user_input,
+                    "rag_context": rag_context,
+                    "page_context": page_context,
+                    "kwargs": kwargs,
+                }
+            )
+
+            async def _gen():
+                yield "Answer references [p.4]."
+
+            return _gen()
+
+        async def _run():
+            retrieved = [
+                RetrievedChunk(
+                    text="Book chunk from page four",
+                    page_num=3,
+                    section="Body",
+                    distance=0.05,
+                )
+            ]
+            with patch(
+                "aura.rag.RAGService.get_index_status",
+                return_value=SimpleNamespace(
+                    exists=True, ready=True, stale=False, chunk_count=4
+                ),
+            ), patch(
+                "aura.rag.RAGService.has_index_async",
+                AsyncMock(return_value=True),
+            ), patch(
+                "aura.rag.RAGService.retrieve",
+                AsyncMock(return_value=retrieved),
+            ), patch.object(
+                AuraApp, "_maybe_compress_session", AsyncMock(return_value=None)
+            ):
+                app = AuraApp(file_path=pdf_path, config=config)
+                with patch.object(
+                    app._ai_service, "stream_response", side_effect=_fake_stream
+                ):
+                    async with app.run_test() as pilot:
+                        if app._open_worker:
+                            await app._open_worker.wait()
+                        await pilot.pause()
+
+                        viewer = app.query_one(PDFViewer)
+                        sidebar = app.query_one(AISidebar)
+                        ai_input = sidebar.query_one("#ai-input", ChatInput)
+
+                        # Open sidebar and ask in Book scope -> RAG + citation jump to p.4
+                        await pilot.press("a")
+                        await pilot.pause()
+                        ai_input.value = "Where is page_4?"
+                        sidebar._handle_input_submit()
+                        await asyncio.sleep(0.05)
+                        await pilot.pause()
+
+                        assert "Book chunk from page four" in calls[-1]["rag_context"]
+                        chips = list(sidebar.query(CitationChip))
+                        assert len(chips) == 1
+                        chips[0].on_click()
+                        await pilot.pause()
+                        assert viewer.current_page == 3
+
+                        # Jump history goes back to page 0 after citation jump
+                        sidebar.blur()
+                        app.query_one("#pdf-scroll").focus()
+                        await pilot.pause()
+                        await pilot.press("ctrl+o")
+                        await pilot.pause()
+                        assert viewer.current_page == 0
+
+                        # Chapter scope injects section pages [0, 2) for "Intro [sec]"
+                        await pilot.press("a")
+                        await pilot.pause()
+                        sidebar.action_cycle_scope()
+                        ai_input.value = "Summarize section"
+                        sidebar._handle_input_submit()
+                        await asyncio.sleep(0.05)
+                        await pilot.pause()
+                        assert "page_1" in calls[-1]["page_context"]
+                        assert "page_2" in calls[-1]["page_context"]
+                        assert "Current chapter content" in calls[-1]["kwargs"]["page_context_label"]
+
+                        # /vision renders current page image and sends data URL
+                        ai_input.value = "/vision explain diagram"
+                        sidebar._handle_input_submit()
+                        await asyncio.sleep(0.08)
+                        await pilot.pause()
+                        assert calls[-1]["kwargs"]["image_data_url"].startswith(
+                            "data:image/png;base64,"
+                        )
+
+        asyncio.run(_run())
+
+    def test_first_run_setup_wizard_and_runtime_model_switch(
+        self, isolated_aura_env: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        for var in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY"):
+            monkeypatch.delenv(var, raising=False)
+        pdf_path = _create_sample_pdf(isolated_aura_env / "wizard.pdf", pages=2)
+
+        async def _run():
+            with patch(
+                "aura.rag.RAGService.get_index_status",
+                return_value=SimpleNamespace(
+                    exists=True, ready=True, stale=False, chunk_count=2
+                ),
+            ):
+                app = AuraApp(file_path=pdf_path)
+                async with app.run_test() as pilot:
+                    if app._open_worker:
+                        await app._open_worker.wait()
+                    await pilot.pause()
+
+                    # First-run opening AI sidebar pushes ModelConfigScreen wizard
+                    await pilot.press("a")
+                    await pilot.pause()
+                    assert isinstance(app.screen, ModelConfigScreen)
+
+                    app.screen.query_one("#cfg-provider", Input).value = "ollama"
+                    app.screen.query_one("#cfg-model", Input).value = "qwen2.5"
+                    app.screen.query_one("#cfg-save", Checkbox).value = True
+                    await pilot.click("#cfg-apply")
+                    await pilot.pause()
+
+                    assert app.config.ai.provider == "ollama"
+                    assert app.config.ai.model == "qwen2.5"
+                    assert app._ai_service._config.resolved_model == "ollama/qwen2.5"
+                    assert (isolated_aura_env / "aura.toml").exists()
+
+                    # Subsequent /model opens switcher without first-run wizard hint
+                    sidebar = app.query_one(AISidebar)
+                    ai_input = sidebar.query_one("#ai-input", ChatInput)
+                    ai_input.value = "/model"
+                    sidebar._handle_input_submit()
+                    await pilot.pause()
+                    assert isinstance(app.screen, ModelConfigScreen)
+                    app.screen.query_one("#cfg-provider", Input).value = "openai"
+                    app.screen.query_one("#cfg-model", Input).value = "gpt-4o"
+                    app.screen.query_one("#cfg-save", Checkbox).value = False
+                    await pilot.click("#cfg-apply")
+                    await pilot.pause()
+                    assert app._ai_service._config.resolved_model == "gpt-4o"
 
         asyncio.run(_run())
