@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import threading
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,7 +21,8 @@ from aura.bookmarks import Bookmark
 from aura.config import AIConfig, AppConfig, EmbeddingConfig, UIConfig
 from aura.pdf_engine import PDFEngine
 from aura.rag import RetrievedChunk
-from aura.widgets.ai_sidebar import AISidebar, ChatInput, CitationChip, PinChip
+from aura.session import ChatMessage
+from aura.widgets.ai_sidebar import AISidebar, ChatBubble, ChatInput, CitationChip, PinChip
 from aura.widgets.file_dialog import FileDialog, RecentFileItem
 from aura.widgets.modals import (
     BookmarksScreen,
@@ -28,6 +30,7 @@ from aura.widgets.modals import (
     EditBookmarkScreen,
     ExportNotesScreen,
     GoToPageScreen,
+    ModelConfigResult,
     ModelConfigScreen,
     RenameSessionScreen,
 )
@@ -976,5 +979,389 @@ class TestAuraAppIntegration:
                     assert "compressed" not in str(
                         sidebar.query_one("#status-line", Label).content
                     )
+
+        asyncio.run(_run())
+
+    def test_failed_open_preserves_active_rag_worker_and_scanned_pdf_fallback(
+        self, isolated_aura_env: Path
+    ):
+        pdf_a = _create_sample_pdf(isolated_aura_env / "good_a.pdf", pages=3)
+        bad_pdf = isolated_aura_env / "broken_b.pdf"
+        bad_pdf.write_text("not a valid pdf")
+
+        # Create a 1-page scanned-style PDF with no extractable text (blank/image only)
+        scanned_pdf = isolated_aura_env / "scanned.pdf"
+        sdoc = pymupdf.open()
+        sdoc.new_page()
+        sdoc.save(str(scanned_pdf))
+        sdoc.close()
+
+        config = AppConfig(
+            ai=AIConfig(provider="openai", model="gpt-4o-mini", api_key="sk-test"),
+            embedding=EmbeddingConfig(dimension=3),
+        )
+
+        async def _run():
+            gate = asyncio.Event()
+            call_num = 0
+
+            async def _gated_build_index(
+                self, engine, book_path, on_progress=None, cancel_event=None
+            ):
+                nonlocal call_num
+                call_num += 1
+                if call_num == 1:
+                    await gate.wait()
+                    if cancel_event is not None and cancel_event.is_set():
+                        return 0
+                    return 3
+                return 0
+
+            def _fake_status(self, book_path: str):
+                if Path(book_path).name == "good_a.pdf" and gate.is_set():
+                    return SimpleNamespace(
+                        exists=True, ready=True, stale=False, chunk_count=3
+                    )
+                return SimpleNamespace(
+                    exists=False, ready=False, stale=False, chunk_count=0
+                )
+
+            with patch(
+                "aura.rag.RAGService.get_index_status", _fake_status
+            ), patch(
+                "aura.rag.RAGService.build_index", _gated_build_index
+            ):
+                app = AuraApp(file_path=pdf_a, config=config)
+                async with app.run_test() as pilot:
+                    if app._open_worker:
+                        await app._open_worker.wait()
+                    await pilot.pause()
+
+                    assert app._rag_worker is not None
+                    assert app._rag_worker.is_running
+                    cancel_ev = app._rag_cancel_event
+                    assert cancel_ev is not None
+                    assert not cancel_ev.is_set()
+
+                    # Attempt to open corrupt Book B -> must NOT cancel Book A's RAG worker
+                    with patch.object(app, "notify") as mock_notify:
+                        app._open_pdf(bad_pdf)
+                        if app._open_worker:
+                            await app._open_worker.wait()
+                        await pilot.pause()
+                        mock_notify.assert_called()
+                        assert "Failed to open PDF" in mock_notify.call_args.args[0]
+
+                    assert app.query_one(PDFViewer).engine.path == pdf_a
+                    assert app._rag_worker is not None
+                    assert app._rag_worker.is_running
+                    assert app._rag_cancel_event is cancel_ev
+                    assert not cancel_ev.is_set()
+
+                    # Release Book A's indexing -> #ai-input becomes enabled
+                    gate.set()
+                    await app._rag_worker.wait()
+                    await pilot.pause()
+
+                    sidebar = app.query_one(AISidebar)
+                    ai_input = sidebar.query_one("#ai-input", ChatInput)
+                    rag_label = sidebar.query_one("#rag-status", Label)
+                    assert ai_input.disabled is False
+                    assert sidebar._ready_for_questions is True
+                    assert "Index ready (3 chunks)" in str(rag_label.content)
+
+                    # Now open scanned/0-chunk PDF -> fallback current-page mode, NOT "Index ready"
+                    app._open_pdf(scanned_pdf)
+                    if app._open_worker:
+                        await app._open_worker.wait()
+                    if app._rag_worker:
+                        await app._rag_worker.wait()
+                    await pilot.pause()
+
+                    assert "No extractable text (current-page mode)" in str(
+                        rag_label.content
+                    )
+                    assert not rag_label.has_class("ready")
+                    assert ai_input.disabled is False
+                    assert sidebar._ready_for_questions is True
+
+        asyncio.run(_run())
+
+    def test_session_rename_preserves_usage_and_compress_state_and_streaming_rebuild(
+        self, isolated_aura_env: Path
+    ):
+        pdf_path = _create_sample_pdf(isolated_aura_env / "rename.pdf", pages=3)
+        config = AppConfig(
+            ai=AIConfig(provider="openai", model="gpt-4o-mini", api_key="sk-test"),
+            embedding=EmbeddingConfig(dimension=3),
+        )
+
+        async def _run():
+            with patch(
+                "aura.rag.RAGService.get_index_status",
+                return_value=SimpleNamespace(
+                    exists=True, ready=True, stale=False, chunk_count=3
+                ),
+            ):
+                app = AuraApp(file_path=pdf_path, config=config)
+                async with app.run_test() as pilot:
+                    if app._open_worker:
+                        await app._open_worker.wait()
+                    await pilot.pause()
+
+                    sidebar = app.query_one(AISidebar)
+                    session = app._session_mgr.active_session
+                    assert session is not None
+
+                    # Populate usage, compression round counter, and chat UI
+                    app._ai_service._session_usage.total_tokens = 420
+                    app._ai_service._rounds_since_compress = 4
+                    sidebar.append_user_message("Existing question")
+
+                    # Schedule debounced progress on page 2, then rename
+                    app.query_one(PDFViewer).go_to_page(1)
+                    await pilot.pause()
+                    app._on_session_renamed("Study Notes")
+                    await pilot.pause()
+
+                    assert session.title == "Study Notes"
+                    assert app._session_mgr.active_session is session
+                    assert app._ai_service._session is session
+                    assert app._ai_service.session_usage.total_tokens == 420
+                    assert app._ai_service._rounds_since_compress == 4
+                    assert "Study Notes" in str(
+                        sidebar.query_one("#session-bar", Label).content
+                    )
+                    assert len(list(sidebar.query(".user-msg"))) == 1
+                    assert app._pending_progress is None
+                    reloaded = app._session_mgr.get_session(session.id)
+                    assert reloaded is not None
+                    assert reloaded.current_page == 1
+
+                    # Compression finishing while streaming defers rebuild until stream ends
+                    for i in range(5):
+                        session.messages.append(
+                            ChatMessage(role="user", content=f"q{i}")
+                        )
+                        session.messages.append(
+                            ChatMessage(role="assistant", content=f"a{i}")
+                        )
+                    app._ai_service._rounds_since_compress = 5
+                    sidebar.append_user_message("Streaming question")
+                    assert len(list(sidebar.query(ChatBubble))) == 2
+
+                    async def _fake_stream_tokens():
+                        with patch.object(
+                            app._ai_service,
+                            "maybe_compress",
+                            AsyncMock(return_value=True),
+                        ):
+                            await app._maybe_compress_session()
+                        assert app._pending_chat_rebuild is True
+                        assert sidebar._streaming is True
+                        # Compressed summary replaces older messages before rebuild
+                        session.messages = session.messages[-2:]
+                        session.compressed_summary = "Compressed summary"
+                        yield "Streamed answer"
+
+                    with patch.object(
+                        app._ai_service,
+                        "maybe_compress",
+                        AsyncMock(return_value=False),
+                    ):
+                        await app._consume_stream(_fake_stream_tokens())
+                    await pilot.pause()
+                    assert app._pending_chat_rebuild is False
+                    assert sidebar._streaming is False
+                    # rebuild_chat replaced old user-msg bubbles with the 2 remaining messages
+                    assert len(list(sidebar.query(".user-msg"))) == 1
+
+        asyncio.run(_run())
+
+    def test_model_configured_cancels_rag_syncs_dimension_and_key_and_refreshes_index(
+        self, isolated_aura_env: Path
+    ):
+        pdf_path = _create_sample_pdf(isolated_aura_env / "reconfig.pdf", pages=2)
+        config = AppConfig(
+            ai=AIConfig(provider="openai", model="gpt-4o-mini", api_key=""),
+            embedding=EmbeddingConfig(provider="openai", api_key="", dimension=512),
+        )
+
+        async def _run():
+            gate = asyncio.Event()
+            ready_now = False
+            build_calls: list[tuple[str, int, str]] = []
+
+            async def _fake_build(
+                self, engine, book_path, on_progress=None, cancel_event=None
+            ):
+                nonlocal ready_now
+                build_calls.append(
+                    (
+                        self._config.provider,
+                        self._config.dimension,
+                        self._config.api_key,
+                    )
+                )
+                if len(build_calls) == 1:
+                    await gate.wait()
+                    return 0
+                ready_now = True
+                return 2
+
+            def _fake_status(self, book_path: str):
+                if ready_now:
+                    return SimpleNamespace(
+                        exists=True, ready=True, stale=False, chunk_count=2
+                    )
+                return SimpleNamespace(
+                    exists=False, ready=False, stale=False, chunk_count=0
+                )
+
+            with patch(
+                "aura.rag.RAGService.get_index_status", _fake_status
+            ), patch(
+                "aura.rag.RAGService.build_index", _fake_build
+            ):
+                app = AuraApp(file_path=pdf_path, config=config)
+                async with app.run_test() as pilot:
+                    if app._open_worker:
+                        await app._open_worker.wait()
+                    await pilot.pause()
+
+                    assert app._rag_worker is not None
+                    assert app._rag_worker.is_running
+                    old_worker = app._rag_worker
+                    old_cancel = app._rag_cancel_event
+                    assert old_cancel is not None
+
+                    # Switch to Ollama while old worker is running -> cancels old worker, sets dim=768
+                    app._on_model_configured(
+                        ModelConfigResult(
+                            provider="ollama",
+                            model="llama3",
+                            api_key="",
+                            api_base="",
+                            save_to_file=False,
+                        )
+                    )
+                    assert old_cancel.is_set()
+                    assert app.config.embedding.provider == "ollama"
+                    assert app.config.embedding.dimension == 768
+
+                    gate.set()
+                    for _ in range(100):
+                        if (
+                            len(build_calls) >= 2
+                            and app._rag_worker is not None
+                            and app._rag_worker is not old_worker
+                            and app._rag_worker.is_finished
+                        ):
+                            break
+                        await asyncio.sleep(0.01)
+                    await pilot.pause()
+                    assert old_worker.is_cancelled
+                    assert build_calls[-1] == ("ollama", 768, "")
+
+                    # Same-provider OpenAI config syncs api_key & refreshes failed index
+                    ready_now = False
+                    app.config.embedding.provider = "openai"
+                    app.config.embedding.model = "text-embedding-3-small"
+                    app.config.embedding.api_key = ""
+                    app.config.embedding.dimension = 512
+                    app._rag_failed = True
+                    app._on_model_configured(
+                        ModelConfigResult(
+                            provider="openai",
+                            model="gpt-4o-mini",
+                            api_key="sk-synced",
+                            api_base="",
+                            save_to_file=False,
+                        )
+                    )
+                    assert app.config.embedding.provider == "openai"
+                    assert app.config.embedding.dimension == 512
+                    assert app.config.embedding.api_key == "sk-synced"
+
+                    for _ in range(100):
+                        if len(build_calls) >= 3 and not app._rag_indexing:
+                            break
+                        await asyncio.sleep(0.01)
+                    await pilot.pause()
+                    assert build_calls[-1] == ("openai", 512, "sk-synced")
+                    assert "Index ready (2 chunks)" in str(
+                        app.query_one("#rag-status", Label).content
+                    )
+
+        asyncio.run(_run())
+
+    def test_search_dialog_dismiss_cancels_worker_and_ignores_stale_dialog(
+        self, isolated_aura_env: Path
+    ):
+        pdf_path = _create_sample_pdf(isolated_aura_env / "search_cancel.pdf", pages=3)
+        config = AppConfig(
+            ai=AIConfig(provider="openai", model="gpt-4o-mini", api_key="sk-test"),
+            embedding=EmbeddingConfig(dimension=3),
+        )
+
+        async def _run():
+            started = threading.Event()
+            release = threading.Event()
+
+            def _slow_search(self, query, *, case_sensitive=False, regex=False):
+                started.set()
+                release.wait(timeout=2.0)
+                return [(2, "stale match")]
+
+            with patch(
+                "aura.rag.RAGService.get_index_status",
+                return_value=SimpleNamespace(
+                    exists=True, ready=True, stale=False, chunk_count=3
+                ),
+            ), patch.object(PDFEngine, "search_text", _slow_search):
+                app = AuraApp(file_path=pdf_path, config=config)
+                async with app.run_test() as pilot:
+                    if app._open_worker:
+                        await app._open_worker.wait()
+                    await pilot.pause()
+
+                    await pilot.press("slash")
+                    await pilot.pause()
+                    dialog_a = app.screen
+                    assert isinstance(dialog_a, SearchDialog)
+                    dialog_a.query_one("#search-input", Input).value = "page_3"
+                    await pilot.press("enter")
+                    for _ in range(50):
+                        if started.is_set():
+                            break
+                        await asyncio.sleep(0.01)
+                    assert started.is_set()
+
+                    worker = app._search_worker
+                    assert worker is not None
+                    assert worker.is_running
+
+                    # Dismiss dialog A -> worker must be cancelled
+                    await pilot.press("escape")
+                    await pilot.pause()
+                    assert app._search_worker is None
+                    assert worker.is_cancelled or worker.is_finished
+
+                    release.set()
+                    await pilot.pause()
+
+                    # Open dialog B and ensure a stale _run_search scoped to dialog_a
+                    # does NOT populate dialog_b
+                    await pilot.press("slash")
+                    await pilot.pause()
+                    dialog_b = app.screen
+                    assert isinstance(dialog_b, SearchDialog)
+                    assert dialog_b is not dialog_a
+                    await app._run_search(
+                        app.query_one(PDFViewer).engine,
+                        "page_3",
+                        dialog=dialog_a,
+                    )
+                    assert len(dialog_b.query_one("#search-results", ListView).children) == 0
 
         asyncio.run(_run())

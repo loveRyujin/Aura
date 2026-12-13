@@ -26,7 +26,7 @@ from aura.ai_service import (
 )
 from aura.config import AIConfig
 from aura.rag import RetrievedChunk
-from aura.session import ChatMessage, ChatSession
+from aura.session import ChatMessage, ChatSession, SessionManager
 from aura.widgets.ai_sidebar import (
     AiMarkdownBubble,
     AISidebar,
@@ -272,6 +272,80 @@ class TestSystemPromptAndMessages:
         ]
         assert svc._rounds_since_compress == 1
 
+    def test_stream_response_rolls_back_user_message_on_error_and_cancel(self):
+        svc = AIService(AIConfig(provider="openai", model="gpt-4o-mini", api_key="sk-test"))
+        session = _make_session(num_rounds=1)
+        svc.bind_session(session)
+        initial_msgs = list(session.messages)
+
+        # Pre-stream API error rolls back user message
+        async def _run_pre_error():
+            with patch(
+                "aura.ai_service.acompletion",
+                AsyncMock(side_effect=RuntimeError("API down")),
+            ):
+                try:
+                    async for _ in svc.stream_response("Question failing early"):
+                        pass
+                except RuntimeError as exc:
+                    return str(exc)
+            return ""
+
+        assert asyncio.run(_run_pre_error()) == "API down"
+        assert session.messages == initial_msgs
+
+        # Mid-stream error rolls back user message
+        async def _mid_error_acompletion(**kwargs):
+            async def _gen():
+                yield SimpleNamespace(
+                    choices=[SimpleNamespace(delta=SimpleNamespace(content="partial"))]
+                )
+                raise RuntimeError("Stream broken")
+
+            return _gen()
+
+        async def _run_mid_error():
+            with patch("aura.ai_service.acompletion", side_effect=_mid_error_acompletion):
+                try:
+                    async for _ in svc.stream_response("Question failing mid-stream"):
+                        pass
+                except RuntimeError as exc:
+                    return str(exc)
+            return ""
+
+        assert asyncio.run(_run_mid_error()) == "Stream broken"
+        assert session.messages == initial_msgs
+
+        # Mid-stream cancellation rolls back user message
+        async def _slow_acompletion(**kwargs):
+            async def _gen():
+                yield SimpleNamespace(
+                    choices=[SimpleNamespace(delta=SimpleNamespace(content="tok1"))]
+                )
+                await asyncio.sleep(5)
+
+            return _gen()
+
+        async def _run_cancel():
+            with patch("aura.ai_service.acompletion", side_effect=_slow_acompletion):
+                got_token = asyncio.Event()
+
+                async def _consume():
+                    async for _ in svc.stream_response("Cancelled question"):
+                        got_token.set()
+
+                task = asyncio.create_task(_consume())
+                await got_token.wait()
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    return True
+            return False
+
+        assert asyncio.run(_run_cancel()) is True
+        assert session.messages == initial_msgs
+
 
 class TestMaybeCompress:
     """Tests for AIService.maybe_compress."""
@@ -405,6 +479,28 @@ class TestMaybeCompress:
         assert session.compressed_summary == ""
         assert len(session.messages) == 10
         assert svc._rounds_since_compress == 5
+
+    def test_second_compression_preserves_prior_summary_context(self):
+        svc = AIService(AIConfig())
+        session = _make_session(num_rounds=5)
+        session.compressed_summary = "First summary: book covers neural networks."
+        svc.bind_session(session)
+        svc._rounds_since_compress = 5
+
+        captured_prompt = ""
+
+        async def _fake_acompletion(**kwargs):
+            nonlocal captured_prompt
+            captured_prompt = kwargs["messages"][0]["content"]
+            return _fake_completion_result("Combined summary v2")
+
+        with patch("aura.ai_service.acompletion", side_effect=_fake_acompletion):
+            compressed = asyncio.run(svc.maybe_compress())
+
+        assert compressed is True
+        assert "Previous summary:\nFirst summary: book covers neural networks." in captured_prompt
+        assert "user: user-0" in captured_prompt
+        assert session.compressed_summary == "Combined summary v2"
 
 
 class _SidebarTestApp(App):
@@ -849,3 +945,57 @@ class TestPhase3AISidebar:
                 assert app.pin_events == [(1, True)]
 
         asyncio.run(_run())
+
+    def test_rag_status_escapes_markup_and_no_doc_blocked_hint(self):
+        async def _run():
+            app = _SidebarTestApp()
+            async with app.run_test() as pilot:
+                sidebar = app.query_one(AISidebar)
+                input_w = sidebar.query_one("#ai-input", ChatInput)
+
+                # Before any document is opened, blocked submit explains no document is loaded
+                assert sidebar._has_document is False
+                input_w.value = "Hello?"
+                sidebar._handle_input_submit()
+                await pilot.pause()
+                bubbles = list(sidebar.query(ChatBubble))
+                assert len(bubbles) == 1
+                assert "No document loaded. Press 'o' to open a document first." in str(
+                    bubbles[0].content
+                )
+
+                # Brackets / closing tags in error message do not raise MarkupError
+                sidebar.update_rag_status(
+                    "Index failed (current-page mode): [red][/v1/embeddings]",
+                    ready=False,
+                    allow_questions=True,
+                )
+                await pilot.pause()
+                assert sidebar._has_document is True
+                rag_label = sidebar.query_one("#rag-status", Label)
+                assert "[/v1/embeddings]" in str(rag_label.content)
+
+                # Once a document is loaded and indexing is in progress, blocked hint says indexing
+                sidebar.update_rag_status("Building index...", ready=False)
+                sidebar.show_index_blocked_hint()
+                await pilot.pause()
+                bubbles = list(sidebar.query(ChatBubble))
+                assert "still being built" in str(bubbles[-1].content)
+
+        asyncio.run(_run())
+
+    def test_toggle_message_pin_rejects_non_assistant_message(self, tmp_path):
+        mgr = SessionManager(base_dir=tmp_path / "sessions")
+        session = mgr.create_session("/tmp/book.pdf", "Pin Test")
+        session.messages.extend(
+            [
+                ChatMessage(role="user", content="Question"),
+                ChatMessage(role="assistant", content="Answer"),
+            ]
+        )
+        mgr.save_session(session)
+
+        assert mgr.toggle_message_pin(session, 0) is None
+        assert session.messages[0].pinned is False
+        assert mgr.toggle_message_pin(session, 1) is True
+        assert session.messages[1].pinned is True
