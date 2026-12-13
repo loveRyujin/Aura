@@ -1,0 +1,46 @@
+# Aura 开发路线与 TODO 清单
+
+> 当前状态：`v0.1.0 Alpha`（Phase 1 已完成并合并至 `main`，Ruff 0 报错，145 项测试全绿）
+
+---
+
+## 已完成（Phase 1：地基加固、性能修复与工具链升级）
+
+- [x] **路径归一化与原子写盘**：`PDFEngine`、`RAGService`、`BookmarkManager`、`RecentFileManager`、`SessionManager` 统一归一化路径；JSON 持久化改为临时文件 + `os.replace` 原子写入，书签增加 mtime 内存缓存
+- [x] **RAG 稳定性与异步化**：后台线程切块并隔离独立 PyMuPDF 句柄，校验模型名/维度/切片参数变更并重建 `vec_chunks`，支持 `cancel_event` 中断，索引失败自动降级为当前页对话模式
+- [x] **渲染引擎与阅读器性能**：拆分 `_doc_lock` / `_cache_lock`、无锁元数据读取、文本/图像有界 LRU 缓存、图像异步预取与 Resize 防抖重绘、连续滚动视口 DOM 回收
+- [x] **大 PDF 异步打开**：`_open_pdf` 异步化并即时反馈加载状态，直接恢复历史页码，隐藏状态延迟加载 TOC 且超大目录有界展开
+- [x] **AI 上下文与安全**：System Prompt 及 `/summary`、`/keypoints`、`/translate`、`/quiz` 注入当前页/章节上下文；对话历史压缩加锁防竞态；全面转义 Rich/Textual Markup；流式渲染按 40ms 节流
+- [x] **工程与依赖升级**：拆分弹窗至 `aura/widgets/modals.py`；同步 PyInstaller 打包脚本与 CI 烟雾测试；升级至 PyMuPDF 2.2 / Textual 8.2 / LiteLLM 1.113 / Pillow 13；引入 Ruff 并消除 Python 3.14 SWIG 退出警告
+
+---
+
+## Phase 2：阅读器核心体验打磨（近期优先 / `v0.3.0`）
+
+- [ ] **跳转历史栈（`Ctrl+o` / `Ctrl+i`）**：记录目录、书签、搜索、`g` 跳页前的阅读位置，支持一键后退与前进（`aura/widgets/pdf_viewer.py`、`aura/app.py`）
+- [ ] **搜索体验升级**：支持页内关键词高亮、主视图 `n` / `N` 跳转下一处/上一处匹配，以及大小写敏感与正则开关（`aura/pdf_engine.py`、`aura/widgets/search_dialog.py`）
+- [ ] **图像模式缩放**：补充 `+` / `-` / `0` 手动缩放及适应宽度/高度模式（`aura/widgets/pdf_viewer.py`）
+- [ ] **完整 Vim 导航键位**：增加 `j` / `k` 滚屏、`Ctrl+d` / `Ctrl+u` 半页滚动、`gg` / `G` 跳转首尾页（`aura/app.py`、`aura/widgets/pdf_viewer.py`）
+- [ ] **多格式电子书支持**：放开 `FileDialog` 过滤并适配 PyMuPDF 原生支持的 **EPUB / MOBI / XPS / CBZ** 格式（`aura/widgets/file_dialog.py`、`aura/pdf_engine.py`）
+
+---
+
+## Phase 3：AI 阅读能力质变（核心差异化 / `v0.4.0`）
+
+- [ ] **RAG 引用溯源一键跳转（Citation Jump）**：引导模型在回答中附带 `[p.42]` 页码标记，在 `AISidebar` 中支持点击或快捷键直达 `PDFViewer` 对应页并预览命中片段（`aura/ai_service.py`、`aura/widgets/ai_sidebar.py`）
+- [ ] **混合检索（FTS5 + `sqlite-vec`）**：引入 SQLite 原生 FTS5 全文检索并与向量检索结果做 RRF 融合排序，提升代码标识符、公式和专有名词召回率（`aura/vector_store.py`、`aura/rag.py`）
+- [ ] **多模态视觉问答（`/vision`）**：复用 `PDFEngine.render_page_image()` 将当前页渲染图发送给支持 Vision 的模型，解决复杂公式、架构图、表格与扫描版 PDF 阅读痛点（`aura/ai_service.py`、`aura/app.py`）
+- [ ] **上下文作用域切换与配置体验优化**：
+  - 侧栏支持显式切换作用域（当前页 / 当前章节 / 全书 RAG）
+  - 自动读取 `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` 等环境变量兜底，提供无配置首次启动向导
+  - 支持运行时切换模型与显示 Token 消耗统计
+- [ ] **对话输入增强**：侧栏输入框支持 `↑` / `↓` 历史提问翻阅与多行输入（`aura/widgets/ai_sidebar.py`）
+
+---
+
+## Phase 4：知识沉淀与工程分发（中长期 / `v0.5.0+`）
+
+- [ ] **书签升级为批注笔记 + Markdown 导出**：支持为书签与段落添加笔记，并将单书笔记与精选 AI 问答导出为结构化 Markdown（兼容 Obsidian / Logseq）
+- [ ] **统一存储与 XDG 目录规范**：统一使用本地 SQLite 管理会话、书签与最近阅读记录，按 `platformdirs` / XDG 规范拆分 `config`、`data` 与可清理 `cache`
+- [ ] **静态类型检查与质量门禁**：在开发依赖与 CI 中引入 `mypy` / `pyright` / `ty` 静态类型检查
+- [ ] **个性化与正式分发**：支持自定义配色主题与键位映射，完善发布流程并推进 PyPI 与 Homebrew 正式分发
