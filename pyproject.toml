@@ -15,27 +15,33 @@ classifiers = [
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Office/Business :: Office Suites",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Topic :: Text Processing :: Markup",
     "Topic :: Utilities",
 ]
 dependencies = [
-    "textual>=2.0.0",
-    "textual-image[textual]>=0.8.0",
-    "pillow>=10.3.0",
-    "pdf2image>=1.17.0",
-    "pymupdf>=1.25.0",
-    "pymupdf4llm>=0.0.17",
-    "pymupdf-layout>=1.27.0",
-    "litellm>=1.40.0",
-    "sqlite-vec>=0.1.6",
-    "numpy>=1.26.0",
+    "textual>=8.0.0",
+    "textual-image[textual]>=0.14.0",
+    "pillow>=12.0.0",
+    "pdf2image>=1.17.1",
+    "pymupdf>=2.2",
+    "pymupdf4llm>=2.2",
+    "litellm>=1.82.0",
+    "sqlite-vec>=0.1.9",
+    "numpy>=2.4.0",
 ]
 
 [project.optional-dependencies]
-build = ["pyinstaller>=6.0"]
-test = ["pytest>=8.0"]
+build = ["pyinstaller>=6.20"]
+test = ["pytest>=9.0"]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.0",
+    "ruff>=0.14",
+]
 
 [project.urls]
 Homepage = "https://github.com/loveRyujin/Aura"
@@ -48,3 +54,14 @@ aura = "aura.__main__:main"
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py313"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501"]

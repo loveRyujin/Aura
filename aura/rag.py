@@ -6,8 +6,8 @@ import asyncio
 import hashlib
 import os
 import threading
-from dataclasses import dataclass
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 from aura.chunker import chunk_document

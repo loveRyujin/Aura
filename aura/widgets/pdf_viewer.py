@@ -16,7 +16,6 @@ from enum import Enum
 from typing import TYPE_CHECKING
 
 import textual_image.renderable  # noqa: F401 — detect terminal caps before App starts
-
 from textual.app import App, ComposeResult
 from textual.containers import VerticalScroll
 from textual.dom import NoActiveAppError
@@ -553,7 +552,7 @@ class PDFViewer(Widget):
                     )
                     self._load_dynamic_pages(max_loaded + 1, next_end)
 
-            if self._pending_scroll_target is None:
+            if self._pending_scroll_target is None and not self._loading_pages:
                 self._update_visible_page()
             self._evict_far_pages()
         except Exception:

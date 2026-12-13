@@ -8,7 +8,8 @@ from rich.markup import escape as escape_markup
 from textual.app import ComposeResult
 from textual.containers import Vertical
 from textual.screen import ModalScreen
-from textual.widgets import Input as TextInput, Label, ListItem, ListView
+from textual.widgets import Input as TextInput
+from textual.widgets import Label, ListItem, ListView
 
 from aura.bookmarks import Bookmark
 

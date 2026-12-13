@@ -1,6 +1,5 @@
 """Tests for session.py - ChatSession and SessionManager."""
 
-import json
 import os
 import tempfile
 from pathlib import Path

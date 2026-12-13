@@ -20,7 +20,10 @@ jobs:
           python-version: "3.13"
 
       - name: Sync dependencies
-        run: uv sync --extra test --extra build
+        run: uv sync --locked --extra test --extra build --group dev
+
+      - name: Lint with ruff
+        run: uv run ruff check aura tests
 
       - name: Run tests
         run: uv run pytest -q

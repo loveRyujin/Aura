@@ -6,7 +6,6 @@ import tempfile
 import threading
 from pathlib import Path
 
-from aura.chunker import Chunk
 from aura.config import EmbeddingConfig
 from aura.rag import RAGService, RetrievedChunk
 

@@ -85,7 +85,7 @@ class VectorStore:
     ) -> None:
         with self._lock:
             conn = self._get_conn()
-            for chunk, emb in zip(chunks, embeddings):
+            for chunk, emb in zip(chunks, embeddings, strict=True):
                 rowid = chunk.chunk_index
                 conn.execute(
                     "INSERT INTO chunks (id, page, section, text, chunk_index) "

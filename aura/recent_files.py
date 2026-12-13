@@ -6,7 +6,7 @@ import json
 import os
 import tempfile
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 _DEFAULT_PATH = Path.home() / ".config" / "aura" / "recent_files.json"
@@ -67,7 +67,7 @@ class RecentFileManager:
         records = self._load_all()
         target = _normalize_path(path)
         title = Path(target).name if target else ""
-        now = datetime.now(timezone.utc).isoformat()
+        now = datetime.now(UTC).isoformat()
 
         updated = False
         for item in records:

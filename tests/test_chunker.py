@@ -1,8 +1,7 @@
 """Tests for chunker.py - Document chunking functions."""
 
-import pytest
 
-from aura.chunker import _split_paragraphs, _merge_and_split, _sliding_window
+from aura.chunker import _merge_and_split, _sliding_window, _split_paragraphs
 
 
 class TestSplitParagraphs:

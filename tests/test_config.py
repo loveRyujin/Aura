@@ -4,14 +4,10 @@ import os
 import tempfile
 from pathlib import Path
 
-import pytest
-
 from aura.config import (
     AIConfig,
     AppConfig,
     EmbeddingConfig,
-    PROVIDER_DEFAULTS,
-    EMBEDDING_PROVIDER_DEFAULTS,
 )
 
 

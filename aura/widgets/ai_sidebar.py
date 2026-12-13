@@ -6,7 +6,7 @@ import re
 
 from rich.markup import escape as escape_markup
 from textual.app import ComposeResult
-from textual.containers import Horizontal, VerticalScroll
+from textual.containers import VerticalScroll
 from textual.events import MouseDown, MouseMove, MouseUp
 from textual.message import Message
 from textual.timer import Timer

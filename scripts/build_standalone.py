@@ -43,7 +43,6 @@ def build() -> None:
         "--hidden-import=pdf2image",
         "--hidden-import=pymupdf",
         "--hidden-import=pymupdf4llm",
-        "--hidden-import=pymupdf_layout",
         "--hidden-import=sqlite_vec",
         "--hidden-import=textual",
         "--hidden-import=textual_image",

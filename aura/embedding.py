@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from aura.config import EmbeddingConfig
-
 from litellm import aembedding
+
+from aura.config import EmbeddingConfig
 
 _BATCH_SIZE = 50
 

@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
+import os
+import threading
 from collections import OrderedDict
 from dataclasses import dataclass
-import os
 from pathlib import Path
-import threading
 from typing import Any
 
 import pymupdf
@@ -67,7 +67,9 @@ class PDFEngine:
                 self._cache.move_to_end(page_num)
                 return self._cache[page_num]
 
-            md = pymupdf4llm.to_markdown(self._doc, pages=[page_num])
+            md = pymupdf4llm.to_markdown(
+                self._doc, pages=[page_num], use_ocr=False
+            )
             if self._max_text_cache > 0:
                 self._cache[page_num] = md
                 self._cache.move_to_end(page_num)
@@ -159,7 +161,9 @@ class PDFEngine:
             if total == 0:
                 return ""
             pages = list(range(total))
-            return pymupdf4llm.to_markdown(self._doc, pages=pages)
+            return pymupdf4llm.to_markdown(
+                self._doc, pages=pages, use_ocr=False
+            )
 
     def get_page_range_text(self, start: int, end: int) -> str:
         """Return Markdown for a range of pages [start, end) (0-indexed)."""
@@ -169,7 +173,9 @@ class PDFEngine:
             if start >= end:
                 return ""
             pages = list(range(start, end))
-            return pymupdf4llm.to_markdown(self._doc, pages=pages)
+            return pymupdf4llm.to_markdown(
+                self._doc, pages=pages, use_ocr=False
+            )
 
     def render_page_pixmap(self, page_num: int, width: int) -> pymupdf.Pixmap:
         """Rasterize a page to a Pixmap scaled to fit the given width in pixels."""

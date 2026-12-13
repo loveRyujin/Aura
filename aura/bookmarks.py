@@ -6,7 +6,7 @@ import json
 import os
 import tempfile
 from dataclasses import asdict, dataclass, replace
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 _DEFAULT_PATH = Path.home() / ".config" / "aura" / "bookmarks.json"
@@ -84,7 +84,7 @@ class BookmarkManager:
             book_path=target,
             page=page,
             title=title.strip() or f"p.{page + 1}",
-            created_at=datetime.now(timezone.utc).isoformat(),
+            created_at=datetime.now(UTC).isoformat(),
         )
         records.append(bookmark)
         self._save_all(records)
