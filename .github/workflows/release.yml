@@ -61,7 +61,7 @@ jobs:
         run: uv build
 
       - name: Upload Python distribution artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: python-dist
           path: dist/*
@@ -123,7 +123,7 @@ jobs:
           Compress-Archive -Path dist\aura.exe -DestinationPath "release-assets/aura-${{ matrix.target }}.zip"
 
       - name: Upload binary archive
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: binary-${{ matrix.target }}
           path: release-assets/*
