@@ -2,12 +2,19 @@
 
 import asyncio
 import os
+import sqlite3
 import tempfile
 import threading
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from litellm.types.utils import Embedding
 
 from aura.config import EmbeddingConfig
+from aura.embedding import EmbeddingService
 from aura.rag import RAGService, RetrievedChunk
+from aura.vector_store import VectorStore
 
 
 class FakeEngine:
@@ -259,3 +266,154 @@ class TestRAGService:
 
             assert len(hits) >= 1
             assert "Paragraph one" in hits[0].text
+
+    def test_build_index_heals_empty_db_with_mismatched_vec_dimension(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            book_path = Path(tmpdir) / "book.pdf"
+            book_path.write_text("test")
+            db_path = Path(tmpdir) / "index.db"
+
+            # Simulate an aborted earlier run that created vec_chunks(512) with 0 chunks
+            broken_store = VectorStore(db_path, dimension=512)
+            broken_store.clear()
+            assert broken_store.is_indexed() is False
+            broken_store.close()
+            assert db_path.exists()
+
+            raw = sqlite3.connect(str(db_path))
+            pre_schema = raw.execute(
+                "SELECT sql FROM sqlite_master WHERE name = 'vec_chunks'"
+            ).fetchone()[0]
+            raw.close()
+            assert "float[512]" in pre_schema
+
+            rag = RAGService(
+                EmbeddingConfig(
+                    provider="ollama",
+                    model="nomic-embed-text",
+                    dimension=768,
+                )
+            )
+            rag._embedder = FakeEmbedder(768)
+            rag._db_path = lambda _: db_path
+            engine = FakeEngine(book_path)
+
+            pre_status = rag.get_index_status(str(book_path))
+            assert pre_status.exists is False
+            assert pre_status.ready is False
+            assert pre_status.stale is False
+
+            count = asyncio.run(rag.build_index(engine, str(book_path)))
+            post_status = rag.get_index_status(str(book_path))
+            hits = asyncio.run(rag.retrieve("Paragraph", str(book_path)))
+            rag.close()
+
+            assert count > 0
+            assert post_status.ready is True
+            assert post_status.stale is False
+            assert len(hits) > 0
+
+            raw = sqlite3.connect(str(db_path))
+            post_schema = raw.execute(
+                "SELECT sql FROM sqlite_master WHERE name = 'vec_chunks'"
+            ).fetchone()[0]
+            raw.close()
+            assert "float[768]" in post_schema
+
+
+class TestEmbeddingService:
+    def test_ollama_omits_dimensions_kwarg_while_openai_includes_it(self, monkeypatch):
+        recorded_calls: list[dict] = []
+
+        async def _fake_aembedding(**kwargs):
+            recorded_calls.append(kwargs)
+            return SimpleNamespace(
+                data=[{"index": 0, "embedding": [0.1, 0.2]}]
+            )
+
+        monkeypatch.setattr("aura.embedding.aembedding", _fake_aembedding)
+
+        ollama_svc = EmbeddingService(
+            EmbeddingConfig(provider="ollama", model="nomic-embed-text", dimension=768)
+        )
+        openai_svc = EmbeddingService(
+            EmbeddingConfig(
+                provider="openai",
+                model="text-embedding-3-small",
+                api_key="sk-test",
+                dimension=512,
+            )
+        )
+
+        asyncio.run(ollama_svc.embed_query("hello"))
+        asyncio.run(openai_svc.embed_query("hello"))
+
+        assert "dimensions" not in recorded_calls[0]
+        assert recorded_calls[0]["model"] == "ollama/nomic-embed-text"
+        assert recorded_calls[1]["dimensions"] == 512
+
+    def test_embed_texts_sorts_out_of_order_response_by_index(self, monkeypatch):
+        async def _fake_aembedding(**kwargs):
+            return SimpleNamespace(
+                data=[
+                    {"index": 2, "embedding": [3.0]},
+                    {"index": 0, "embedding": [1.0]},
+                    {"index": 1, "embedding": [2.0]},
+                ]
+            )
+
+        monkeypatch.setattr("aura.embedding.aembedding", _fake_aembedding)
+        svc = EmbeddingService(EmbeddingConfig(provider="ollama", dimension=1))
+
+        vectors = asyncio.run(svc.embed_texts(["a", "b", "c"]))
+        assert vectors == [[1.0], [2.0], [3.0]]
+
+    def test_embed_texts_sorts_litellm_embedding_models_by_index(self, monkeypatch):
+        async def _fake_aembedding(**kwargs):
+            return SimpleNamespace(
+                data=[
+                    Embedding(embedding=[2.0], index=1, object="embedding"),
+                    Embedding(embedding=[1.0], index=0, object="embedding"),
+                ]
+            )
+
+        monkeypatch.setattr("aura.embedding.aembedding", _fake_aembedding)
+        svc = EmbeddingService(EmbeddingConfig(provider="ollama", dimension=1))
+
+        vectors = asyncio.run(svc.embed_texts(["first", "second"]))
+        assert vectors == [[1.0], [2.0]]
+
+    def test_embed_texts_preserves_order_when_index_missing(self, monkeypatch):
+        async def _fake_aembedding(**kwargs):
+            return SimpleNamespace(
+                data=[
+                    {"embedding": [9.0]},
+                    {"embedding": [8.0]},
+                ]
+            )
+
+        monkeypatch.setattr("aura.embedding.aembedding", _fake_aembedding)
+        svc = EmbeddingService(EmbeddingConfig(provider="ollama", dimension=1))
+
+        vectors = asyncio.run(svc.embed_texts(["first", "second"]))
+        assert vectors == [[9.0], [8.0]]
+
+    def test_embed_texts_raises_on_length_mismatch(self, monkeypatch):
+        async def _short_aembedding(**kwargs):
+            return SimpleNamespace(data=[{"index": 0, "embedding": [1.0]}])
+
+        monkeypatch.setattr("aura.embedding.aembedding", _short_aembedding)
+        svc = EmbeddingService(EmbeddingConfig(provider="ollama", dimension=1))
+
+        with pytest.raises(ValueError, match="Expected 2 embeddings, got 1"):
+            asyncio.run(svc.embed_texts(["a", "b"]))
+
+    def test_embed_query_raises_on_empty_response(self, monkeypatch):
+        async def _empty_aembedding(**kwargs):
+            return SimpleNamespace(data=[])
+
+        monkeypatch.setattr("aura.embedding.aembedding", _empty_aembedding)
+        svc = EmbeddingService(EmbeddingConfig(provider="ollama", dimension=1))
+
+        with pytest.raises(ValueError, match="no data"):
+            asyncio.run(svc.embed_query("hello"))

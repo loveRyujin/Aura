@@ -2,11 +2,29 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from litellm import aembedding
 
 from aura.config import EmbeddingConfig
 
 _BATCH_SIZE = 50
+
+
+def _get_item_index(item: Any) -> int | None:
+    """Return an embedding item's index if present, otherwise None."""
+    if callable(getattr(item, "get", None)):
+        idx = item.get("index")
+    else:
+        idx = getattr(item, "index", None)
+    return int(idx) if idx is not None else None
+
+
+def _indexed_sort_key(pair: tuple[int, Any]) -> int:
+    """Sort embedding items by explicit index, falling back to response order."""
+    fallback, item = pair
+    idx = _get_item_index(item)
+    return idx if idx is not None else fallback
 
 
 class EmbeddingService:
@@ -21,18 +39,30 @@ class EmbeddingService:
         for start in range(0, len(texts), _BATCH_SIZE):
             batch = texts[start : start + _BATCH_SIZE]
             response = await self._call(batch)
-            all_embeddings.extend(
-                item["embedding"] for item in response.data
-            )
+            data = list(response.data or [])
+            if any(_get_item_index(item) is not None for item in data):
+                data = [
+                    item
+                    for _, item in sorted(enumerate(data), key=_indexed_sort_key)
+                ]
+            batch_embeddings = [item["embedding"] for item in data]
+            if len(batch_embeddings) != len(batch):
+                raise ValueError(
+                    f"Expected {len(batch)} embeddings, got {len(batch_embeddings)}"
+                )
+            all_embeddings.extend(batch_embeddings)
         return all_embeddings
 
     async def embed_query(self, text: str) -> list[float]:
         """Embed a single query string."""
         response = await self._call([text])
-        return response.data[0]["embedding"]
+        data = response.data or []
+        if not data:
+            raise ValueError("Embedding response contained no data")
+        return data[0]["embedding"]
 
     async def _call(self, inputs: list[str]):
-        kwargs: dict = {
+        kwargs: dict[str, Any] = {
             "model": self._config.resolved_model,
             "input": inputs,
         }
@@ -42,6 +72,6 @@ class EmbeddingService:
         api_base = self._config.resolved_api_base
         if api_base:
             kwargs["api_base"] = api_base
-        if self._config.dimension:
+        if self._config.dimension and self._config.provider != "ollama":
             kwargs["dimensions"] = self._config.dimension
         return await aembedding(**kwargs)

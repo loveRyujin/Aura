@@ -5,6 +5,7 @@ import tempfile
 from pathlib import Path
 
 from aura.config import (
+    EMBEDDING_PROVIDER_DEFAULTS,
     AIConfig,
     AppConfig,
     EmbeddingConfig,
@@ -228,8 +229,38 @@ model = "nomic-embed-text"
             assert config.ai.provider == "ollama"
             assert config.embedding.provider == "ollama"
             assert config.embedding.model == "nomic-embed-text"
+            assert config.embedding.dimension == 768
 
             os.unlink(f.name)
+
+    def test_load_openai_ai_uses_512_embedding_dimension(self, tmp_path: Path):
+        cfg_file = tmp_path / "openai.toml"
+        cfg_file.write_text('[ai]\nprovider = "openai"\n', encoding="utf-8")
+
+        config = AppConfig.load(path=cfg_file)
+        assert config.ai.provider == "openai"
+        assert config.embedding.provider == "openai"
+        assert config.embedding.dimension == 512
+
+    def test_load_explicit_embedding_dimension_overrides_provider_default(
+        self, tmp_path: Path
+    ):
+        cfg_file = tmp_path / "custom_dim.toml"
+        cfg_file.write_text(
+            '[ai]\nprovider = "ollama"\n\n[embedding]\ndimension = 384\n',
+            encoding="utf-8",
+        )
+
+        config = AppConfig.load(path=cfg_file)
+        assert config.embedding.provider == "ollama"
+        assert config.embedding.dimension == 384
+
+    def test_embedding_provider_defaults_include_dimensions(self):
+        assert EMBEDDING_PROVIDER_DEFAULTS["ollama"]["dimension"] == "768"
+        assert EMBEDDING_PROVIDER_DEFAULTS["openai"]["dimension"] == "512"
+        assert EmbeddingConfig.default_dimension_for("ollama") == 768
+        assert EmbeddingConfig.default_dimension_for("openai") == 512
+        assert EmbeddingConfig().dimension == 512
 
 
 class TestConfigEnvAndSave:

@@ -158,3 +158,26 @@ class TestMergeAndSplit:
         result = _merge_and_split(paragraphs, 50, 0)
         # Should be split
         assert all(len(chunk) <= 50 for chunk in result)
+
+    def test_consecutive_near_limit_paragraphs_never_exceed_chunk_size(self):
+        chunk_size = 1024
+        overlap = 128
+        paragraphs = ["A" * 1000, "B" * 1000, "C" * 1000]
+        result = _merge_and_split(paragraphs, chunk_size, overlap)
+
+        assert result == ["A" * 1000, "B" * 1000, "C" * 1000]
+        assert all(len(chunk) <= chunk_size for chunk in result)
+
+    def test_overlap_seed_slices_tail_when_it_fits_chunk_size(self):
+        chunk_size = 1024
+        overlap = 128
+        first = "X" * 700 + "TAIL" * 32  # 828 chars, tail 128 chars = "TAIL" * 32
+        second = "B" * 800
+        third = "C" * 800
+        result = _merge_and_split([first, second, third], chunk_size, overlap)
+
+        assert len(result) == 3
+        assert result[0] == first
+        assert result[1] == ("TAIL" * 32) + "\n\n" + second
+        assert result[2] == ("B" * 128) + "\n\n" + third
+        assert all(len(chunk) <= chunk_size for chunk in result)

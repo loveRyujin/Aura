@@ -59,8 +59,16 @@ PROVIDER_DEFAULTS: dict[str, dict[str, str]] = {
 }
 
 EMBEDDING_PROVIDER_DEFAULTS: dict[str, dict[str, str]] = {
-    "ollama": {"api_base": "http://localhost:11434", "model": "nomic-embed-text"},
-    "openai": {"api_base": "", "model": "text-embedding-3-small"},
+    "ollama": {
+        "api_base": "http://localhost:11434",
+        "model": "nomic-embed-text",
+        "dimension": "768",
+    },
+    "openai": {
+        "api_base": "",
+        "model": "text-embedding-3-small",
+        "dimension": "512",
+    },
 }
 
 
@@ -110,6 +118,12 @@ class EmbeddingConfig:
     chunk_size: int = 1024
     chunk_overlap: int = 128
     top_k: int = 5
+
+    @classmethod
+    def default_dimension_for(cls, provider: str) -> int:
+        """Return the default embedding dimension for *provider*."""
+        defaults = EMBEDDING_PROVIDER_DEFAULTS.get(provider, {})
+        return int(defaults.get("dimension", cls.dimension))
 
     @property
     def resolved_model(self) -> str:
@@ -281,6 +295,7 @@ class AppConfig:
         emb_data = data.get("embedding", {})
         emb_provider = emb_data.get("provider", default_emb_provider)
         emb_defaults = EMBEDDING_PROVIDER_DEFAULTS.get(emb_provider, {})
+        default_dimension = EmbeddingConfig.default_dimension_for(emb_provider)
         embedding = EmbeddingConfig(
             provider=emb_provider,
             model=emb_data.get(
@@ -288,7 +303,7 @@ class AppConfig:
             ),
             api_key=emb_data.get("api_key", EmbeddingConfig.api_key),
             api_base=emb_data.get("api_base", EmbeddingConfig.api_base),
-            dimension=emb_data.get("dimension", EmbeddingConfig.dimension),
+            dimension=emb_data.get("dimension", default_dimension),
             chunk_size=emb_data.get("chunk_size", EmbeddingConfig.chunk_size),
             chunk_overlap=emb_data.get("chunk_overlap", EmbeddingConfig.chunk_overlap),
             top_k=emb_data.get("top_k", EmbeddingConfig.top_k),

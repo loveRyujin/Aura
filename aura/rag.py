@@ -137,7 +137,7 @@ class RAGService:
             status = await asyncio.to_thread(self.get_index_status, normalized)
             if status.ready:
                 return 0
-            if status.stale:
+            if status.stale or await asyncio.to_thread(store._db_path.exists):
                 await asyncio.to_thread(store.clear)
 
             chunks = await asyncio.to_thread(

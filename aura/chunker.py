@@ -89,14 +89,13 @@ def _merge_and_split(
         candidate_len = buf_len + len(para) + (2 if buffer else 0)
         if candidate_len > chunk_size and buffer:
             results.append("\n\n".join(buffer))
-            # Keep last paragraph as overlap seed
-            if overlap > 0 and buffer:
-                last = buffer[-1]
-                buffer.clear()
-                buffer.append(last)
-                buf_len = len(last)
+            # Keep only the trailing overlap tail if it fits alongside the next paragraph
+            seed = buffer[-1][-overlap:] if overlap > 0 else ""
+            if seed and len(seed) + len(para) + 2 <= chunk_size:
+                buffer = [seed]
+                buf_len = len(seed)
             else:
-                buffer.clear()
+                buffer = []
                 buf_len = 0
 
         buffer.append(para)
