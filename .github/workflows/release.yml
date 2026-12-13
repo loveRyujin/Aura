@@ -1,0 +1,155 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify version, lint, and tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          python-version: "3.13"
+
+      - name: Sync dev dependencies
+        run: uv sync --locked --group dev
+
+      - name: Verify tag matches package version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          uv run python -c "
+          import os, tomllib, aura
+          expected = os.environ['GITHUB_REF_NAME'].removeprefix('v')
+          with open('pyproject.toml', 'rb') as f:
+              pkg_ver = tomllib.load(f)['project']['version']
+          assert pkg_ver == expected, f'pyproject.toml version {pkg_ver!r} != tag {expected!r}'
+          assert aura.__version__ == expected, f'aura.__version__ {aura.__version__!r} != tag {expected!r}'
+          print(f'Verified version {expected}')
+          "
+
+      - name: Lint with ruff
+        run: uv run ruff check aura tests
+
+      - name: Run tests
+        run: uv run pytest -q
+
+  build-dist:
+    name: Build wheel and sdist
+    needs: verify
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          python-version: "3.13"
+
+      - name: Build Python packages
+        run: uv build
+
+      - name: Upload Python distribution artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-dist
+          path: dist/*
+
+  build-binaries:
+    name: Build binary (${{ matrix.target }})
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+            archive: tar.gz
+          - os: macos-latest
+            target: macos-arm64
+            archive: tar.gz
+          - os: windows-latest
+            target: windows-x86_64
+            archive: zip
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          python-version: "3.13"
+
+      - name: Sync build dependencies
+        run: uv sync --locked --extra build
+
+      - name: Build standalone binary
+        run: uv run python scripts/build_standalone.py
+
+      - name: Smoke-test binary (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: ./dist/aura --help
+
+      - name: Smoke-test binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: .\dist\aura.exe --help
+
+      - name: Archive binary (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p release-assets
+          tar -C dist -czf "release-assets/aura-${{ matrix.target }}.tar.gz" aura
+
+      - name: Archive binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force release-assets | Out-Null
+          Compress-Archive -Path dist\aura.exe -DestinationPath "release-assets/aura-${{ matrix.target }}.zip"
+
+      - name: Upload binary archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: binary-${{ matrix.target }}
+          path: release-assets/*
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-dist, build-binaries]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        working-directory: release-files
+        run: sha256sum * > SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-files/*
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}

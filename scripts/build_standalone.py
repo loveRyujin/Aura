@@ -39,6 +39,7 @@ def build() -> None:
         "--hidden-import=aura.widgets.toc_panel",
         "--hidden-import=aura.widgets.file_dialog",
         "--hidden-import=aura.widgets.search_dialog",
+        "--hidden-import=aura.widgets.modals",
         "--hidden-import=litellm",
         "--hidden-import=pdf2image",
         "--hidden-import=pymupdf",
