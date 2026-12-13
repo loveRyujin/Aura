@@ -1,6 +1,7 @@
 """Tests for session.py - ChatSession and SessionManager."""
 
 import json
+import os
 import tempfile
 from pathlib import Path
 
@@ -184,3 +185,47 @@ class TestSessionManager:
             # Should not raise
             mgr.save_session(None)
             mgr.save_session()  # No args, uses active_session
+
+    def test_path_normalization_matches_relative_and_absolute(self, monkeypatch):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            books_dir = Path(tmpdir) / "books"
+            books_dir.mkdir()
+            abs_book = str(books_dir / "book.pdf")
+            dotdot_book = str(books_dir / ".." / "books" / "book.pdf")
+
+            assert _book_hash(dotdot_book) == _book_hash(abs_book)
+
+            mgr = SessionManager(base_dir=Path(tmpdir) / "sessions")
+            session = mgr.create_session(dotdot_book, "Normalized Session")
+            assert session.book_path == abs_book
+            assert len(mgr.list_sessions(abs_book)) == 1
+            assert mgr.get_or_create_for_book(abs_book).id == session.id
+
+            monkeypatch.chdir(books_dir)
+            cwd_book = os.path.abspath("book.pdf")
+            assert _book_hash("./book.pdf") == _book_hash(cwd_book)
+
+            rel_session = mgr.create_session("./book.pdf", "Relative Session")
+            assert rel_session.book_path == cwd_book
+            assert mgr.get_or_create_for_book("../books/book.pdf").id == rel_session.id
+
+    def test_atomic_write_cleans_up_temp_file_on_error(self, monkeypatch):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mgr = SessionManager(base_dir=Path(tmpdir))
+            session = mgr.create_session("/path/to/book.pdf", "Original")
+            session.current_page = 3
+            mgr.save_session(session)
+
+            def fail_replace(src, dst):
+                raise OSError("simulated replace failure")
+
+            monkeypatch.setattr("aura.session.os.replace", fail_replace)
+
+            session.current_page = 99
+            with pytest.raises(OSError):
+                mgr.save_session(session)
+
+            assert list(Path(tmpdir).glob("*.tmp")) == []
+            reloaded = SessionManager(base_dir=Path(tmpdir)).get_session(session.id)
+            assert reloaded is not None
+            assert reloaded.current_page == 3

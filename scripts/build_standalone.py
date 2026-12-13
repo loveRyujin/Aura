@@ -1,9 +1,11 @@
 """Build script to package Aura as a standalone executable via PyInstaller."""
 
-import litellm
-import PyInstaller.__main__
+import os
 import sys
 from pathlib import Path
+
+import litellm
+import PyInstaller.__main__
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -14,13 +16,23 @@ def build() -> None:
         "--name=aura",
         "--onefile",
         "--console",
-        f"--add-data={ROOT / 'aura' / 'styles' / 'app.tcss'}:aura/styles",
+        f"--add-data={ROOT / 'aura' / 'styles' / 'app.tcss'}{os.pathsep}aura/styles",
         "--collect-all=litellm",
+        "--collect-all=sqlite_vec",
+        "--collect-all=textual_image",
+        "--collect-submodules=aura",
         "--hidden-import=aura",
         "--hidden-import=aura.app",
         "--hidden-import=aura.config",
         "--hidden-import=aura.pdf_engine",
         "--hidden-import=aura.ai_service",
+        "--hidden-import=aura.rag",
+        "--hidden-import=aura.vector_store",
+        "--hidden-import=aura.chunker",
+        "--hidden-import=aura.embedding",
+        "--hidden-import=aura.session",
+        "--hidden-import=aura.bookmarks",
+        "--hidden-import=aura.recent_files",
         "--hidden-import=aura.widgets",
         "--hidden-import=aura.widgets.pdf_viewer",
         "--hidden-import=aura.widgets.ai_sidebar",
@@ -28,9 +40,13 @@ def build() -> None:
         "--hidden-import=aura.widgets.file_dialog",
         "--hidden-import=aura.widgets.search_dialog",
         "--hidden-import=litellm",
+        "--hidden-import=pdf2image",
         "--hidden-import=pymupdf",
         "--hidden-import=pymupdf4llm",
+        "--hidden-import=pymupdf_layout",
+        "--hidden-import=sqlite_vec",
         "--hidden-import=textual",
+        "--hidden-import=textual_image",
         f"--distpath={ROOT / 'dist'}",
         f"--workpath={ROOT / 'build'}",
         f"--specpath={ROOT}",

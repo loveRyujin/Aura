@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 
@@ -37,6 +38,14 @@ class SlashCommand:
     name: str
     description: str
     prompt_template: str
+    needs_page_context: bool = False
+
+
+@dataclass
+class ParsedSlashCommand:
+    name: str
+    expanded_prompt: str
+    needs_page_context: bool
 
 
 SLASH_COMMANDS: dict[str, SlashCommand] = {
@@ -44,6 +53,7 @@ SLASH_COMMANDS: dict[str, SlashCommand] = {
         name="summary",
         description="Summarize current page / section",
         prompt_template="Please provide a concise summary of the following content.",
+        needs_page_context=True,
     ),
     "keypoints": SlashCommand(
         name="keypoints",
@@ -51,6 +61,7 @@ SLASH_COMMANDS: dict[str, SlashCommand] = {
         prompt_template=(
             "Extract the key points from the following content as a bullet-point list."
         ),
+        needs_page_context=True,
     ),
     "translate": SlashCommand(
         name="translate",
@@ -60,11 +71,13 @@ SLASH_COMMANDS: dict[str, SlashCommand] = {
             "If it is in Chinese, translate to English; if in English, translate to Chinese. "
             "{args}"
         ),
+        needs_page_context=True,
     ),
     "explain": SlashCommand(
         name="explain",
         description="Explain a concept in context",
         prompt_template="Explain the concept of '{args}' based on the current context.",
+        needs_page_context=False,
     ),
     "quiz": SlashCommand(
         name="quiz",
@@ -72,21 +85,34 @@ SLASH_COMMANDS: dict[str, SlashCommand] = {
         prompt_template=(
             "Generate 3-5 quiz questions (with answers) based on the following content."
         ),
+        needs_page_context=True,
     ),
 }
 
 
-def expand_slash_command(raw_input: str) -> str | None:
-    """If *raw_input* starts with ``/cmd``, return expanded prompt; else None."""
-    if not raw_input.startswith("/"):
+def parse_slash_command(raw_input: str) -> ParsedSlashCommand | None:
+    """If *raw_input* starts with ``/cmd``, return parsed command details; else None."""
+    stripped = raw_input.strip()
+    if not stripped.startswith("/"):
         return None
-    parts = raw_input.split(maxsplit=1)
+    parts = stripped.split(maxsplit=1)
     cmd_name = parts[0][1:]
     args = parts[1] if len(parts) > 1 else ""
     cmd = SLASH_COMMANDS.get(cmd_name)
     if not cmd:
         return None
-    return cmd.prompt_template.replace("{args}", args).strip()
+    expanded = cmd.prompt_template.replace("{args}", args).strip()
+    return ParsedSlashCommand(
+        name=cmd.name,
+        expanded_prompt=expanded,
+        needs_page_context=cmd.needs_page_context,
+    )
+
+
+def expand_slash_command(raw_input: str) -> str | None:
+    """If *raw_input* starts with ``/cmd``, return expanded prompt; else None."""
+    parsed = parse_slash_command(raw_input)
+    return parsed.expanded_prompt if parsed else None
 
 # ── Compression prompt ───────────────────────────────────────────
 
@@ -109,6 +135,7 @@ class AIService:
         self._metadata = PDFMetadata()
         self._session: ChatSession | None = None
         self._rounds_since_compress: int = 0
+        self._compress_lock = asyncio.Lock()
 
     # ── Session binding ──────────────────────────────────────────
 
@@ -148,9 +175,14 @@ class AIService:
         self,
         user_input: str,
         rag_context: str = "",
+        page_context: str = "",
     ) -> AsyncIterator[str]:
         """Stream an AI response token by token."""
-        messages = self._build_messages(user_input, rag_context)
+        messages = self._build_messages(
+            user_input,
+            rag_context=rag_context,
+            page_context=page_context,
+        )
 
         if self._session:
             self._session.messages.append(
@@ -187,42 +219,53 @@ class AIService:
 
     # ── Context compression ──────────────────────────────────────
 
-    async def maybe_compress(self) -> None:
+    async def maybe_compress(self) -> bool:
         """Compress history if it exceeds the threshold."""
-        if not self._session:
-            return
-        keep = _RECENT_ROUNDS * 2
-        if len(self._session.messages) <= keep or self._rounds_since_compress < 5:
-            return
+        async with self._compress_lock:
+            session = self._session
+            if not session:
+                return False
+            keep = _RECENT_ROUNDS * 2
+            if len(session.messages) <= keep or self._rounds_since_compress < 5:
+                return False
 
-        older = self._session.messages[:-keep]
-        conversation_text = "\n".join(
-            f"{m.role}: {m.content}" for m in older
-        )
+            older_count = len(session.messages) - keep
+            older = session.messages[:older_count]
+            conversation_text = "\n".join(
+                f"{m.role}: {m.content}" for m in older
+            )
 
-        try:
-            kwargs: dict = {
-                "model": self._config.resolved_model,
-                "messages": [
-                    {"role": "user", "content": _COMPRESS_PROMPT + conversation_text}
-                ],
-                "temperature": 0.3,
-                "max_tokens": 1024,
-                "stream": False,
-            }
-            if self._config.api_key:
-                kwargs["api_key"] = self._config.api_key
-            api_base = self._config.resolved_api_base
-            if api_base:
-                kwargs["api_base"] = api_base
+            try:
+                kwargs: dict = {
+                    "model": self._config.resolved_model,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": _COMPRESS_PROMPT + conversation_text,
+                        }
+                    ],
+                    "temperature": 0.3,
+                    "max_tokens": 1024,
+                    "stream": False,
+                }
+                if self._config.api_key:
+                    kwargs["api_key"] = self._config.api_key
+                api_base = self._config.resolved_api_base
+                if api_base:
+                    kwargs["api_base"] = api_base
 
-            result = await acompletion(**kwargs)
-            summary = result.choices[0].message.content or ""
-            self._session.compressed_summary = summary
-            self._session.messages = self._session.messages[-keep:]
+                result = await acompletion(**kwargs)
+                summary = result.choices[0].message.content or ""
+            except Exception:
+                return False
+
+            if self._session is not session or len(session.messages) < older_count:
+                return False
+
+            session.compressed_summary = summary
+            session.messages = session.messages[older_count:]
             self._rounds_since_compress = 0
-        except Exception:
-            pass
+            return True
 
     # ── Internal ─────────────────────────────────────────────────
 
@@ -231,12 +274,20 @@ class AIService:
         parts: list[str] = []
         if m.filename:
             parts.append(f"\nBook: {m.filename} ({m.page_count} pages)")
+            parts.append(f"Current page: p.{m.current_page + 1}")
+            if m.current_section:
+                parts.append(f"Current section: {m.current_section}")
         if m.toc_outline:
             parts.append(f"Table of Contents:\n{m.toc_outline}")
         metadata_block = "\n".join(parts)
         return _SYSTEM_TEMPLATE.format(metadata=metadata_block)
 
-    def _build_messages(self, user_input: str, rag_context: str = "") -> list[ChatMessage]:
+    def _build_messages(
+        self,
+        user_input: str,
+        rag_context: str = "",
+        page_context: str = "",
+    ) -> list[ChatMessage]:
         messages: list[ChatMessage] = [
             ChatMessage(role="system", content=self._build_system_prompt())
         ]
@@ -250,6 +301,17 @@ class AIService:
         keep = _RECENT_ROUNDS * 2
         recent = self.history[-keep:] if self.history else []
         messages.extend(recent)
+
+        if page_context:
+            m = self._metadata
+            section_suffix = f", {m.current_section}" if m.current_section else ""
+            messages.append(ChatMessage(
+                role="system",
+                content=(
+                    f"Current page content (p.{m.current_page + 1}{section_suffix}):\n"
+                    f"{page_context}"
+                ),
+            ))
 
         if rag_context:
             messages.append(ChatMessage(

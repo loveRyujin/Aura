@@ -3,12 +3,43 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
 _DEFAULT_PATH = Path.home() / ".config" / "aura" / "recent_files.json"
 _MAX_RECENT = 20
+
+
+def _normalize_path(path: str) -> str:
+    if not path:
+        return ""
+    return os.path.abspath(os.path.expanduser(path))
+
+
+def _atomic_write_json(target: Path, data: object) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(data, ensure_ascii=False, indent=2)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=target.parent,
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, target)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 @dataclass
@@ -34,8 +65,8 @@ class RecentFileManager:
 
     def record_open(self, path: str, current_page: int = 0) -> None:
         records = self._load_all()
-        target = str(Path(path))
-        title = Path(target).name
+        target = _normalize_path(path)
+        title = Path(target).name if target else ""
         now = datetime.now(timezone.utc).isoformat()
 
         updated = False
@@ -61,7 +92,7 @@ class RecentFileManager:
 
     def update_progress(self, path: str, current_page: int) -> None:
         records = self._load_all()
-        target = str(Path(path))
+        target = _normalize_path(path)
         for item in records:
             if item.path == target:
                 item.current_page = current_page
@@ -79,14 +110,19 @@ class RecentFileManager:
             return []
 
         try:
-            data = json.loads(self._path.read_text())
+            data = json.loads(self._path.read_text(encoding="utf-8"))
         except Exception:
+            return []
+
+        if not isinstance(data, list):
             return []
 
         items: list[RecentFile] = []
         for row in data:
             try:
-                items.append(RecentFile(**row))
+                item = RecentFile(**row)
+                item.path = _normalize_path(item.path)
+                items.append(item)
             except Exception:
                 continue
         return items
@@ -102,4 +138,4 @@ class RecentFileManager:
             reverse=True,
         )[:_MAX_RECENT]
         payload = [asdict(item) for item in ordered]
-        self._path.write_text(json.dumps(payload, ensure_ascii=False, indent=2))
+        _atomic_write_json(self._path, payload)

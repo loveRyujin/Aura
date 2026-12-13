@@ -10,14 +10,17 @@ Supports AURA_RENDERER env var to force a specific graphics protocol:
 
 from __future__ import annotations
 
+import asyncio
 import os
 from enum import Enum
 from typing import TYPE_CHECKING
 
 import textual_image.renderable  # noqa: F401 — detect terminal caps before App starts
 
-from textual.app import ComposeResult
+from textual.app import App, ComposeResult
 from textual.containers import VerticalScroll
+from textual.dom import NoActiveAppError
+from textual.events import Resize
 from textual.message import Message
 from textual.reactive import reactive
 from textual.widget import Widget
@@ -26,6 +29,8 @@ from textual.widgets import Label, Markdown, Static
 from aura.pdf_engine import PDFEngine
 
 if TYPE_CHECKING:
+    from textual.app import AwaitRemove
+    from textual.timer import Timer
     from textual_image.widget._base import Image as _BaseImageWidget
 
 _RENDERER_OVERRIDE = os.environ.get("AURA_RENDERER", "auto").lower()
@@ -158,8 +163,16 @@ class PDFViewer(Widget):
         super().__init__()
         self._engine: PDFEngine | None = None
         self._loaded_pages: set[int] = set()
+        self._loading_pages: set[int] = set()
+        self._pending_removals: list[tuple[AwaitRemove, Widget]] = []
+        self._pending_scroll_target: int | None = None
         self._render_seq: int = 0
         self._text_render_seq: int = 0
+        self._image_render_seq: int = 0
+        self._scroll_load_seq: int = 0
+        self._resize_timer: Timer | None = None
+        self._prefetch_timer: Timer | None = None
+        self._last_image_width: int = 0
 
     def compose(self) -> ComposeResult:
         yield Label("Press [b]o[/b] to open a PDF file", id="welcome-label")
@@ -175,6 +188,59 @@ class PDFViewer(Widget):
         self.query_one("#pdf-content").display = False
         self.set_interval(0.2, self._check_scroll)
 
+    def on_unmount(self) -> None:
+        self._stop_timers()
+
+    def _stop_timers(self) -> None:
+        if self._resize_timer is not None:
+            self._resize_timer.stop()
+            self._resize_timer = None
+        if self._prefetch_timer is not None:
+            self._prefetch_timer.stop()
+            self._prefetch_timer = None
+
+    def _get_app(self) -> App | None:
+        try:
+            app = self.app
+        except NoActiveAppError:
+            return None
+        if isinstance(app, App) and not self.is_mounted:
+            return None
+        return app
+
+    def _get_image_render_width(self) -> int:
+        try:
+            cols = self.query_one("#pdf-scroll").size.width
+        except Exception:
+            cols = 0
+        return max(800, cols * 10)
+
+    def on_resize(self, event: Resize) -> None:
+        """Debounced re-render when container width changes in IMAGE mode."""
+        if not self._engine or self.view_mode != ViewMode.IMAGE:
+            return
+        if self._get_app() is None:
+            return
+        new_width = event.size.width
+        if new_width <= 0 or new_width == self._last_image_width:
+            return
+        if self._resize_timer is not None:
+            self._resize_timer.stop()
+        self._resize_timer = self.set_timer(
+            0.15, lambda w=new_width: self._on_resize_debounced(w)
+        )
+
+    def _on_resize_debounced(self, width: int) -> None:
+        self._resize_timer = None
+        if not self._engine or self.view_mode != ViewMode.IMAGE:
+            return
+        if self._get_app() is None:
+            return
+        if width <= 0 or width == self._last_image_width:
+            return
+        self._last_image_width = width
+        self._schedule_image_render()
+
     @property
     def engine(self) -> PDFEngine | None:
         return self._engine
@@ -182,6 +248,8 @@ class PDFViewer(Widget):
     # ── Lifecycle ────────────────────────────────────────────────
 
     def load_pdf(self, engine: PDFEngine) -> None:
+        self._stop_timers()
+        self._last_image_width = 0
         if self._engine:
             self._engine.close()
         self._engine = engine
@@ -237,6 +305,12 @@ class PDFViewer(Widget):
         if not self._engine:
             return
 
+        self._render_seq += 1
+        if self.view_mode != ViewMode.IMAGE:
+            self._image_render_seq += 1
+        if self.view_mode != ViewMode.TEXT or self.scroll_mode != ScrollMode.PAGINATED:
+            self._text_render_seq += 1
+
         md_widget = self.query_one("#pdf-content", Markdown)
         img_widget = self.query_one("#pdf-image", TIImage)
 
@@ -245,7 +319,7 @@ class PDFViewer(Widget):
         if self.view_mode == ViewMode.IMAGE:
             md_widget.display = False
             img_widget.display = True
-            self.app.run_worker(self._render_image_async(), exclusive=True)
+            self._schedule_image_render()
         elif self.scroll_mode == ScrollMode.PAGINATED:
             img_widget.display = False
             md_widget.display = True
@@ -282,38 +356,179 @@ class PDFViewer(Widget):
             self.query_one("#pdf-content", Markdown),
             self.query_one("#pdf-image", TIImage),
         }
-        for child in list(scroll.children):
-            if child not in keep:
-                child.remove()
+        self._remove_dynamic_widgets(
+            [child for child in list(scroll.children) if child not in keep]
+        )
         self._loaded_pages.clear()
+        self._loading_pages.clear()
+        self._pending_scroll_target = None
+        self._scroll_load_seq += 1
 
-    def _load_dynamic_pages(self, start: int, end: int) -> None:
-        """Mount Markdown widgets for pages [start, end) in one batch."""
-        if not self._engine:
+    def _load_dynamic_pages(
+        self, start: int, end: int, scroll_to: int | None = None
+    ) -> None:
+        """Load and mount Markdown widgets for pages [start, end) asynchronously."""
+        engine = self._engine
+        if not engine or getattr(engine, "_closed", False):
+            return
+        app = self._get_app()
+        if app is None:
+            return
+
+        start = max(0, start)
+        end = min(end, engine.page_count)
+        pages_to_load = [
+            p
+            for p in range(start, end)
+            if p not in self._loaded_pages and p not in self._loading_pages
+        ]
+        if not pages_to_load:
+            if scroll_to is not None and scroll_to in self._loaded_pages:
+                try:
+                    self.query_one(f"#sep-{scroll_to}").scroll_visible(
+                        top=True, animate=False
+                    )
+                except Exception:
+                    pass
+            return
+
+        self._loading_pages.update(pages_to_load)
+        if scroll_to is not None:
+            self._pending_scroll_target = scroll_to
+        seq = self._scroll_load_seq
+        app.run_worker(
+            self._load_dynamic_pages_async(
+                engine, pages_to_load, seq, scroll_to=scroll_to
+            ),
+            exclusive=False,
+            group="pdf-continuous",
+        )
+
+    async def _load_dynamic_pages_async(
+        self,
+        engine: PDFEngine,
+        pages_to_load: list[int],
+        seq: int,
+        scroll_to: int | None = None,
+    ) -> None:
+        """Fetch uncached page markdown off the UI thread, then mount widgets."""
+
+        def _fetch_all() -> list[tuple[int, str]]:
+            return [(p, engine.get_page_markdown(p)) for p in pages_to_load]
+
+        try:
+            if any(not engine.is_page_cached(p) for p in pages_to_load):
+                page_contents = await asyncio.to_thread(_fetch_all)
+            else:
+                page_contents = _fetch_all()
+
+            while self._pending_removals:
+                rem, widget = self._pending_removals.pop(0)
+                if widget.parent is not None:
+                    await rem
+        except Exception:
+            if scroll_to is not None and self._pending_scroll_target == scroll_to:
+                self._pending_scroll_target = None
+            if self._engine is not engine or getattr(engine, "_closed", False):
+                return
+            raise
+        finally:
+            self._loading_pages.difference_update(pages_to_load)
+
+        if (
+            seq != self._scroll_load_seq
+            or self._engine is not engine
+            or getattr(engine, "_closed", False)
+            or not self.is_mounted
+            or self.view_mode != ViewMode.TEXT
+            or self.scroll_mode != ScrollMode.CONTINUOUS
+        ):
+            if scroll_to is not None and self._pending_scroll_target == scroll_to:
+                self._pending_scroll_target = None
+            return
+
+        self._mount_dynamic_pages(page_contents, engine.page_count, scroll_to=scroll_to)
+
+    def _mount_dynamic_pages(
+        self,
+        page_contents: list[tuple[int, str]],
+        total_pages: int,
+        scroll_to: int | None = None,
+    ) -> None:
+        """Mount fetched Markdown pages into #pdf-scroll and evict far pages."""
+        if not self.is_mounted or not self._engine:
             return
         scroll = self.query_one("#pdf-scroll")
         img_widget = self.query_one("#pdf-image", TIImage)
 
         batch: list[Widget] = []
-        for p in range(start, end):
+        for p, md in page_contents:
             if p in self._loaded_pages:
                 continue
             self._loaded_pages.add(p)
             batch.append(
                 Static(
-                    f"── Page {p + 1} / {self._engine.page_count} ──",
+                    f"── Page {p + 1} / {total_pages} ──",
                     id=f"sep-{p}",
                     classes="page-sep",
                 )
             )
             batch.append(
                 Markdown(
-                    self._engine.get_page_markdown(p),
+                    md,
                     id=f"page-{p}",
                 )
             )
         if batch:
             scroll.mount_all(batch, before=img_widget)
+
+        self._evict_far_pages()
+
+        if scroll_to is not None:
+            if scroll_to in self._loaded_pages:
+                def _scroll_later(target: int = scroll_to) -> None:
+                    if self._pending_scroll_target == target:
+                        self._pending_scroll_target = None
+                    try:
+                        self.query_one(f"#sep-{target}").scroll_visible(
+                            top=True, animate=False
+                        )
+                    except Exception:
+                        pass
+
+                self.call_after_refresh(_scroll_later)
+            elif self._pending_scroll_target == scroll_to:
+                self._pending_scroll_target = None
+
+    def _remove_dynamic_widgets(self, widgets: list[Widget]) -> None:
+        """Remove dynamic widgets and track them until detached from DOM."""
+        self._pending_removals = [
+            item for item in self._pending_removals if item[1].parent is not None
+        ]
+        for widget in widgets:
+            self._pending_removals.append((widget.remove(), widget))
+
+    def _evict_far_pages(self) -> None:
+        """Evict dynamically mounted pages outside [current_page - 10, current_page + 15]."""
+        if len(self._loaded_pages) <= 30:
+            return
+        min_keep = self.current_page - 10
+        max_keep = self.current_page + 15
+        to_evict = [
+            p for p in list(self._loaded_pages) if p < min_keep or p > max_keep
+        ]
+        if not to_evict:
+            return
+        widgets: list[Widget] = []
+        for p in to_evict:
+            for selector in (f"#sep-{p}", f"#page-{p}"):
+                try:
+                    widgets.append(self.query_one(selector))
+                except Exception:
+                    pass
+            self._loaded_pages.discard(p)
+        if widgets:
+            self._remove_dynamic_widgets(widgets)
 
     # ── Scroll-driven page loading (CONTINUOUS only) ─────────────
 
@@ -338,7 +553,9 @@ class PDFViewer(Widget):
                     )
                     self._load_dynamic_pages(max_loaded + 1, next_end)
 
-            self._update_visible_page()
+            if self._pending_scroll_target is None:
+                self._update_visible_page()
+            self._evict_far_pages()
         except Exception:
             pass
 
@@ -363,12 +580,28 @@ class PDFViewer(Widget):
 
     # ── Image rendering (single-page) ────────────────────────────
 
-    async def _render_image_async(self) -> None:
+    def _schedule_image_render(self) -> None:
+        if not self._engine:
+            return
+        app = self._get_app()
+        if app is None:
+            return
+        self._image_render_seq += 1
+        seq = self._image_render_seq
+        app.run_worker(
+            self._render_image_async(seq),
+            exclusive=True,
+            group="pdf-image",
+        )
+
+    async def _render_image_async(self, seq: int | None = None) -> None:
         """Render PDF page via textual-image (auto-selects TGP/Sixel/Unicode)."""
         if not self._engine:
             return
 
-        import asyncio
+        if seq is None:
+            self._image_render_seq += 1
+            seq = self._image_render_seq
 
         scroll_area = self.query_one("#pdf-scroll")
         cols = scroll_area.size.width
@@ -376,47 +609,83 @@ class PDFViewer(Widget):
         page = self.current_page
         engine = self._engine
 
-        def _cpu_work():
-            return engine.render_page_image(page, render_width)
+        try:
+            pil_img = await asyncio.to_thread(
+                engine.render_page_image, page, render_width
+            )
+        except Exception:
+            if self._engine is not engine or getattr(engine, "_closed", False):
+                return
+            raise
 
-        pil_img = await asyncio.to_thread(_cpu_work)
+        if (
+            seq != self._image_render_seq
+            or self._engine is not engine
+            or self.current_page != page
+            or self.view_mode != ViewMode.IMAGE
+        ):
+            return
 
-        img_widget = self.query_one("#pdf-image", TIImage)
-        img_widget.image = pil_img
-        self.query_one("#pdf-scroll").scroll_home(animate=False)
+        if cols > 0:
+            self._last_image_width = cols
+        try:
+            img_widget = self.query_one("#pdf-image", TIImage)
+            img_widget.image = pil_img
+            self.query_one("#pdf-scroll").scroll_home(animate=False)
+        except Exception:
+            if not self.is_mounted:
+                return
+            raise
 
     async def _render_text_async(self, page: int, seq: int) -> None:
         """Render a text page in the background to avoid UI stalls."""
         if not self._engine:
             return
 
-        import asyncio
-
         engine = self._engine
-        markdown = await asyncio.to_thread(engine.get_page_markdown, page)
+        try:
+            markdown = await asyncio.to_thread(engine.get_page_markdown, page)
+        except Exception:
+            if self._engine is not engine or getattr(engine, "_closed", False):
+                return
+            raise
+
         if (
             seq != self._text_render_seq
-            or not self._engine
+            or self._engine is not engine
             or self.current_page != page
             or self.view_mode != ViewMode.TEXT
             or self.scroll_mode != ScrollMode.PAGINATED
         ):
             return
-        self.query_one("#pdf-content", Markdown).update(markdown)
-        self.query_one("#pdf-scroll").scroll_home(animate=False)
+        try:
+            self.query_one("#pdf-content", Markdown).update(markdown)
+            self.query_one("#pdf-scroll").scroll_home(animate=False)
+        except Exception:
+            if not self.is_mounted:
+                return
+            raise
 
     def _schedule_text_render(self, page: int) -> None:
+        if not self._engine:
+            return
+        app = self._get_app()
+        if app is None:
+            return
         self._text_render_seq += 1
         seq = self._text_render_seq
-        self.app.run_worker(
+        app.run_worker(
             self._render_text_async(page, seq),
             exclusive=True,
+            group="pdf-text",
         )
 
     # ── Debounced rendering ──────────────────────────────────────
 
     def _schedule_render(self) -> None:
         """Debounce: coalesce rapid page flips into a single render."""
+        if self._get_app() is None:
+            return
         self._render_seq += 1
         seq = self._render_seq
         self.set_timer(0.04, lambda: self._do_deferred_render(seq))
@@ -426,9 +695,11 @@ class PDFViewer(Widget):
             return
         if not self._engine:
             return
+        if self._get_app() is None:
+            return
 
         if self.view_mode == ViewMode.IMAGE:
-            self.app.run_worker(self._render_image_async(), exclusive=True)
+            self._schedule_image_render()
             self.query_one("#pdf-scroll").scroll_home(animate=False)
         elif self.scroll_mode == ScrollMode.PAGINATED:
             self._show_single_page()
@@ -441,20 +712,97 @@ class PDFViewer(Widget):
 
     def _prefetch_adjacent(self) -> None:
         """Schedule background cache warm-up for nearby pages."""
-        if not self._engine:
+        engine = self._engine
+        if not engine or getattr(engine, "_closed", False):
+            return
+        if self._get_app() is None:
             return
         page = self.current_page
-        for offset in (1, -1, 2, -2, 3, -3):
+        mode = self.view_mode
+        if mode == ViewMode.IMAGE:
+            render_width = self._get_image_render_width()
+            max_cached = getattr(engine, "_max_image_cache", 24)
+        else:
+            render_width = 0
+            max_cached = getattr(engine, "_max_text_cache", 128)
+
+        offsets = (1, -1, 2, -2, 3, -3)
+        if max_cached > 0:
+            offsets = offsets[: max(0, max_cached - 1)]
+        else:
+            return
+
+        for offset in offsets:
             p = page + offset
-            if 0 <= p < self._engine.page_count and not self._engine.is_page_cached(p):
-                self.set_timer(0.05, lambda pp=p: self._prefetch_one(pp))
-                return
+            if 0 <= p < engine.page_count:
+                is_cached = (
+                    engine.is_image_cached(p, render_width)
+                    if mode == ViewMode.IMAGE
+                    else engine.is_page_cached(p)
+                )
+                if not is_cached:
+                    if self._prefetch_timer is not None:
+                        self._prefetch_timer.stop()
+                    self._prefetch_timer = self.set_timer(
+                        0.05, lambda pp=p: self._prefetch_one(pp)
+                    )
+                    return
 
     def _prefetch_one(self, page_num: int) -> None:
-        """Prefetch a single page, then chain to next."""
-        if not self._engine or self._engine.is_page_cached(page_num):
+        """Prefetch a single page off the UI thread, then chain to next."""
+        self._prefetch_timer = None
+        engine = self._engine
+        if not engine or getattr(engine, "_closed", False):
             return
-        self._engine.get_page_markdown(page_num)
+        app = self._get_app()
+        if app is None:
+            return
+
+        mode = self.view_mode
+        if mode == ViewMode.IMAGE:
+            render_width = self._get_image_render_width()
+            if engine.is_image_cached(page_num, render_width):
+                return
+        else:
+            render_width = 0
+            if engine.is_page_cached(page_num):
+                return
+
+        app.run_worker(
+            self._prefetch_one_async(engine, page_num, mode, render_width),
+            exclusive=False,
+        )
+
+    async def _prefetch_one_async(
+        self,
+        engine: PDFEngine,
+        page_num: int,
+        mode: ViewMode,
+        render_width: int,
+    ) -> None:
+        """Run a single page prefetch in a background thread, then chain."""
+        if self._engine is not engine or getattr(engine, "_closed", False):
+            return
+        if self._get_app() is None:
+            return
+
+        try:
+            if mode == ViewMode.IMAGE:
+                await asyncio.to_thread(
+                    engine.render_page_image, page_num, render_width
+                )
+            else:
+                await asyncio.to_thread(engine.get_page_markdown, page_num)
+        except Exception:
+            return
+
+        if (
+            self._engine is not engine
+            or getattr(engine, "_closed", False)
+            or self.view_mode != mode
+            or self._get_app() is None
+        ):
+            return
         self._prefetch_adjacent()
 
     # ── Navigation ───────────────────────────────────────────────
@@ -485,12 +833,15 @@ class PDFViewer(Widget):
 
     def _scroll_to_loaded_page(self, page: int) -> None:
         """Ensure *page* is loaded and scroll to its separator."""
+        if not self._engine:
+            return
         if page not in self._loaded_pages:
             self._clear_dynamic_pages()
             self.query_one("#pdf-content", Markdown).display = False
             start = max(0, page - 1)
-            end = min(page + self._LOAD_AHEAD + 1, self._engine.page_count)  # type: ignore[union-attr]
-            self._load_dynamic_pages(start, end)
+            end = min(page + self._LOAD_AHEAD + 1, self._engine.page_count)
+            self._load_dynamic_pages(start, end, scroll_to=page)
+            return
 
         try:
             sep = self.query_one(f"#sep-{page}")

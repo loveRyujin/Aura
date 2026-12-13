@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from rich.markup import escape
 from textual.app import ComposeResult
 from textual.containers import Vertical
 from textual.message import Message
@@ -18,7 +19,7 @@ class SearchResult(ListItem):
         self.snippet = snippet
 
     def compose(self) -> ComposeResult:
-        yield Label(f"[b]p.{self.page + 1}[/b]  {self.snippet}")
+        yield Label(f"[b]p.{self.page + 1}[/b]  {escape(self.snippet)}")
 
 
 class SearchDialog(ModalScreen[int | None]):
