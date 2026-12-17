@@ -1,10 +1,20 @@
 Screen {
     layout: horizontal;
+    overflow: hidden hidden;
     scrollbar-size: 1 1;
 }
 
 * {
     scrollbar-size: 1 1;
+}
+
+ScrollableContainer,
+#pdf-scroll {
+    scrollbar-size-vertical: 1;
+    scrollbar-size-horizontal: 1;
+    scrollbar-background: $background;
+    scrollbar-background-hover: $background;
+    scrollbar-background-active: $background;
 }
 
 Header {

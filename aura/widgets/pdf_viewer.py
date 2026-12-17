@@ -14,6 +14,7 @@ import asyncio
 import math
 import os
 import re
+from contextlib import nullcontext
 from enum import Enum
 from functools import partial
 from typing import TYPE_CHECKING, Any, cast
@@ -26,6 +27,7 @@ from textual.dom import NoActiveAppError
 from textual.events import Resize
 from textual.message import Message
 from textual.reactive import reactive
+from textual.scrollbar import ScrollDown, ScrollTo, ScrollUp
 from textual.widget import Widget
 from textual.widgets import Label, Markdown, Static
 
@@ -253,6 +255,28 @@ class PageIndicator(Static):
         )
 
 
+class _ReaderScrollContainer(ScrollableContainer):
+    """Scroll container with instant scrollbar-drag and click tracking."""
+
+    def _on_scroll_to(self, message: ScrollTo) -> None:
+        if self._allow_scroll:
+            self.scroll_to(message.x, message.y, animate=False, immediate=True)
+            message.prevent_default()
+            message.stop()
+
+    def _on_scroll_up(self, event: ScrollUp) -> None:
+        if self.allow_vertical_scroll:
+            self.scroll_page_up(animate=False)
+            event.prevent_default()
+            event.stop()
+
+    def _on_scroll_down(self, event: ScrollDown) -> None:
+        if self.allow_vertical_scroll:
+            self.scroll_page_down(animate=False)
+            event.prevent_default()
+            event.stop()
+
+
 class PDFViewer(Widget):
     """Main PDF content display with text/image, zoom, and single/spread modes.
 
@@ -288,6 +312,11 @@ class PDFViewer(Widget):
     PDFViewer #pdf-scroll {
         height: 1fr;
         align-horizontal: center;
+        scrollbar-size-vertical: 1;
+        scrollbar-size-horizontal: 1;
+        scrollbar-background: $background;
+        scrollbar-background-hover: $background;
+        scrollbar-background-active: $background;
     }
     PDFViewer #pdf-content,
     PDFViewer .page-markdown {
@@ -389,7 +418,7 @@ class PDFViewer(Widget):
 
     def compose(self) -> ComposeResult:
         yield Label("Press [b]o[/b] to open a document", id="welcome-label")
-        with ScrollableContainer(id="pdf-scroll"):
+        with _ReaderScrollContainer(id="pdf-scroll"):
             yield Markdown("", id="pdf-content")
             with Horizontal(id="pdf-spread"):
                 with Vertical(id="spread-left-col", classes="spread-col"):
@@ -1555,20 +1584,24 @@ class PDFViewer(Widget):
             if p < self.current_page:
                 top_removed.extend(page_widgets)
             self._loaded_pages.discard(p)
-        if top_removed:
-            removed_height = self._widgets_layout_height(top_removed)
-            if removed_height > 0:
-                try:
-                    scroll = self.query_one("#pdf-scroll")
-                    scroll.scroll_to(
-                        y=max(0.0, scroll.scroll_y - removed_height),
-                        animate=False,
-                        immediate=True,
-                    )
-                except Exception:
-                    pass
-        if widgets:
-            self._remove_dynamic_widgets(widgets)
+        if top_removed or widgets:
+            app = self._get_app()
+            batch_ctx = app.batch_update() if app is not None else nullcontext()
+            with batch_ctx:
+                if top_removed:
+                    removed_height = self._widgets_layout_height(top_removed)
+                    if removed_height > 0:
+                        try:
+                            scroll = self.query_one("#pdf-scroll")
+                            scroll.scroll_to(
+                                y=max(0.0, scroll.scroll_y - removed_height),
+                                animate=False,
+                                immediate=True,
+                            )
+                        except Exception:
+                            pass
+                if widgets:
+                    self._remove_dynamic_widgets(widgets)
 
     # ── Scroll-driven page loading (CONTINUOUS only) ─────────────
 

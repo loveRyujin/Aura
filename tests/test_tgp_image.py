@@ -6,7 +6,9 @@ import asyncio
 import gc
 import os
 import sys
+import unicodedata
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pymupdf
@@ -15,16 +17,22 @@ from PIL import Image as PILImage
 from rich.console import Console
 from textual.app import App, ComposeResult
 from textual.containers import ScrollableContainer
+from textual.scrollbar import ScrollTo
 from textual_image.renderable.tgp import Image as TGPRenderable
 from textual_image.widget import HalfcellImage, TGPImage, UnicodeImage
 from textual_image.widget._base import Image as BaseImageWidget
 
 import aura.widgets.pdf_viewer as pdf_viewer_mod
 import aura.widgets.tgp_image as tgp_image_mod
-from aura.app import AuraApp
+from aura.app import AuraApp, _CleanScrollBarRender
 from aura.config import AppConfig
 from aura.pdf_engine import PDFEngine
-from aura.widgets.pdf_viewer import PDFViewer, ViewMode, ZoomMode
+from aura.widgets.pdf_viewer import (
+    PDFViewer,
+    ViewMode,
+    ZoomMode,
+    _ReaderScrollContainer,
+)
 from aura.widgets.tgp_image import (
     FastTGPRenderable,
     drain_tgp_sequences,
@@ -240,7 +248,7 @@ class TestFastTGPImage:
                             await pilot.pause()
                             assert len(batches) == 1
 
-                            # FIT-P -> FIT-W settles in 1 placement update with scrollbar reserved (118 cols, max_scroll_x == 0)
+                            # FIT-P -> FIT-W settles in 1 placement update with scrollbar reserved (119 cols, max_scroll_x == 0)
                             batches.clear()
                             viewer.toggle_fit_mode()
                             await pilot.pause(0.06)
@@ -251,7 +259,7 @@ class TestFastTGPImage:
                             cmds = [_parse_tgp_cmd(s) for s in batches[0]]
                             assert [p["a"] for p, _ in cmds] == ["d", "p"]
                             assert cmds[0][0]["d"] == "i"
-                            assert int(cmds[1][0]["c"]) == 118
+                            assert int(cmds[1][0]["c"]) == 119
 
                             # Multi-step zoom back down sends 0 a=t re-uploads and 0 d=I deletes
                             batches.clear()
@@ -435,5 +443,100 @@ class TestFastTGPImage:
                             assert scroll.styles.scrollbar_gutter == "auto"
                     finally:
                         engine.close()
+
+        asyncio.run(_run())
+
+    def test_clean_scrollbar_single_column_no_ambiguous_glyphs(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("HOME", str(tmp_path))
+
+        for vertical in (True, False):
+            rendered = _CleanScrollBarRender.render_bar(
+                size=25,
+                virtual_size=120,
+                window_size=25,
+                position=17.3,
+                thickness=1,
+                vertical=vertical,
+            )
+            texts = [seg.text for seg in rendered.segments if seg.text != "\n"]
+            assert texts
+            assert all(
+                unicodedata.east_asian_width(ch) in ("N", "Na")
+                for text in texts
+                for ch in text
+            )
+            if vertical:
+                assert any("▐" in seg.text for seg in rendered.segments)
+            else:
+                assert any(seg.style and seg.style.reverse for seg in rendered.segments)
+
+        # Fractional positions keep constant integer thumb height and monotonic start row
+        thumb_counts: list[int] = []
+        thumb_starts: list[int] = []
+        max_pos = 120.0 - 25.0
+        for step in range(20):
+            pos = max_pos * (step / 19.0)
+            rendered = _CleanScrollBarRender.render_bar(
+                size=25,
+                virtual_size=120,
+                window_size=25,
+                position=pos,
+                thickness=1,
+                vertical=True,
+            )
+            rows = [seg.text for seg in rendered.segments if seg.text != "\n"]
+            thumb_indices = [idx for idx, text in enumerate(rows) if "▐" in text]
+            assert thumb_indices
+            thumb_counts.append(len(thumb_indices))
+            thumb_starts.append(thumb_indices[0])
+        assert len(set(thumb_counts)) == 1
+        assert thumb_starts == sorted(thumb_starts)
+
+        pdf_file = _create_portrait_pdf(tmp_path / "scrollbar.pdf", pages=1)
+
+        async def _run() -> None:
+            with patch(
+                "aura.rag.RAGService.get_index_status",
+                return_value=SimpleNamespace(
+                    exists=True, ready=True, stale=False, chunk_count=1
+                ),
+            ):
+                app = AuraApp(file_path=pdf_file, config=AppConfig())
+                async with app.run_test(size=(120, 25)) as pilot:
+                    if app._open_worker:
+                        await app._open_worker.wait()
+                    await app.workers.wait_for_complete()
+                    await pilot.pause()
+
+                    assert app.screen.styles.overflow_y == "hidden"
+                    assert app.screen.styles.overflow_x == "hidden"
+                    scroll = app.query_one("#pdf-scroll")
+                    assert isinstance(scroll, _ReaderScrollContainer)
+                    assert scroll.styles.scrollbar_size_vertical == 1
+                    assert scroll.styles.scrollbar_size_horizontal == 1
+
+                    md = app.query_one("#pdf-content")
+                    long_md = "\n\n".join(
+                        f"Paragraph {i} overflowing vertically." for i in range(40)
+                    )
+                    await md.update(long_md)
+                    await pilot.pause()
+                    assert scroll.show_vertical_scrollbar is True
+                    assert scroll.vertical_scrollbar.region.width == 1
+                    assert app.screen.show_vertical_scrollbar is False
+
+                    # ScrollTo tracks instantaneously without 0.1s easing animation fighting
+                    with patch.object(
+                        scroll, "scroll_to", wraps=scroll.scroll_to
+                    ) as spy_scroll_to:
+                        scroll.post_message(ScrollTo(y=12, animate=True))
+                        await pilot.pause()
+                        assert scroll.scroll_y == pytest.approx(12.0)
+                        assert spy_scroll_to.call_count == 1
+                        _, kwargs = spy_scroll_to.call_args
+                        assert kwargs.get("animate") is False
+                        assert kwargs.get("immediate") is True
 
         asyncio.run(_run())

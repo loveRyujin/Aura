@@ -10,11 +10,15 @@ import threading
 from collections.abc import Callable, Coroutine
 from functools import partial
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, ClassVar, cast
 
+from rich.color import Color
 from rich.markup import escape as escape_markup
+from rich.segment import Segment, Segments
+from rich.style import Style
 from textual.app import App, ComposeResult
 from textual.binding import Binding
+from textual.scrollbar import ScrollBar, ScrollBarRender
 from textual.theme import Theme
 from textual.timer import Timer
 from textual.widgets import Footer, Header, Input, ListView, TextArea, Tree
@@ -68,6 +72,77 @@ def _normalize_path(path: Path | str) -> Path:
 
 def _escape_markup(text: str) -> str:
     return re.sub(r"(?<!\\)\[", r"\\[", escape_markup(text))
+
+
+_DEFAULT_SCROLLBAR_BACK = Color.parse("#555555")
+_DEFAULT_SCROLLBAR_BAR = Color.parse("bright_magenta")
+
+
+class _CleanScrollBarRender(ScrollBarRender):
+    """Slim half-cell scrollbar renderer free of East-Asian-Ambiguous glyphs."""
+
+    VERTICAL_BARS: ClassVar[list[str]] = [" "] * 8
+    HORIZONTAL_BARS: ClassVar[list[str]] = [" "] * 8
+
+    @classmethod
+    def render_bar(
+        cls,
+        size: int = 25,
+        virtual_size: float = 50,
+        window_size: float = 20,
+        position: float = 0,
+        thickness: int = 1,
+        vertical: bool = True,
+        back_color: Color = _DEFAULT_SCROLLBAR_BACK,
+        bar_color: Color = _DEFAULT_SCROLLBAR_BAR,
+    ) -> Segments:
+        int_size = max(0, int(size))
+        width_thickness = max(1, thickness) if vertical else 1
+        blank = " " * width_thickness
+
+        if window_size and int_size and virtual_size and int_size != virtual_size:
+            thumb_len = max(
+                1, min(int_size, round(int_size * (window_size / virtual_size)))
+            )
+            max_pos = virtual_size - window_size
+            pos_ratio = min(1.0, max(0.0, position / max_pos)) if max_pos > 0 else 0.0
+            start_idx = min(
+                int_size - thumb_len,
+                max(0, round((int_size - thumb_len) * pos_ratio)),
+            )
+            end_idx = start_idx + thumb_len
+
+            upper_seg = Segment(
+                blank, Style(bgcolor=back_color, meta={"@mouse.down": "scroll_up"})
+            )
+            lower_seg = Segment(
+                blank, Style(bgcolor=back_color, meta={"@mouse.down": "scroll_down"})
+            )
+            grab_meta = {"@mouse.down": "grab"}
+            if vertical:
+                thumb_glyph = (" " * (width_thickness - 1)) + "▐"
+                thumb_seg = Segment(
+                    thumb_glyph,
+                    Style(color=bar_color, bgcolor=back_color, meta=grab_meta),
+                )
+            else:
+                thumb_seg = Segment(
+                    blank,
+                    Style(color=bar_color, reverse=True, meta=grab_meta),
+                )
+
+            segments = [upper_seg] * int_size
+            segments[start_idx:end_idx] = [thumb_seg] * thumb_len
+            segments[end_idx:] = [lower_seg] * (int_size - end_idx)
+        else:
+            segments = [Segment(blank, Style(bgcolor=back_color))] * int_size
+
+        if vertical:
+            return Segments(segments, new_lines=True)
+        return Segments((segments + [Segment.line()]) * thickness, new_lines=False)
+
+
+ScrollBar.renderer = _CleanScrollBarRender
 
 
 class AuraApp(App):
@@ -222,6 +297,7 @@ class AuraApp(App):
         super()._end_update()
 
     def on_mount(self) -> None:
+        ScrollBar.renderer = _CleanScrollBarRender
         if not self.is_headless and self._driver is not None:
             set_tgp_sync_mode(True)
         self._apply_ui_config()
