@@ -588,12 +588,22 @@ class TestAuraAppIntegration:
                     await pilot.pause()
                     assert viewer._zoom_mode == ZoomMode.FIT_PAGE
 
-                    # Repeated '+' steps smoothly by 10% up to FIT-W and stays bounded safely
-                    for expected_scale in (0.4, 0.5, 0.6, 0.7, 0.8, 0.9):
+                    # Repeated '+' steps smoothly by 5% up to FIT-W and stays bounded safely
+                    first_scale = round(
+                        min(
+                            0.95,
+                            int((viewer._effective_image_zoom_scale() + 1e-6) / 0.05 + 1)
+                            * 0.05,
+                        ),
+                        2,
+                    )
+                    scale = first_scale
+                    while scale < 1.0 - 1e-6:
                         await pilot.press("plus")
                         await pilot.pause()
                         assert viewer._zoom_mode == ZoomMode.CUSTOM
-                        assert viewer._zoom_scale == expected_scale
+                        assert viewer._zoom_scale == scale
+                        scale = round(scale + 0.05, 2)
 
                     for _ in range(5):
                         await pilot.press("plus")
@@ -601,12 +611,12 @@ class TestAuraAppIntegration:
                     assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
                     assert indicator.zoom_label == "FIT-W"
 
-                    # '-' from FIT-W steps smoothly to 90%
+                    # '-' from FIT-W steps smoothly to 95%
                     await pilot.press("minus")
                     await pilot.pause()
                     assert viewer._zoom_mode == ZoomMode.CUSTOM
-                    assert viewer._zoom_scale == 0.9
-                    assert indicator.zoom_label == "90%"
+                    assert viewer._zoom_scale == 0.95
+                    assert indicator.zoom_label == "95%"
 
                     # 'f' toggles CUSTOM/FIT-W <-> FIT-P, '0' resets to FIT-P
                     await pilot.press("f")
@@ -1502,7 +1512,7 @@ class TestAuraAppIntegration:
                     assert indicator.zoom_label == "FIT-W"
                     await pilot.press("minus")
                     await pilot.pause()
-                    assert indicator.zoom_label == "90%"
+                    assert indicator.zoom_label == "95%"
                     await pilot.press("0")
                     await pilot.pause()
                     assert indicator.zoom_label == "FIT-W"

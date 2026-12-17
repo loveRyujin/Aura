@@ -8,13 +8,13 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pymupdf
-import textual_image.renderable.tgp as tgp_mod
 from PIL import Image as PILImage
 from textual.app import App, ComposeResult
 from textual.containers import ScrollableContainer
 from textual.widgets import Markdown, Static
 from textual_image.widget import TGPImage
 
+import aura.widgets.tgp_image as tgp_image_mod
 from aura.config import UIConfig
 from aura.pdf_engine import PDFEngine
 from aura.widgets.pdf_viewer import (
@@ -396,25 +396,17 @@ class TestPDFViewerNarrowZoomAndJumpHistory:
                         assert viewer._zoom_mode == ZoomMode.FIT_PAGE
                         assert indicator.zoom_label == "FIT-P"
 
-                        # Switch to FIT-W and step smoothly down by 10% until snapping back to FIT-P
+                        # Switch to FIT-W and step smoothly down by 5% until snapping back to FIT-P
                         viewer.toggle_fit_mode()
                         await pilot.pause(0.1)
                         assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
 
-                        viewer.zoom_out()
-                        await pilot.pause(0.1)
-                        assert viewer._zoom_scale == 0.9
-                        assert img_widget.styles.width.value == int(50 * 0.9)
-
-                        viewer.zoom_out()
-                        await pilot.pause(0.1)
-                        assert viewer._zoom_scale == 0.8
-                        assert img_widget.styles.width.value == int(50 * 0.8)
-
-                        viewer.zoom_out()
-                        await pilot.pause(0.1)
-                        assert viewer._zoom_scale == 0.7
-                        assert img_widget.styles.width.value == int(50 * 0.7)
+                        for expected_scale in (0.95, 0.9, 0.85, 0.8, 0.75, 0.7, 0.65):
+                            viewer.zoom_out()
+                            await pilot.pause(0.1)
+                            assert viewer._zoom_scale == expected_scale
+                            expected_cols = min(48, int(round(50 * expected_scale)))
+                            assert img_widget.styles.width.value == expected_cols
 
                         # Next step falls below FIT-P (~0.64) -> snaps cleanly back to FIT-P
                         viewer.zoom_out()
@@ -650,8 +642,8 @@ class TestPhase1ReadableWidthAndImageFit:
                         # Portrait fits height cleanly and is centered horizontally
                         assert viewer._zoom_mode == ZoomMode.FIT_PAGE
                         assert indicator.zoom_label == "FIT-P"
-                        assert img.styles.height.value == 100.0
-                        assert img.styles.width.is_auto
+                        assert img.region.height == scroll.size.height
+                        assert 0 < img.region.width < scroll.size.width
                         assert scroll.styles.align_horizontal == "center"
                         assert img.region.x > 0
                         portrait_fit_w = img.region.width
@@ -661,18 +653,32 @@ class TestPhase1ReadableWidthAndImageFit:
                         await pilot.pause()
                         assert viewer._zoom_mode == ZoomMode.FIT_PAGE
 
-                        # Smooth 10% CSS-only zoom_in from portrait FIT-P to FIT-W (zero re-rasterization)
+                        # Smooth 5% CSS/TGP zoom_in from portrait FIT-P to FIT-W (zero re-rasterization)
                         with patch.object(
                             engine,
                             "render_page_image",
                             wraps=engine.render_page_image,
                         ) as spy_render:
-                            for expected_scale in (0.5, 0.6, 0.7, 0.8, 0.9):
+                            prev_w = portrait_fit_w
+                            for expected_scale in (
+                                0.45,
+                                0.5,
+                                0.55,
+                                0.6,
+                                0.65,
+                                0.7,
+                                0.75,
+                                0.8,
+                                0.85,
+                                0.9,
+                                0.95,
+                            ):
                                 viewer.zoom_in()
                                 await pilot.pause(0.1)
                                 assert viewer._zoom_mode == ZoomMode.CUSTOM
                                 assert viewer._zoom_scale == expected_scale
-                                assert img.region.width > portrait_fit_w
+                                assert img.region.width > prev_w
+                                prev_w = img.region.width
                             viewer.zoom_in()
                             await pilot.pause(0.1)
                             assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
@@ -755,9 +761,9 @@ class TestPhase1ReadableWidthAndImageFit:
                             "_apply_image_zoom_styles",
                             wraps=viewer._apply_image_zoom_styles,
                         ) as spy_styles:
-                            for _ in range(8):
+                            for _ in range(14):
                                 viewer.zoom_in()
-                                await pilot.pause(0.005)
+                                await pilot.pause(0.001)
                             # Indicator updates immediately while style flush waits for debounce
                             assert viewer.query_one(PageIndicator).zoom_label == "FIT-W"
                             await pilot.pause(0.12)
@@ -766,46 +772,49 @@ class TestPhase1ReadableWidthAndImageFit:
                     engine.close()
 
         async def _run_stable_tgp() -> None:
-            StableTGP = _make_stable_image_class(TGPImage)
-            events: list[dict[str, int]] = []
+            FastTGP = _make_stable_image_class(TGPImage)
+            batches: list[list[str]] = []
 
-            def _spy_send(**kwargs) -> None:
-                if kwargs.get("a") in ("p", "d") or kwargs.get("m") == 0:
-                    events.append(
-                        {k: v for k, v in kwargs.items() if isinstance(v, int)}
-                    )
+            def _spy_write(sequences: list[str], *, immediate: bool = False) -> None:
+                batches.append(list(sequences))
 
             class _TGPApp(App):
                 CSS = "#s { width: 1fr; height: 1fr; align-horizontal: center; }"
 
                 def compose(self) -> ComposeResult:
                     with ScrollableContainer(id="s"):
-                        yield StableTGP(id="img")
+                        yield FastTGP(id="img")
 
-            with patch.object(tgp_mod, "_send_tgp_message", side_effect=_spy_send):
+            with patch.object(
+                tgp_image_mod, "_write_tgp_sequences", side_effect=_spy_write
+            ):
                 app = _TGPApp()
                 async with app.run_test(size=(120, 30)) as pilot:
-                    img = app.query_one("#img", StableTGP)
+                    img = app.query_one("#img", FastTGP)
                     img.styles.width = "auto"
                     img.styles.height = "100%"
                     img.image = PILImage.new("RGB", (1200, 1700), (200, 100, 50))
                     await pilot.pause()
-                    assert len(events) > 0
+                    assert len(batches) == 1
+                    assert any("a=t," in seq for seq in batches[0])
+                    assert any("a=p," in seq for seq in batches[0])
 
-                    # Same-size repaint must reuse cached renderable (0 TGP messages)
-                    events.clear()
+                    # Same-size repaint must reuse cached renderable (0 TGP writes)
+                    batches.clear()
                     img.refresh()
                     await pilot.pause()
-                    assert events == []
+                    assert batches == []
 
-                    # Resizing sends a clean placement matching the final widget region
+                    # Resizing updates GPU virtual placement without re-uploading or deleting texture
                     img.styles.width = 96
                     img.styles.height = "auto"
                     await pilot.pause()
-                    placements = [e for e in events if "c" in e and "r" in e]
-                    assert placements
-                    assert placements[-1]["c"] == img.region.width
-                    assert placements[-1]["r"] == img.region.height
+                    assert len(batches) == 1
+                    sent = "".join(batches[0])
+                    assert "a=t," not in sent
+                    assert "d=I," not in sent
+                    assert "a=d,d=i," in sent
+                    assert f"c={img.region.width},r={img.region.height},U=1" in sent
 
         asyncio.run(_run_debounce())
         asyncio.run(_run_stable_tgp())

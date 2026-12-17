@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import re
+import sys
 import threading
 from collections.abc import Callable, Coroutine
 from functools import partial
@@ -51,6 +52,7 @@ from aura.widgets.modals import (
 )
 from aura.widgets.pdf_viewer import PageLayout, PDFViewer, ViewMode
 from aura.widgets.search_dialog import SearchDialog, SearchSelection
+from aura.widgets.tgp_image import drain_tgp_sequences, set_tgp_sync_mode
 from aura.widgets.toc_panel import TOCPanel
 
 _INDEX_BUILDING_MSG = "Building retrieval index..."
@@ -205,7 +207,23 @@ class AuraApp(App):
             if keymap:
                 self.set_keymap(keymap)
 
+    def _begin_update(self) -> None:
+        super()._begin_update()
+        if self._driver is not None:
+            pending = drain_tgp_sequences()
+            if pending:
+                self._driver.write(pending)
+
+    def _end_update(self) -> None:
+        if self._driver is not None:
+            pending = drain_tgp_sequences()
+            if pending:
+                self._driver.write(pending)
+        super()._end_update()
+
     def on_mount(self) -> None:
+        if not self.is_headless and self._driver is not None:
+            set_tgp_sync_mode(True)
         self._apply_ui_config()
         self.query_one(PDFViewer).configure_defaults(self.config.ui)
         self.query_one(TOCPanel).add_class("hidden")
@@ -241,6 +259,18 @@ class AuraApp(App):
                 viewer.engine.close()
         except Exception:
             pass
+        set_tgp_sync_mode(False)
+        pending_tgp = drain_tgp_sequences()
+        if pending_tgp:
+            try:
+                if self._driver is not None and not self.is_headless:
+                    self._driver.write(pending_tgp)
+                    self._driver.flush()
+                elif sys.__stdout__:
+                    sys.__stdout__.write(pending_tgp)
+                    sys.__stdout__.flush()
+            except Exception:
+                pass
 
     # ── PDF lifecycle ────────────────────────────────────────────
 

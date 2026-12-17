@@ -719,7 +719,7 @@ class TestViewerHistoryZoomAndVimScroll:
                     assert indicator.zoom_label == "FIT-P"
                     assert viewer._get_image_render_width() == max(800, 80 * 10)
 
-                    # Toggle FIT-P -> FIT-W, zoom out to 90%, back to FIT-W, then reset to FIT-P
+                    # Toggle FIT-P -> FIT-W, zoom out to 95%, back to FIT-W, then reset to FIT-P
                     viewer.toggle_fit_mode()
                     await app.workers.wait_for_complete()
                     await pilot.pause()
@@ -729,8 +729,8 @@ class TestViewerHistoryZoomAndVimScroll:
                     viewer.zoom_out()
                     await pilot.pause()
                     assert viewer._zoom_mode == ZoomMode.CUSTOM
-                    assert viewer._zoom_scale == 0.9
-                    assert indicator.zoom_label == "90%"
+                    assert viewer._zoom_scale == 0.95
+                    assert indicator.zoom_label == "95%"
 
                     viewer.zoom_in()
                     await pilot.pause()

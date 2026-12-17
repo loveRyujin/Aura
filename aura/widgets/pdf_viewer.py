@@ -19,6 +19,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, cast
 
 import textual_image.renderable  # noqa: F401 — detect terminal caps before App starts
+from PIL import Image as PILImage
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, ScrollableContainer, Vertical
 from textual.dom import NoActiveAppError
@@ -29,6 +30,11 @@ from textual.widget import Widget
 from textual.widgets import Label, Markdown, Static
 
 from aura.pdf_engine import PDFEngine
+from aura.widgets.tgp_image import (
+    encode_pil_png_base64,
+    is_tgp_image_class,
+    make_optimized_image_class,
+)
 
 if TYPE_CHECKING:
     from textual.app import AwaitRemove
@@ -64,59 +70,16 @@ def _select_image_widget() -> type[_BaseImageWidget]:
 
 
 _RAW_TI_IMAGE = _select_image_widget()
-
-
-def _make_stable_image_class(
-    base_cls: type[_BaseImageWidget],
-) -> type[_BaseImageWidget]:
-    """Wrap *base_cls* to avoid redundant terminal image re-uploads on unchanged renders."""
-    base: Any = base_cls
-    image_prop = cast(property, base.image)
-
-    class _StableImage(base, Renderable=base._Renderable):  # type: ignore[call-arg]
-        _cached_render_key: tuple[Any, ...] | None = None
-        _cached_image_obj: Any = None
-
-        @property
-        def image(self) -> Any:
-            return image_prop.fget(self) if image_prop.fget else self._image
-
-        @image.setter
-        def image(self, value: Any) -> None:
-            self._cached_render_key = None
-            self._cached_image_obj = None
-            if image_prop.fset is not None:
-                image_prop.fset(self, value)
-
-        def render(self) -> Any:
-            if not self._image:
-                self._cached_render_key = None
-                self._cached_image_obj = None
-                return ""
-            key = self._get_styled_size()
-            if (
-                self._renderable is not None
-                and self._cached_image_obj is self._image
-                and self._cached_render_key == key
-            ):
-                return self._renderable
-            self._cached_image_obj = self._image
-            self._cached_render_key = key
-            return super().render()
-
-    _StableImage.__name__ = f"Stable{base_cls.__name__}"
-    return cast("type[_BaseImageWidget]", _StableImage)
-
-
-TIImage = _make_stable_image_class(_RAW_TI_IMAGE)
+_make_stable_image_class = make_optimized_image_class
+TIImage = make_optimized_image_class(_RAW_TI_IMAGE)
 
 
 def _renderer_label() -> str:
+    if is_tgp_image_class(_RAW_TI_IMAGE):
+        return "TGP"
     name = _RAW_TI_IMAGE.__module__
     if "sixel" in name:
         return "SIXEL"
-    if "tgp" in name.lower() or _RAW_TI_IMAGE.__name__ == "TGPImage":
-        return "TGP"
     return "IMG"
 
 
@@ -302,8 +265,9 @@ class PDFViewer(Widget):
     _MAX_JUMP_HISTORY = 100
     _MIN_ZOOM = 0.2
     _MAX_ZOOM = 1.0
-    _ZOOM_STEP = 0.1
+    _ZOOM_STEP = 0.05
     _ZOOM_DEBOUNCE = 0.08
+    _TGP_ZOOM_DEBOUNCE = 0.016
     _MAX_TGP_CELLS = 290
     _TEXT_WIDTH_MIN_RATIO = 0.5
     _TEXT_WIDTH_MAX_RATIO = 1.0
@@ -711,6 +675,21 @@ class PDFViewer(Widget):
             clamped = min(clamped, max_w_from_h)
         return max(1, clamped)
 
+    def _estimate_image_rows(self, target_cols: int, rw: int, rh: int) -> int | str:
+        if target_cols <= 0 or rw <= 0 or rh <= 0:
+            return "auto"
+        est_rows = max(1, round((target_cols / self._cell_aspect_ratio()) * (rh / rw)))
+        return min(est_rows, self._MAX_TGP_CELLS)
+
+    @staticmethod
+    def _stable_image_cols(cols: int, scroll: Widget) -> int:
+        if cols <= 20:
+            return cols
+        sb_v = int(getattr(scroll.styles, "scrollbar_size_vertical", 2) or 0)
+        if sb_v <= 0:
+            return cols
+        return max(20, cols - sb_v)
+
     def _effective_image_zoom_scale(self) -> float:
         if self._zoom_mode == ZoomMode.CUSTOM:
             return self._zoom_scale
@@ -749,20 +728,39 @@ class PDFViewer(Widget):
         if rows <= 0:
             rows = scroll.size.height
 
+        scroll.styles.scrollbar_gutter = "stable"
+        content_cols = self._stable_image_cols(cols, scroll) if cols > 0 else 0
+
         if self._zoom_mode == ZoomMode.FIT_PAGE:
-            if self._image_fit_page_binds_width(cols, rows, rw, rh):
-                if cols > 0:
-                    clamped = self._clamp_image_cols(cols, rw, rh)
-                    img_widget.styles.width = clamped if clamped < cols else "1fr"
+            if self._image_fit_page_binds_width(content_cols or cols, rows, rw, rh):
+                avail = content_cols or cols
+                if avail > 0:
+                    clamped = self._clamp_image_cols(avail, rw, rh)
+                    img_widget.styles.width = clamped if clamped < avail else "1fr"
+                    img_widget.styles.height = self._estimate_image_rows(
+                        clamped, rw, rh
+                    )
                 else:
                     img_widget.styles.width = "1fr"
-                img_widget.styles.height = "auto"
-            elif rows > self._MAX_TGP_CELLS:
-                img_widget.styles.width = "auto"
-                img_widget.styles.height = self._MAX_TGP_CELLS
+                    img_widget.styles.height = "auto"
             else:
-                img_widget.styles.width = "auto"
-                img_widget.styles.height = "100%"
+                avail_rows = min(rows, self._MAX_TGP_CELLS) if rows > 0 else 0
+                if avail_rows > 0 and rw > 0 and rh > 0:
+                    raw_cols = max(
+                        1,
+                        round(avail_rows * (rw / rh) * self._cell_aspect_ratio()),
+                    )
+                    if content_cols > 0:
+                        raw_cols = min(content_cols, raw_cols)
+                    target_cols = self._clamp_image_cols(raw_cols, rw, rh)
+                    img_widget.styles.width = target_cols
+                    img_widget.styles.height = avail_rows
+                elif rows > self._MAX_TGP_CELLS:
+                    img_widget.styles.width = "auto"
+                    img_widget.styles.height = self._MAX_TGP_CELLS
+                else:
+                    img_widget.styles.width = "auto"
+                    img_widget.styles.height = "100%"
             scroll.styles.align_horizontal = "center"
         elif self._zoom_mode == ZoomMode.FIT_HEIGHT:
             if (
@@ -770,7 +768,7 @@ class PDFViewer(Widget):
                 and rows > 0
                 and rw > 0
                 and rh > 0
-                and self._image_fit_page_binds_width(cols, rows, rw, rh)
+                and self._image_fit_page_binds_width(content_cols or cols, rows, rw, rh)
             ):
                 avail_rows = max(1, min(rows - 1, self._MAX_TGP_CELLS))
                 raw_cols = max(
@@ -779,7 +777,9 @@ class PDFViewer(Widget):
                 )
                 target_cols = self._clamp_image_cols(raw_cols, rw, rh)
                 img_widget.styles.width = target_cols
-                img_widget.styles.height = "auto"
+                img_widget.styles.height = self._estimate_image_rows(
+                    target_cols, rw, rh
+                )
                 scroll.styles.align_horizontal = "left" if target_cols > cols else "center"
             elif rows > self._MAX_TGP_CELLS:
                 img_widget.styles.width = "auto"
@@ -792,19 +792,21 @@ class PDFViewer(Widget):
         elif self._zoom_mode == ZoomMode.CUSTOM:
             base_cols = cols if cols > 0 else 80
             target_cols = max(20, int(round(base_cols * min(1.0, self._zoom_scale))))
-            if cols > 0:
-                target_cols = min(cols, target_cols)
+            if content_cols > 0:
+                target_cols = min(content_cols, target_cols)
             target_cols = self._clamp_image_cols(target_cols, rw, rh)
             img_widget.styles.width = target_cols
-            img_widget.styles.height = "auto"
+            img_widget.styles.height = self._estimate_image_rows(target_cols, rw, rh)
             scroll.styles.align_horizontal = "center"
         else:
             if cols > 0:
-                clamped = self._clamp_image_cols(cols, rw, rh)
+                avail = content_cols if content_cols > 0 else cols
+                clamped = self._clamp_image_cols(avail, rw, rh)
                 img_widget.styles.width = clamped if clamped < cols else "1fr"
+                img_widget.styles.height = self._estimate_image_rows(clamped, rw, rh)
             else:
                 img_widget.styles.width = "1fr"
-            img_widget.styles.height = "auto"
+                img_widget.styles.height = "auto"
             scroll.styles.align_horizontal = "center"
 
     def _sync_indicators(self) -> None:
@@ -939,6 +941,7 @@ class PDFViewer(Widget):
 
         scroll = self.query_one("#pdf-scroll")
         scroll.styles.align_horizontal = "center"
+        scroll.styles.scrollbar_gutter = "auto"
         self.query_one("#welcome-label").display = False
         scroll.display = True
         self.query_one("#pdf-spread").display = False
@@ -1103,6 +1106,11 @@ class PDFViewer(Widget):
 
         scroll = self.query_one("#pdf-scroll")
         scroll.styles.align_horizontal = "center"
+        scroll.styles.scrollbar_gutter = (
+            "stable"
+            if self.view_mode == ViewMode.IMAGE and self._engine.page_count > 0
+            else "auto"
+        )
         md_widget = self.query_one("#pdf-content", Markdown)
         spread_widget = self.query_one("#pdf-spread")
         img_widget = self.query_one("#pdf-image", TIImage)
@@ -1151,6 +1159,11 @@ class PDFViewer(Widget):
             return
         scroll = self.query_one("#pdf-scroll")
         scroll.styles.align_horizontal = "center"
+        scroll.styles.scrollbar_gutter = (
+            "stable"
+            if self.view_mode == ViewMode.IMAGE and self._engine.page_count > 0
+            else "auto"
+        )
         md_widget = self.query_one("#pdf-content", Markdown)
         spread_widget = self.query_one("#pdf-spread")
         img_widget = self.query_one("#pdf-image", TIImage)
@@ -1660,18 +1673,19 @@ class PDFViewer(Widget):
         render_width = self._get_image_render_width(spread=is_spread)
         engine = self._engine
 
-        try:
+        def _render_and_prepare() -> Any:
             if is_spread:
-                pil_img = await asyncio.to_thread(
-                    engine.render_spread_image,
-                    visible[0],
-                    visible[1],
-                    render_width,
-                )
+                img = engine.render_spread_image(visible[0], visible[1], render_width)
             else:
-                pil_img = await asyncio.to_thread(
-                    engine.render_page_image, visible[0], render_width
-                )
+                img = engine.render_page_image(visible[0], render_width)
+            if getattr(TIImage, "is_fast_tgp", False) and isinstance(
+                img, PILImage.Image
+            ):
+                encode_pil_png_base64(img)
+            return img
+
+        try:
+            pil_img = await asyncio.to_thread(_render_and_prepare)
         except Exception:
             if self._engine is not engine or getattr(engine, "_closed", False):
                 return
@@ -1981,11 +1995,16 @@ class PDFViewer(Widget):
         if self._get_app() is None:
             return
 
+        def _prefetch_image() -> None:
+            img = engine.render_page_image(page_num, render_width)
+            if getattr(TIImage, "is_fast_tgp", False) and isinstance(
+                img, PILImage.Image
+            ):
+                encode_pil_png_base64(img)
+
         try:
             if mode == ViewMode.IMAGE:
-                await asyncio.to_thread(
-                    engine.render_page_image, page_num, render_width
-                )
+                await asyncio.to_thread(_prefetch_image)
             else:
                 await asyncio.to_thread(engine.get_page_markdown, page_num)
         except Exception:
@@ -2203,6 +2222,13 @@ class PDFViewer(Widget):
         self._schedule_image_render()
         self._prefetch_adjacent()
 
+    def _zoom_debounce_seconds(self) -> float:
+        return (
+            self._TGP_ZOOM_DEBOUNCE
+            if getattr(TIImage, "is_fast_tgp", False)
+            else self._ZOOM_DEBOUNCE
+        )
+
     def _apply_zoom_change(self, *, immediate: bool = False) -> None:
         self._sync_indicators()
         if self._zoom_timer is not None:
@@ -2212,7 +2238,7 @@ class PDFViewer(Widget):
             self._flush_image_zoom()
             return
         self._zoom_timer = self.set_timer(
-            self._ZOOM_DEBOUNCE, self._flush_image_zoom
+            self._zoom_debounce_seconds(), self._flush_image_zoom
         )
 
     def zoom_in(self) -> None:
