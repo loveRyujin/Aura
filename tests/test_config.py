@@ -377,3 +377,55 @@ class TestConfigEnvAndSave:
         assert saved == dyn_xdg / "aura" / "aura.toml"
         assert saved.exists()
         assert AppConfig.find_config_file() == saved
+
+    def test_ui_reader_layout_and_zoom_defaults_and_validation(self, tmp_path: Path):
+        defaults = UIConfig()
+        assert defaults.default_layout == "single"
+        assert defaults.text_width == "comfort"
+        assert defaults.image_fit == "fit-page"
+        assert defaults.spread_cover_page is True
+        assert defaults.spread_min_width == 110
+
+        target = tmp_path / "reader_ui.toml"
+        cfg = AppConfig(
+            ui=UIConfig(
+                default_layout="spread",
+                text_width="80",
+                image_fit="fit-height",
+                spread_cover_page=False,
+                spread_min_width=130,
+            )
+        )
+        cfg.save(target)
+        reloaded = AppConfig.load(target)
+        assert reloaded.ui.default_layout == "spread"
+        assert reloaded.ui.text_width == "80"
+        assert reloaded.ui.image_fit == "fit-height"
+        assert reloaded.ui.spread_cover_page is False
+        assert reloaded.ui.spread_min_width == 130
+
+        clamped_file = tmp_path / "clamped.toml"
+        clamped_file.write_text(
+            '[ui]\ndefault_layout = "UNKNOWN"\ntext_width = 30\n'
+            'image_fit = "invalid"\nspread_cover_page = "nope"\nspread_min_width = 40\n',
+            encoding="utf-8",
+        )
+        clamped = AppConfig.load(clamped_file)
+        assert clamped.ui.default_layout == "single"
+        assert clamped.ui.text_width == "50"
+        assert clamped.ui.image_fit == "fit-page"
+        assert clamped.ui.spread_cover_page is True
+        assert clamped.ui.spread_min_width == 60
+
+        pct_file = tmp_path / "pct.toml"
+        pct_file.write_text(
+            '[ui]\ntext_width = "150%"\nspread_min_width = true\n',
+            encoding="utf-8",
+        )
+        pct = AppConfig.load(pct_file)
+        assert pct.ui.text_width == "100"
+        assert pct.ui.spread_min_width == 110
+
+        full_file = tmp_path / "full.toml"
+        full_file.write_text('[ui]\ntext_width = "FULL"\n', encoding="utf-8")
+        assert AppConfig.load(full_file).ui.text_width == "full"

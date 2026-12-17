@@ -55,6 +55,7 @@ class PDFEngine:
         self._max_image_cache = max(0, max_image_cache)
         self._cache: OrderedDict[int, str] = OrderedDict()
         self._image_cache: OrderedDict[tuple[int, int], Any] = OrderedDict()
+        self._aspect_cache: dict[int, float] = {}
         self._toc_cache: tuple[TOCEntry, ...] | None = None
         self._doc = pymupdf.open(str(self._path))
         self._page_count: int = len(self._doc)
@@ -87,6 +88,40 @@ class PDFEngine:
     def is_image_cached(self, page_num: int, width: int) -> bool:
         with self._cache_lock:
             return (page_num, width) in self._image_cache
+
+    def is_spread_image_cached(
+        self,
+        left_page: int,
+        right_page: int,
+        total_width: int,
+        gutter_px: int = 12,
+    ) -> bool:
+        half_width = max(200, (total_width - gutter_px) // 2)
+        return self.is_image_cached(left_page, half_width) and self.is_image_cached(
+            right_page, half_width
+        )
+
+    def get_page_aspect_ratio(self, page_num: int) -> float:
+        """Return width / height aspect ratio for *page_num* (cached)."""
+        with self._cache_lock:
+            if page_num in self._aspect_cache:
+                return self._aspect_cache[page_num]
+
+        with self._doc_lock:
+            if self._closed or self._doc.is_closed:
+                raise ValueError("document closed")
+            if not (0 <= page_num < self._page_count):
+                raise ValueError(f"Page index {page_num} out of range")
+            with self._cache_lock:
+                if page_num in self._aspect_cache:
+                    return self._aspect_cache[page_num]
+            rect = self._doc[page_num].rect
+            ratio = rect.width / rect.height if rect.height > 0 else 0.707
+
+        with self._cache_lock:
+            if not self._closed:
+                self._aspect_cache[page_num] = ratio
+        return ratio
 
     def _extract_markdown_pages(self, pages: list[int]) -> str:
         """Extract Markdown for *pages*, falling back to plain text on error."""
@@ -268,6 +303,37 @@ class PDFEngine:
                     self._image_cache.popitem(last=False)
         return image
 
+    def render_spread_image(
+        self,
+        left_page: int,
+        right_page: int,
+        total_width: int,
+        gutter_px: int = 12,
+    ) -> Any:
+        """Compose two adjacent pages side by side with a book spine gutter."""
+        from PIL import Image as PILImage
+        from PIL import ImageDraw
+
+        half_width = max(200, (total_width - gutter_px) // 2)
+        left_img = self.render_page_image(left_page, half_width)
+        right_img = self.render_page_image(right_page, half_width)
+        left_rgb = left_img if left_img.mode == "RGB" else left_img.convert("RGB")
+        right_rgb = right_img if right_img.mode == "RGB" else right_img.convert("RGB")
+
+        canvas_w = left_rgb.width + gutter_px + right_rgb.width
+        canvas_h = max(left_rgb.height, right_rgb.height)
+        canvas = PILImage.new("RGB", (canvas_w, canvas_h), (30, 32, 38))
+        canvas.paste(left_rgb, (0, (canvas_h - left_rgb.height) // 2))
+        canvas.paste(
+            right_rgb,
+            (left_rgb.width + gutter_px, (canvas_h - right_rgb.height) // 2),
+        )
+        if gutter_px >= 4 and canvas_h > 0:
+            x0 = left_rgb.width + (gutter_px - 2) // 2
+            draw = ImageDraw.Draw(canvas)
+            draw.rectangle([x0, 0, x0 + 1, canvas_h - 1], fill=(18, 20, 24))
+        return canvas
+
     def _render_with_pdf2image(self, page_num: int, width: int) -> Any | None:
         """Try Poppler-backed rendering via pdf2image for a single page."""
         try:
@@ -341,6 +407,7 @@ class PDFEngine:
                 self._closed = True
                 self._cache.clear()
                 self._image_cache.clear()
+                self._aspect_cache.clear()
                 self._toc_cache = None
             if not self._doc.is_closed:
                 self._doc.close()

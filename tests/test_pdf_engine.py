@@ -714,31 +714,33 @@ class TestViewerHistoryZoomAndVimScroll:
                     # Image zoom controls
                     viewer.view_mode = ViewMode.IMAGE
                     await app.workers.wait_for_complete()
+                    await pilot.pause()
                     indicator = viewer.query_one(PageIndicator)
-                    assert indicator.zoom_label == "FIT-W"
-                    base_w = viewer._get_image_render_width()
+                    assert indicator.zoom_label == "FIT-P"
+                    assert viewer._get_image_render_width() == max(800, 80 * 10)
 
-                    viewer.zoom_in()
-                    await app.workers.wait_for_complete()
-                    assert viewer._zoom_mode == ZoomMode.CUSTOM
-                    assert viewer._zoom_scale == 1.25
-                    assert indicator.zoom_label == "125%"
-                    assert viewer._get_image_render_width() > base_w
-
-                    viewer.zoom_out()
-                    await app.workers.wait_for_complete()
-                    assert viewer._zoom_scale == 1.0
-                    assert indicator.zoom_label == "100%"
-
+                    # Toggle FIT-P -> FIT-W, zoom out to 90%, back to FIT-W, then reset to FIT-P
                     viewer.toggle_fit_mode()
                     await app.workers.wait_for_complete()
-                    assert viewer._zoom_mode == ZoomMode.FIT_HEIGHT
-                    assert indicator.zoom_label == "FIT-H"
-
-                    viewer.zoom_reset()
-                    await app.workers.wait_for_complete()
+                    await pilot.pause()
                     assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
                     assert indicator.zoom_label == "FIT-W"
+
+                    viewer.zoom_out()
+                    await pilot.pause()
+                    assert viewer._zoom_mode == ZoomMode.CUSTOM
+                    assert viewer._zoom_scale == 0.9
+                    assert indicator.zoom_label == "90%"
+
+                    viewer.zoom_in()
+                    await pilot.pause()
+                    assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
+                    assert indicator.zoom_label == "FIT-W"
+
+                    viewer.zoom_reset()
+                    await pilot.pause()
+                    assert viewer._zoom_mode == ZoomMode.FIT_PAGE
+                    assert indicator.zoom_label == "FIT-P"
 
                     # Reload clears jump stacks
                     engine2 = PDFEngine(pdf_file)
@@ -837,3 +839,44 @@ class TestPDFEngineSafetyAndEdgeCases:
             engine.get_full_text()
         with pytest.raises(ValueError, match="document closed"):
             engine.get_page_range_text(0, 2)
+
+
+class TestPDFEngineSpreadAndAspect:
+    def test_aspect_ratio_and_spread_image_composition(self, tmp_path: Path) -> None:
+        pdf_path = tmp_path / "spread_mix.pdf"
+        doc = pymupdf.open()
+        p0 = doc.new_page(width=500, height=800)
+        p0.insert_text((72, 72), "Left page")
+        p1 = doc.new_page(width=600, height=750)
+        p1.insert_text((72, 72), "Right page")
+        doc.save(str(pdf_path))
+        doc.close()
+
+        engine = PDFEngine(pdf_path)
+        try:
+            ar0 = engine.get_page_aspect_ratio(0)
+            ar1 = engine.get_page_aspect_ratio(1)
+            assert abs(ar0 - 500 / 800) < 0.01
+            assert abs(ar1 - 600 / 750) < 0.01
+            assert engine.get_page_aspect_ratio(0) == ar0
+
+            with pytest.raises(ValueError, match="out of range"):
+                engine.get_page_aspect_ratio(5)
+
+            assert engine.is_spread_image_cached(0, 1, total_width=1000, gutter_px=12) is False
+            with patch.object(engine, "_render_with_pdf2image", return_value=None):
+                spread = engine.render_spread_image(0, 1, total_width=1000, gutter_px=12)
+            assert engine.is_spread_image_cached(0, 1, total_width=1000, gutter_px=12) is True
+
+            half = (1000 - 12) // 2
+            assert spread.mode == "RGB"
+            assert spread.width == half + 12 + half
+            assert spread.height > 0
+            # Spine crease pixel in center of gutter
+            crease_x = half + (12 - 2) // 2
+            assert spread.getpixel((crease_x, spread.height // 2)) == (18, 20, 24)
+        finally:
+            engine.close()
+
+        with pytest.raises(ValueError, match="document closed"):
+            engine.get_page_aspect_ratio(0)

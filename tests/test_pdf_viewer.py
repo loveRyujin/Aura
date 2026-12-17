@@ -8,17 +8,28 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pymupdf
+import textual_image.renderable.tgp as tgp_mod
+from PIL import Image as PILImage
 from textual.app import App, ComposeResult
-from textual.widgets import Markdown
+from textual.containers import ScrollableContainer
+from textual.widgets import Markdown, Static
+from textual_image.widget import TGPImage
 
+from aura.config import UIConfig
 from aura.pdf_engine import PDFEngine
 from aura.widgets.pdf_viewer import (
     PageIndicator,
+    PageLayout,
     PDFViewer,
     ScrollMode,
+    TextWidthMode,
     ViewMode,
     ZoomMode,
+    _make_stable_image_class,
     highlight_markdown,
+    next_spread_anchor,
+    prev_spread_anchor,
+    spread_pages_for,
 )
 
 
@@ -375,25 +386,47 @@ class TestPDFViewerNarrowZoomAndJumpHistory:
 
                         img_widget = viewer.query_one("#pdf-image")
                         assert viewer.query_one("#pdf-scroll").size.width == 50
+                        indicator = viewer.query_one(PageIndicator)
+                        fit_p_width = img_widget.region.width
+                        assert fit_p_width > 0
+
+                        # Zooming out from FIT-P stays at FIT-P (minimum centered page)
+                        viewer.zoom_out()
+                        await pilot.pause()
+                        assert viewer._zoom_mode == ZoomMode.FIT_PAGE
+                        assert indicator.zoom_label == "FIT-P"
+
+                        # Switch to FIT-W and step smoothly down by 10% until snapping back to FIT-P
+                        viewer.toggle_fit_mode()
+                        await pilot.pause(0.1)
+                        assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
 
                         viewer.zoom_out()
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
-                        assert viewer._zoom_mode == ZoomMode.CUSTOM
-                        assert viewer._zoom_scale == 0.75
-                        assert img_widget.styles.width.value == int(50 * 0.75)
-                        assert img_widget.styles.width.value < 50
+                        await pilot.pause(0.1)
+                        assert viewer._zoom_scale == 0.9
+                        assert img_widget.styles.width.value == int(50 * 0.9)
 
                         viewer.zoom_out()
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
-                        assert viewer._zoom_scale == 0.5
-                        assert img_widget.styles.width.value == int(50 * 0.5)
+                        await pilot.pause(0.1)
+                        assert viewer._zoom_scale == 0.8
+                        assert img_widget.styles.width.value == int(50 * 0.8)
+
+                        viewer.zoom_out()
+                        await pilot.pause(0.1)
+                        assert viewer._zoom_scale == 0.7
+                        assert img_widget.styles.width.value == int(50 * 0.7)
+
+                        # Next step falls below FIT-P (~0.64) -> snaps cleanly back to FIT-P
+                        viewer.zoom_out()
+                        await pilot.pause(0.1)
+                        assert viewer._zoom_mode == ZoomMode.FIT_PAGE
+                        assert img_widget.region.width == fit_p_width
 
                         # cols == 0 fallback uses 80 columns
-                        viewer._zoom_scale = 0.75
+                        viewer._zoom_mode = ZoomMode.CUSTOM
+                        viewer._zoom_scale = 0.8
                         viewer._apply_image_zoom_styles(0)
-                        assert img_widget.styles.width.value == int(80 * 0.75)
+                        assert img_widget.styles.width.value == int(80 * 0.8)
                 finally:
                     engine.close()
 
@@ -449,6 +482,491 @@ class TestPDFViewerNarrowZoomAndJumpHistory:
                     assert viewer.jump_forward() is False
                     assert viewer.current_page == 4
                     assert viewer._forward_stack == []
+                finally:
+                    engine.close()
+
+        asyncio.run(_run())
+
+
+class TestSpreadPairingMath:
+    def test_spread_pairing_cover_on_and_off(self) -> None:
+        assert spread_pages_for(0, 0) == ()
+        assert next_spread_anchor(0, 0) is None
+        assert prev_spread_anchor(0, 0) is None
+
+        # 5 pages with solo cover: (0,), (1, 2), (3, 4)
+        assert spread_pages_for(0, 5, cover_page=True) == (0,)
+        assert spread_pages_for(1, 5, cover_page=True) == (1, 2)
+        assert spread_pages_for(2, 5, cover_page=True) == (1, 2)
+        assert spread_pages_for(3, 5, cover_page=True) == (3, 4)
+        assert spread_pages_for(4, 5, cover_page=True) == (3, 4)
+        assert next_spread_anchor(0, 5, cover_page=True) == 1
+        assert next_spread_anchor(1, 5, cover_page=True) == 3
+        assert next_spread_anchor(3, 5, cover_page=True) is None
+        assert prev_spread_anchor(3, 5, cover_page=True) == 1
+        assert prev_spread_anchor(1, 5, cover_page=True) == 0
+        assert prev_spread_anchor(0, 5, cover_page=True) is None
+
+        # 4 pages with solo cover ends on solo page (3,)
+        assert spread_pages_for(3, 4, cover_page=True) == (3,)
+
+        # 5 pages without cover: (0, 1), (2, 3), (4,)
+        assert spread_pages_for(0, 5, cover_page=False) == (0, 1)
+        assert spread_pages_for(1, 5, cover_page=False) == (0, 1)
+        assert spread_pages_for(2, 5, cover_page=False) == (2, 3)
+        assert spread_pages_for(4, 5, cover_page=False) == (4,)
+        assert next_spread_anchor(0, 5, cover_page=False) == 2
+        assert next_spread_anchor(2, 5, cover_page=False) == 4
+        assert next_spread_anchor(4, 5, cover_page=False) is None
+        assert prev_spread_anchor(4, 5, cover_page=False) == 2
+        assert prev_spread_anchor(2, 5, cover_page=False) == 0
+        assert prev_spread_anchor(0, 5, cover_page=False) is None
+
+
+class TestPhase1ReadableWidthAndImageFit:
+    def test_text_mode_comfort_centering_monotonic_zoom_and_continuous(
+        self, tmp_path: Path
+    ) -> None:
+        pdf_file = _create_pdf(
+            tmp_path / "text_width.pdf",
+            ["Alpha page zero", "Beta page one", "Gamma page two"],
+        )
+
+        async def _run_wide() -> None:
+            app = _ViewerApp()
+            async with app.run_test(size=(140, 30)) as pilot:
+                viewer = app.query_one(PDFViewer)
+                engine = PDFEngine(pdf_file)
+                try:
+                    viewer.load_pdf(engine)
+                    await app.workers.wait_for_complete()
+                    await pilot.pause()
+
+                    md_widget = viewer.query_one("#pdf-content", Markdown)
+                    indicator = viewer.query_one(PageIndicator)
+                    # Comfort mode on 140-col screen caps width at 100 and centers it.
+                    assert viewer._text_width_mode == TextWidthMode.COMFORT
+                    assert md_widget.styles.width.value == 100
+                    assert md_widget.region.width == 100
+                    assert md_widget.region.x == 20
+                    assert indicator.text_width_label == "100col"
+
+                    # Monotonic zoom_out -> narrower than 100
+                    viewer.zoom_out()
+                    await pilot.pause()
+                    narrow_w = md_widget.region.width
+                    assert viewer._text_width_mode == TextWidthMode.CUSTOM
+                    assert narrow_w < 100
+                    assert indicator.text_width_label.endswith("%")
+
+                    # Toggle fit mode switches to 100% full width and back to comfort
+                    viewer.toggle_fit_mode()
+                    await pilot.pause()
+                    assert viewer._text_width_mode == TextWidthMode.FULL
+                    assert indicator.text_width_label == "100%"
+                    assert md_widget.region.width == 140
+
+                    viewer.toggle_fit_mode()
+                    await pilot.pause()
+                    assert viewer._text_width_mode == TextWidthMode.COMFORT
+                    assert md_widget.region.width == 100
+
+                    # Continuous mode inherits centered readable width and updates on zoom_out
+                    viewer.scroll_mode = ScrollMode.CONTINUOUS
+                    await app.workers.wait_for_complete()
+                    await pilot.pause()
+                    page0 = viewer.query_one("#page-0", Markdown)
+                    assert page0.region.width == 100
+                    assert page0.region.x == 20
+
+                    viewer.zoom_out()
+                    await pilot.pause()
+                    assert page0.region.width < 100
+
+                    viewer.zoom_reset()
+                    await pilot.pause()
+                    assert viewer._text_width_mode == TextWidthMode.COMFORT
+                    assert page0.region.width == 100
+                finally:
+                    engine.close()
+
+        async def _run_narrow() -> None:
+            app = _ViewerApp()
+            async with app.run_test(size=(80, 24)) as pilot:
+                viewer = app.query_one(PDFViewer)
+                engine = PDFEngine(pdf_file)
+                try:
+                    viewer.load_pdf(engine)
+                    await app.workers.wait_for_complete()
+                    await pilot.pause()
+                    indicator = viewer.query_one(PageIndicator)
+                    md_widget = viewer.query_one("#pdf-content", Markdown)
+                    assert indicator.text_width_label == "FIT"
+                    assert md_widget.region.width == 80
+
+                    viewer.zoom_out()
+                    await pilot.pause()
+                    assert viewer._text_width_mode == TextWidthMode.CUSTOM
+                    assert indicator.text_width_label == "90%"
+                    assert md_widget.region.width == 72
+                    assert md_widget.region.x == 4
+                finally:
+                    engine.close()
+
+        asyncio.run(_run_wide())
+        asyncio.run(_run_narrow())
+
+    def test_image_fit_page_cycle_center_and_horizontal_pan(
+        self, tmp_path: Path
+    ) -> None:
+        pdf_path = tmp_path / "aspect_mix.pdf"
+        doc = pymupdf.open()
+        p0 = doc.new_page(width=600, height=850)
+        p0.insert_text((72, 72), "Portrait page")
+        p1 = doc.new_page(width=1200, height=400)
+        p1.insert_text((72, 72), "Wide panorama page")
+        doc.save(str(pdf_path))
+        doc.close()
+
+        async def _run() -> None:
+            app = _ViewerApp()
+            async with app.run_test(size=(100, 30)) as pilot:
+                viewer = app.query_one(PDFViewer)
+                engine = PDFEngine(pdf_path)
+                try:
+                    with patch.object(
+                        engine, "_render_with_pdf2image", return_value=None
+                    ):
+                        viewer.load_pdf(engine)
+                        await app.workers.wait_for_complete()
+                        viewer.view_mode = ViewMode.IMAGE
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+
+                        scroll = viewer.query_one("#pdf-scroll")
+                        img = viewer.query_one("#pdf-image")
+                        indicator = viewer.query_one(PageIndicator)
+
+                        # Portrait fits height cleanly and is centered horizontally
+                        assert viewer._zoom_mode == ZoomMode.FIT_PAGE
+                        assert indicator.zoom_label == "FIT-P"
+                        assert img.styles.height.value == 100.0
+                        assert img.styles.width.is_auto
+                        assert scroll.styles.align_horizontal == "center"
+                        assert img.region.x > 0
+                        portrait_fit_w = img.region.width
+
+                        # Bounded min: zoom_out from FIT-P stays at FIT-P
+                        viewer.zoom_out()
+                        await pilot.pause()
+                        assert viewer._zoom_mode == ZoomMode.FIT_PAGE
+
+                        # Smooth 10% CSS-only zoom_in from portrait FIT-P to FIT-W (zero re-rasterization)
+                        with patch.object(
+                            engine,
+                            "render_page_image",
+                            wraps=engine.render_page_image,
+                        ) as spy_render:
+                            for expected_scale in (0.5, 0.6, 0.7, 0.8, 0.9):
+                                viewer.zoom_in()
+                                await pilot.pause(0.1)
+                                assert viewer._zoom_mode == ZoomMode.CUSTOM
+                                assert viewer._zoom_scale == expected_scale
+                                assert img.region.width > portrait_fit_w
+                            viewer.zoom_in()
+                            await pilot.pause(0.1)
+                            assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
+                            assert indicator.zoom_label == "FIT-W"
+                            assert spy_render.call_count == 0
+
+                        # Repeated '+' beyond FIT-W stays bounded cleanly with zero crash
+                        for _ in range(15):
+                            viewer.zoom_in()
+                        await pilot.pause(0.1)
+                        assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
+
+                        # TGP 290-cell safety clamp protects oversized viewports vertically & horizontally
+                        viewer._apply_image_zoom_styles(
+                            cols=400, rows=120, img_w=600, img_h=850
+                        )
+                        clamped_w = img.styles.width.value
+                        assert 20 <= clamped_w <= viewer._MAX_TGP_CELLS
+                        assert (clamped_w / viewer._cell_aspect_ratio()) * (850 / 600) <= viewer._MAX_TGP_CELLS
+
+                        # 'f' toggles cleanly between FIT-W and FIT-P
+                        viewer.toggle_fit_mode()
+                        await pilot.pause(0.1)
+                        assert viewer._zoom_mode == ZoomMode.FIT_PAGE
+                        assert indicator.zoom_label == "FIT-P"
+
+                        viewer.toggle_fit_mode()
+                        await pilot.pause(0.1)
+                        assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
+
+                        # Ultra-wide panorama fits width in FIT-P and supports FIT-H panning
+                        viewer.next_page()
+                        await pilot.pause(0.08)
+                        viewer.zoom_reset()
+                        await pilot.pause(0.1)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert viewer._zoom_mode == ZoomMode.FIT_PAGE
+                        assert img.styles.width.is_fraction
+                        assert scroll.styles.align_horizontal == "center"
+
+                        viewer._zoom_mode = ZoomMode.FIT_HEIGHT
+                        viewer._apply_zoom_change(immediate=True)
+                        await pilot.pause()
+                        assert scroll.styles.align_horizontal == "left"
+                        assert scroll.max_scroll_x > 0
+                        viewer.scroll_horizontal(8)
+                        await pilot.pause()
+                        assert scroll.scroll_x > 0
+                        viewer.scroll_horizontal(-8)
+                        await pilot.pause()
+                        assert scroll.scroll_x == 0
+                finally:
+                    engine.close()
+
+        asyncio.run(_run())
+
+    def test_rapid_image_zoom_coalesces_and_stable_tgp_skips_redundant_uploads(
+        self, tmp_path: Path
+    ) -> None:
+        pdf_file = _create_pdf(tmp_path / "rapid_zoom.pdf", ["Rapid zoom page"])
+
+        async def _run_debounce() -> None:
+            app = _ViewerApp()
+            async with app.run_test(size=(120, 30)) as pilot:
+                viewer = app.query_one(PDFViewer)
+                engine = PDFEngine(pdf_file)
+                try:
+                    with patch.object(
+                        engine, "_render_with_pdf2image", return_value=None
+                    ):
+                        viewer.load_pdf(engine)
+                        await app.workers.wait_for_complete()
+                        viewer.view_mode = ViewMode.IMAGE
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+
+                        with patch.object(
+                            viewer,
+                            "_apply_image_zoom_styles",
+                            wraps=viewer._apply_image_zoom_styles,
+                        ) as spy_styles:
+                            for _ in range(8):
+                                viewer.zoom_in()
+                                await pilot.pause(0.005)
+                            # Indicator updates immediately while style flush waits for debounce
+                            assert viewer.query_one(PageIndicator).zoom_label == "FIT-W"
+                            await pilot.pause(0.12)
+                            assert spy_styles.call_count == 1
+                finally:
+                    engine.close()
+
+        async def _run_stable_tgp() -> None:
+            StableTGP = _make_stable_image_class(TGPImage)
+            events: list[dict[str, int]] = []
+
+            def _spy_send(**kwargs) -> None:
+                if kwargs.get("a") in ("p", "d") or kwargs.get("m") == 0:
+                    events.append(
+                        {k: v for k, v in kwargs.items() if isinstance(v, int)}
+                    )
+
+            class _TGPApp(App):
+                CSS = "#s { width: 1fr; height: 1fr; align-horizontal: center; }"
+
+                def compose(self) -> ComposeResult:
+                    with ScrollableContainer(id="s"):
+                        yield StableTGP(id="img")
+
+            with patch.object(tgp_mod, "_send_tgp_message", side_effect=_spy_send):
+                app = _TGPApp()
+                async with app.run_test(size=(120, 30)) as pilot:
+                    img = app.query_one("#img", StableTGP)
+                    img.styles.width = "auto"
+                    img.styles.height = "100%"
+                    img.image = PILImage.new("RGB", (1200, 1700), (200, 100, 50))
+                    await pilot.pause()
+                    assert len(events) > 0
+
+                    # Same-size repaint must reuse cached renderable (0 TGP messages)
+                    events.clear()
+                    img.refresh()
+                    await pilot.pause()
+                    assert events == []
+
+                    # Resizing sends a clean placement matching the final widget region
+                    img.styles.width = 96
+                    img.styles.height = "auto"
+                    await pilot.pause()
+                    placements = [e for e in events if "c" in e and "r" in e]
+                    assert placements
+                    assert placements[-1]["c"] == img.region.width
+                    assert placements[-1]["r"] == img.region.height
+
+        asyncio.run(_run_debounce())
+        asyncio.run(_run_stable_tgp())
+
+
+class TestPhase2SpreadLayout:
+    def test_text_spread_cover_navigation_highlight_and_continuous_restore(
+        self, tmp_path: Path
+    ) -> None:
+        pages = [f"Unique aura marker page_{i} body." for i in range(5)]
+        pdf_file = _create_pdf(tmp_path / "spread_text.pdf", pages)
+
+        async def _run() -> None:
+            app = _ViewerApp()
+            async with app.run_test(size=(140, 30)) as pilot:
+                viewer = app.query_one(PDFViewer)
+                engine = PDFEngine(pdf_file)
+                try:
+                    viewer.load_pdf(engine)
+                    await app.workers.wait_for_complete()
+                    viewer.scroll_mode = ScrollMode.CONTINUOUS
+                    await app.workers.wait_for_complete()
+                    assert viewer.effective_scroll_mode == ScrollMode.CONTINUOUS
+
+                    # Entering spread suspends continuous mode cleanly & shows solo cover 0
+                    viewer.toggle_layout()
+                    await app.workers.wait_for_complete()
+                    await pilot.pause()
+                    indicator = viewer.query_one(PageIndicator)
+                    assert viewer.page_layout == PageLayout.SPREAD
+                    assert viewer.effective_layout == PageLayout.SPREAD
+                    assert viewer.effective_scroll_mode == ScrollMode.PAGINATED
+                    assert viewer.get_visible_pages() == (0,)
+                    assert indicator.layout_label == "2P·C"
+                    assert viewer.query_one("#pdf-content", Markdown).display is True
+                    assert viewer.query_one("#pdf-spread").display is False
+
+                    # Next spread -> (1, 2) side-by-side
+                    viewer.next_page()
+                    await pilot.pause(0.08)
+                    await app.workers.wait_for_complete()
+                    await pilot.pause()
+                    assert viewer.current_page == 1
+                    assert viewer.get_visible_pages() == (1, 2)
+                    assert indicator.end_page == 2
+                    assert "Pages 2-3/5" in indicator.render()
+                    assert viewer.query_one("#pdf-spread").display is True
+                    assert viewer.query_one("#pdf-content", Markdown).display is False
+                    left_md = viewer.query_one("#pdf-spread-left", Markdown)
+                    right_md = viewer.query_one("#pdf-spread-right", Markdown)
+                    assert "page_1" in left_md._markdown
+                    assert "page_2" in right_md._markdown
+                    assert "Page 2 / 5" in str(
+                        viewer.query_one("#spread-left-sep", Static).content
+                    )
+                    assert "Page 3 / 5" in str(
+                        viewer.query_one("#spread-right-sep", Static).content
+                    )
+
+                    # Search highlight updates both spread panes
+                    viewer.set_search_highlight("aura")
+                    await pilot.pause(0.08)
+                    await app.workers.wait_for_complete()
+                    await pilot.pause()
+                    assert "**`aura`**" in left_md._markdown
+                    assert "**`aura`**" in right_md._markdown
+                    combined_text = viewer.get_current_text()
+                    assert "Page 2" in combined_text and "Page 3" in combined_text
+
+                    # Toggle cover pairing off -> shifts (1, 2) -> (0, 1)
+                    assert viewer.toggle_cover_page() is True
+                    await app.workers.wait_for_complete()
+                    await pilot.pause()
+                    assert viewer.get_visible_pages() == (0, 1)
+                    assert indicator.layout_label == "2P"
+
+                    # Last page with cover off on 5-page doc -> solo page (4,)
+                    viewer.last_page()
+                    await pilot.pause(0.08)
+                    await app.workers.wait_for_complete()
+                    await pilot.pause()
+                    assert viewer.get_visible_pages() == (4,)
+                    assert viewer.query_one("#pdf-content", Markdown).display is True
+                    assert viewer.query_one("#pdf-spread").display is False
+
+                    # Next at end is no-op; prev goes back to (2, 3)
+                    viewer.next_page()
+                    assert viewer.current_page == 4
+                    viewer.prev_page()
+                    await pilot.pause(0.08)
+                    await app.workers.wait_for_complete()
+                    await pilot.pause()
+                    assert viewer.get_visible_pages() == (2, 3)
+
+                    # Leaving spread auto-restores continuous scroll
+                    viewer.toggle_layout()
+                    await app.workers.wait_for_complete()
+                    await pilot.pause()
+                    assert viewer.page_layout == PageLayout.SINGLE
+                    assert viewer.effective_scroll_mode == ScrollMode.CONTINUOUS
+                finally:
+                    engine.close()
+
+        asyncio.run(_run())
+
+    def test_image_spread_composite_and_responsive_fallback(
+        self, tmp_path: Path
+    ) -> None:
+        pages = [f"Spread image page {i}" for i in range(4)]
+        pdf_file = _create_pdf(tmp_path / "spread_img.pdf", pages)
+
+        async def _run() -> None:
+            app = _ViewerApp()
+            async with app.run_test(size=(140, 30)) as pilot:
+                viewer = app.query_one(PDFViewer)
+                viewer.configure_defaults(
+                    UIConfig(default_layout="single", spread_min_width=110)
+                )
+                engine = PDFEngine(pdf_file)
+                try:
+                    with patch.object(
+                        engine, "_render_with_pdf2image", return_value=None
+                    ):
+                        viewer.load_pdf(engine)
+                        await app.workers.wait_for_complete()
+
+                        viewer.toggle_layout()
+                        viewer.go_to_page(1)
+                        await pilot.pause(0.08)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert viewer.effective_layout == PageLayout.SPREAD
+                        assert viewer.get_visible_pages() == (1, 2)
+
+                        # Narrow container below 110 -> falls back to 2P->1P automatically
+                        viewer.styles.width = 90
+                        await pilot.pause()
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        indicator = viewer.query_one(PageIndicator)
+                        assert viewer.effective_layout == PageLayout.SINGLE
+                        assert indicator.layout_label == "2P→1P"
+                        assert viewer.query_one("#pdf-content", Markdown).display is True
+                        assert viewer.query_one("#pdf-spread").display is False
+
+                        # Widen back -> auto-restores spread layout
+                        viewer.styles.width = "1fr"
+                        await pilot.pause()
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert viewer.effective_layout == PageLayout.SPREAD
+                        assert indicator.layout_label == "2P·C"
+
+                        # Image spread composes double-wide image cleanly
+                        viewer.view_mode = ViewMode.IMAGE
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        img_widget = viewer.query_one("#pdf-image")
+                        assert img_widget.image is not None
+                        assert img_widget.image.width > img_widget.image.height
+                        assert "Pages 2-3/4" in indicator.render()
                 finally:
                     engine.close()
 
