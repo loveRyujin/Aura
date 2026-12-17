@@ -1,0 +1,542 @@
+"""Tests for GPU-native TGP zoom scaling, batched uploads, weak PNG caching, and scrollbar reservation."""
+
+from __future__ import annotations
+
+import asyncio
+import gc
+import os
+import sys
+import unicodedata
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pymupdf
+import pytest
+from PIL import Image as PILImage
+from rich.console import Console
+from textual.app import App, ComposeResult
+from textual.containers import ScrollableContainer
+from textual.scrollbar import ScrollTo
+from textual_image.renderable.tgp import Image as TGPRenderable
+from textual_image.widget import HalfcellImage, TGPImage, UnicodeImage
+from textual_image.widget._base import Image as BaseImageWidget
+
+import aura.widgets.pdf_viewer as pdf_viewer_mod
+import aura.widgets.tgp_image as tgp_image_mod
+from aura.app import AuraApp, _CleanScrollBarRender
+from aura.config import AppConfig
+from aura.pdf_engine import PDFEngine
+from aura.widgets.pdf_viewer import (
+    PDFViewer,
+    ViewMode,
+    ZoomMode,
+    _ReaderScrollContainer,
+)
+from aura.widgets.tgp_image import (
+    FastTGPRenderable,
+    drain_tgp_sequences,
+    encode_pil_png_base64,
+    is_tgp_image_class,
+    is_tgp_sync_mode,
+    make_optimized_image_class,
+    set_tgp_sync_mode,
+)
+
+
+def _parse_tgp_cmd(sequence: str) -> tuple[dict[str, str], str]:
+    start = sequence.index("\x1b_G") + 3
+    end = sequence.rindex("\x1b\\")
+    body = sequence[start:end]
+    header, _, payload = body.partition(";")
+    params: dict[str, str] = {}
+    for item in header.split(","):
+        if "=" in item:
+            k, v = item.split("=", 1)
+            params[k] = v
+    return params, payload
+
+
+def _noisy_rgb_image(width: int = 240, height: int = 340) -> PILImage.Image:
+    raw = os.urandom(width * height * 3)
+    return PILImage.frombytes("RGB", (width, height), raw)
+
+
+def _create_portrait_pdf(path: Path, pages: int = 2) -> Path:
+    doc = pymupdf.open()
+    for i in range(pages):
+        page = doc.new_page(width=595, height=842)
+        page.insert_text((72, 72), f"Portrait page {i + 1}")
+    doc.save(str(path))
+    doc.close()
+    return path
+
+
+class TestFastTGPImage:
+    def test_single_batched_upload_preencoded_cache_and_zero_reupload_zoom(self) -> None:
+        FastTGP = make_optimized_image_class(TGPImage)
+        assert FastTGP.is_fast_tgp is True  # type: ignore[attr-defined]
+        assert is_tgp_image_class(FastTGP) is True
+
+        batches: list[list[str]] = []
+
+        def _capture(sequences: list[str], *, immediate: bool = False) -> None:
+            batches.append(list(sequences))
+
+        class _TGPApp(App):
+            CSS = "#s { width: 1fr; height: 1fr; align-horizontal: center; }"
+
+            def compose(self) -> ComposeResult:
+                with ScrollableContainer(id="s"):
+                    yield FastTGP(id="img")
+
+        async def _run() -> None:
+            pil1 = _noisy_rgb_image(240, 340)
+            pil2 = _noisy_rgb_image(240, 340)
+            # Pre-encode in advance (simulating background worker thread)
+            preencoded = encode_pil_png_base64(pil1)
+            assert len(preencoded) > 4096
+
+            orig_save = PILImage.Image.save
+            with (
+                patch.object(tgp_image_mod, "_write_tgp_sequences", side_effect=_capture),
+                patch.object(PILImage.Image, "save", autospec=True, side_effect=orig_save) as spy_save,
+            ):
+                app = _TGPApp()
+                async with app.run_test(size=(120, 30)) as pilot:
+                    img = app.query_one("#img", FastTGP)
+                    img.styles.width = "auto"
+                    img.styles.height = "100%"
+                    img.image = pil1
+                    await pilot.pause()
+
+                    # 1. Pre-encoded cache hit: 0 PIL saves on UI thread, 1 single batched write
+                    assert spy_save.call_count == 0
+                    assert len(batches) == 1
+                    first_cmds = [_parse_tgp_cmd(s) for s in batches[0]]
+                    assert len(first_cmds) >= 3  # >=2 chunks + initial placement
+                    assert first_cmds[0][0]["a"] == "t"
+                    assert first_cmds[0][0]["m"] == "1"
+                    assert first_cmds[-2][0]["m"] == "0"
+                    assert first_cmds[-1][0]["a"] == "p"
+                    assert first_cmds[-1][0]["U"] == "1"
+                    img_id = first_cmds[0][0]["i"]
+
+                    # 2. Same-size repaint emits 0 TGP writes and reuses cached segments
+                    batches.clear()
+                    img.refresh()
+                    await pilot.pause()
+                    assert batches == []
+
+                    # Assigning the identical PIL object preserves the uploaded GPU texture
+                    img.image = pil1
+                    await pilot.pause()
+                    assert batches == []
+
+                    # 3. Repeated zooms across 4 sizes emit 0 a=t uploads, 0 d=I deletes, 0 PIL saves
+                    for target_w in (50, 64, 80, 96):
+                        batches.clear()
+                        img.styles.width = target_w
+                        img.styles.height = "auto"
+                        await pilot.pause()
+                        assert spy_save.call_count == 0
+                        assert len(batches) == 1
+                        cmds = [_parse_tgp_cmd(s) for s in batches[0]]
+                        assert len(cmds) == 2
+                        del_p, _ = cmds[0]
+                        place_p, _ = cmds[1]
+                        assert del_p == {"a": "d", "d": "i", "i": img_id, "q": "2"}
+                        assert place_p["a"] == "p"
+                        assert place_p["i"] == img_id
+                        assert place_p["U"] == "1"
+                        assert int(place_p["c"]) == target_w
+
+                    # 4. Page switch deletes old GPU data (d=I) and uploads pil2 once
+                    batches.clear()
+                    img.image = pil2
+                    await pilot.pause()
+                    assert spy_save.call_count == 1
+                    assert len(batches) == 2  # cleanup(d=I) batch + upload(a=t + a=p) batch
+                    cleanup_p, _ = _parse_tgp_cmd(batches[0][0])
+                    assert cleanup_p == {"a": "d", "d": "I", "i": img_id, "q": "2"}
+                    new_cmds = [_parse_tgp_cmd(s) for s in batches[1]]
+                    assert new_cmds[0][0]["a"] == "t"
+                    new_id = new_cmds[0][0]["i"]
+                    assert new_id != img_id
+
+                    # 5. Unmount frees active GPU texture cleanly
+                    batches.clear()
+
+                assert len(batches) == 1
+                unmount_p, _ = _parse_tgp_cmd(batches[0][0])
+                assert unmount_p == {"a": "d", "d": "I", "i": new_id, "q": "2"}
+
+        asyncio.run(_run())
+
+    def test_weak_png_cache_hits_and_evicts_on_gc(self) -> None:
+        pil = PILImage.new("CMYK", (40, 40), (10, 20, 30, 40))
+        img_id = id(pil)
+
+        orig_save = PILImage.Image.save
+        with patch.object(PILImage.Image, "save", autospec=True, side_effect=orig_save) as spy_save:
+            first = encode_pil_png_base64(pil)
+            second = encode_pil_png_base64(pil)
+            assert first == second
+            assert spy_save.call_count == 1
+
+        assert img_id in tgp_image_mod._PNG_B64_CACHE
+        del pil
+        gc.collect()
+        assert img_id not in tgp_image_mod._PNG_B64_CACHE
+
+    def test_is_tgp_image_class_and_factory_detection(self) -> None:
+        class _AutoLikeTGP(BaseImageWidget, Renderable=TGPRenderable):
+            pass
+
+        assert is_tgp_image_class(TGPImage) is True
+        assert is_tgp_image_class(_AutoLikeTGP) is True
+        assert is_tgp_image_class(HalfcellImage) is False
+        assert is_tgp_image_class(UnicodeImage) is False
+
+        fast_auto = make_optimized_image_class(_AutoLikeTGP)
+        assert fast_auto._Renderable is FastTGPRenderable
+        assert fast_auto.is_fast_tgp is True  # type: ignore[attr-defined]
+        assert is_tgp_image_class(fast_auto) is True
+
+        stable_half = make_optimized_image_class(HalfcellImage)
+        assert stable_half.is_fast_tgp is False  # type: ignore[attr-defined]
+        assert is_tgp_image_class(stable_half) is False
+
+    def test_pdf_viewer_fit_width_scrollbar_reservation_and_tgp_debounce(
+        self, tmp_path: Path
+    ) -> None:
+        pdf_file = _create_portrait_pdf(tmp_path / "portrait_tgp.pdf", pages=2)
+        FastTGP = make_optimized_image_class(TGPImage)
+        NonTGP = make_optimized_image_class(HalfcellImage)
+
+        class _SingleViewerApp(App):
+            def compose(self) -> ComposeResult:
+                yield PDFViewer()
+
+        batches: list[list[str]] = []
+
+        def _capture(sequences: list[str], *, immediate: bool = False) -> None:
+            batches.append(list(sequences))
+
+        async def _run() -> None:
+            with patch.object(pdf_viewer_mod, "TIImage", NonTGP):
+                assert PDFViewer()._zoom_debounce_seconds() == pytest.approx(0.08)
+
+            with (
+                patch.object(pdf_viewer_mod, "TIImage", FastTGP),
+                patch.object(tgp_image_mod, "_write_tgp_sequences", side_effect=_capture),
+            ):
+                app = _SingleViewerApp()
+                async with app.run_test(size=(120, 30)) as pilot:
+                    viewer = app.query_one(PDFViewer)
+                    assert viewer._zoom_debounce_seconds() == pytest.approx(0.016)
+                    engine = PDFEngine(pdf_file)
+                    try:
+                        with patch.object(
+                            engine, "_render_with_pdf2image", return_value=None
+                        ):
+                            viewer.load_pdf(engine)
+                            await app.workers.wait_for_complete()
+
+                            viewer.view_mode = ViewMode.IMAGE
+                            await app.workers.wait_for_complete()
+                            await pilot.pause()
+                            assert len(batches) == 1
+
+                            # FIT-P -> FIT-W settles in 1 placement update with scrollbar reserved (119 cols, max_scroll_x == 0)
+                            batches.clear()
+                            viewer.toggle_fit_mode()
+                            await pilot.pause(0.06)
+                            scroll = viewer.query_one("#pdf-scroll")
+                            assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
+                            assert scroll.max_scroll_x == 0
+                            assert len(batches) == 1
+                            cmds = [_parse_tgp_cmd(s) for s in batches[0]]
+                            assert [p["a"] for p, _ in cmds] == ["d", "p"]
+                            assert cmds[0][0]["d"] == "i"
+                            assert int(cmds[1][0]["c"]) == 119
+
+                            # Multi-step zoom back down sends 0 a=t re-uploads and 0 d=I deletes
+                            batches.clear()
+                            for _ in range(4):
+                                viewer.zoom_out()
+                                await pilot.pause(0.04)
+                            all_cmds = [
+                                _parse_tgp_cmd(s)
+                                for batch in batches
+                                for s in batch
+                            ]
+                            assert all_cmds
+                            assert all(p.get("a") != "t" for p, _ in all_cmds)
+                            assert all(p.get("d") != "I" for p, _ in all_cmds)
+                    finally:
+                        engine.close()
+
+        asyncio.run(_run())
+
+    def test_tgp_sync_mode_flushes_inside_app_begin_end_update(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("HOME", str(tmp_path))
+
+        class _FakeDriver:
+            is_headless = False
+            is_inline = False
+
+            def __init__(self) -> None:
+                self.written: list[str] = []
+                self.flushes = 0
+
+            def write(self, data: str) -> None:
+                self.written.append(data)
+
+            def flush(self) -> None:
+                self.flushes += 1
+
+        driver = _FakeDriver()
+        app = AuraApp(config=AppConfig())
+        app._driver = driver  # type: ignore[assignment]
+        app._sync_available = True
+        pil = _noisy_rgb_image(120, 170)
+        renderable = FastTGPRenderable(pil, width=42, height=30)
+        console = Console(width=120, height=30, force_terminal=True)
+
+        try:
+            set_tgp_sync_mode(True)
+            assert is_tgp_sync_mode() is True
+            with patch.object(sys.__stdout__, "write") as spy_stdout:
+                list(console.render(renderable, console.options))
+                assert spy_stdout.call_count == 0
+
+                app._begin_update()
+                driver.write("initial_frame")
+                app._end_update()
+                assert driver.written[0] == "\x1b[?2026h"
+                assert "a=t," in driver.written[1]
+                assert "a=p," in driver.written[1]
+                assert driver.written[2] == "initial_frame"
+                assert driver.written[3] == "\x1b[?2026l"
+
+                # Zoom queues a=d,d=i + a=p without touching sys.__stdout__, then flushes inside SYNC frame
+                driver.written.clear()
+                renderable.set_size(80, 56)
+                list(console.render(renderable, console.options))
+                assert spy_stdout.call_count == 0
+
+                app._begin_update()
+                driver.write("terminal_sequence")
+                app._end_update()
+                assert len(driver.written) == 4
+                assert driver.written[0] == "\x1b[?2026h"
+                assert "a=d,d=i," in driver.written[1]
+                assert "a=p," in driver.written[1]
+                assert "U=1" in driver.written[1]
+                assert driver.written[2] == "terminal_sequence"
+                assert driver.written[3] == "\x1b[?2026l"
+
+                # Cleanup queued before unmount drains cleanly via driver on app.on_unmount()
+                driver.written.clear()
+                renderable.cleanup()
+                assert len(driver.written) == 0
+                app.on_unmount()
+                assert is_tgp_sync_mode() is False
+                assert driver.flushes == 1
+                assert any("a=d,d=I," in chunk for chunk in driver.written)
+        finally:
+            set_tgp_sync_mode(False)
+            drain_tgp_sequences()
+            app._rag_service.close()
+            app._db.close()
+
+    def test_pdf_viewer_zoom_has_no_stale_frames_and_uses_stable_gutter(
+        self, tmp_path: Path
+    ) -> None:
+        pdf_file = _create_portrait_pdf(tmp_path / "no_jitter.pdf", pages=1)
+        FastTGP = make_optimized_image_class(TGPImage)
+        frames: list[tuple[str, int, int, int, bool]] = []
+
+        class _FrameSpyApp(App):
+            def compose(self) -> ComposeResult:
+                yield PDFViewer()
+
+            def _display(self, screen, renderable) -> None:
+                try:
+                    img = self.query_one("#pdf-image")
+                    scroll = self.query_one("#pdf-scroll")
+                    if img.display:
+                        frames.append(
+                            (
+                                type(renderable).__name__,
+                                img.region.x,
+                                img.region.width,
+                                img.region.height,
+                                scroll.show_vertical_scrollbar,
+                            )
+                        )
+                except Exception:
+                    pass
+                super()._display(screen, renderable)
+
+        async def _run() -> None:
+            with (
+                patch.object(pdf_viewer_mod, "TIImage", FastTGP),
+                patch.object(tgp_image_mod, "_write_tgp_sequences"),
+            ):
+                app = _FrameSpyApp()
+                async with app.run_test(size=(120, 30)) as pilot:
+                    viewer = app.query_one(PDFViewer)
+                    engine = PDFEngine(pdf_file)
+                    try:
+                        with patch.object(
+                            engine, "_render_with_pdf2image", return_value=None
+                        ):
+                            viewer.load_pdf(engine)
+                            await app.workers.wait_for_complete()
+                            scroll = viewer.query_one("#pdf-scroll")
+                            assert scroll.styles.scrollbar_gutter == "auto"
+
+                            viewer.view_mode = ViewMode.IMAGE
+                            await app.workers.wait_for_complete()
+                            await pilot.pause()
+                            assert scroll.styles.scrollbar_gutter == "stable"
+                            img = viewer.query_one("#pdf-image")
+
+                            async def _verify_step(action) -> None:
+                                prev_state = (img.region.x, img.region.width, img.region.height)
+                                frames.clear()
+                                action()
+                                await pilot.pause(0.05)
+                                target_state = (img.region.x, img.region.width, img.region.height)
+                                assert target_state != prev_state
+                                changed = [
+                                    (x, w, h)
+                                    for _, x, w, h, _ in frames
+                                    if (x, w, h) != prev_state
+                                ]
+                                # Every frame showing the zoom update must already match the settled (x, w, h)
+                                assert all(state == target_state for state in changed)
+
+                            # FIT-P -> 55% -> 65% -> FIT-P -> FIT-W -> FIT-P
+                            def _set_custom(scale: float) -> None:
+                                viewer._zoom_mode = ZoomMode.CUSTOM
+                                viewer._zoom_scale = scale
+                                viewer._apply_zoom_change(immediate=True)
+
+                            await _verify_step(lambda: _set_custom(0.55))
+                            await _verify_step(lambda: _set_custom(0.65))
+                            await _verify_step(viewer.toggle_fit_mode)
+                            assert viewer._zoom_mode == ZoomMode.FIT_PAGE
+                            await _verify_step(viewer.toggle_fit_mode)
+                            assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
+                            await _verify_step(viewer.toggle_fit_mode)
+                            assert viewer._zoom_mode == ZoomMode.FIT_PAGE
+
+                            # Switching back to TEXT restores automatic scrollbar gutter
+                            viewer.view_mode = ViewMode.TEXT
+                            await app.workers.wait_for_complete()
+                            await pilot.pause()
+                            assert scroll.styles.scrollbar_gutter == "auto"
+                    finally:
+                        engine.close()
+
+        asyncio.run(_run())
+
+    def test_clean_scrollbar_single_column_no_ambiguous_glyphs(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("HOME", str(tmp_path))
+
+        for vertical in (True, False):
+            rendered = _CleanScrollBarRender.render_bar(
+                size=25,
+                virtual_size=120,
+                window_size=25,
+                position=17.3,
+                thickness=1,
+                vertical=vertical,
+            )
+            texts = [seg.text for seg in rendered.segments if seg.text != "\n"]
+            assert texts
+            assert all(
+                unicodedata.east_asian_width(ch) in ("N", "Na")
+                for text in texts
+                for ch in text
+            )
+            if vertical:
+                assert any("▐" in seg.text for seg in rendered.segments)
+            else:
+                assert any(seg.style and seg.style.reverse for seg in rendered.segments)
+
+        # Fractional positions keep constant integer thumb height and monotonic start row
+        thumb_counts: list[int] = []
+        thumb_starts: list[int] = []
+        max_pos = 120.0 - 25.0
+        for step in range(20):
+            pos = max_pos * (step / 19.0)
+            rendered = _CleanScrollBarRender.render_bar(
+                size=25,
+                virtual_size=120,
+                window_size=25,
+                position=pos,
+                thickness=1,
+                vertical=True,
+            )
+            rows = [seg.text for seg in rendered.segments if seg.text != "\n"]
+            thumb_indices = [idx for idx, text in enumerate(rows) if "▐" in text]
+            assert thumb_indices
+            thumb_counts.append(len(thumb_indices))
+            thumb_starts.append(thumb_indices[0])
+        assert len(set(thumb_counts)) == 1
+        assert thumb_starts == sorted(thumb_starts)
+
+        pdf_file = _create_portrait_pdf(tmp_path / "scrollbar.pdf", pages=1)
+
+        async def _run() -> None:
+            with patch(
+                "aura.rag.RAGService.get_index_status",
+                return_value=SimpleNamespace(
+                    exists=True, ready=True, stale=False, chunk_count=1
+                ),
+            ):
+                app = AuraApp(file_path=pdf_file, config=AppConfig())
+                async with app.run_test(size=(120, 25)) as pilot:
+                    if app._open_worker:
+                        await app._open_worker.wait()
+                    await app.workers.wait_for_complete()
+                    await pilot.pause()
+
+                    assert app.screen.styles.overflow_y == "hidden"
+                    assert app.screen.styles.overflow_x == "hidden"
+                    scroll = app.query_one("#pdf-scroll")
+                    assert isinstance(scroll, _ReaderScrollContainer)
+                    assert scroll.styles.scrollbar_size_vertical == 1
+                    assert scroll.styles.scrollbar_size_horizontal == 1
+
+                    md = app.query_one("#pdf-content")
+                    long_md = "\n\n".join(
+                        f"Paragraph {i} overflowing vertically." for i in range(40)
+                    )
+                    await md.update(long_md)
+                    await pilot.pause()
+                    assert scroll.show_vertical_scrollbar is True
+                    assert scroll.vertical_scrollbar.region.width == 1
+                    assert app.screen.show_vertical_scrollbar is False
+
+                    # ScrollTo tracks instantaneously without 0.1s easing animation fighting
+                    with patch.object(
+                        scroll, "scroll_to", wraps=scroll.scroll_to
+                    ) as spy_scroll_to:
+                        scroll.post_message(ScrollTo(y=12, animate=True))
+                        await pilot.pause()
+                        assert scroll.scroll_y == pytest.approx(12.0)
+                        assert spy_scroll_to.call_count == 1
+                        _, kwargs = spy_scroll_to.call_args
+                        assert kwargs.get("animate") is False
+                        assert kwargs.get("immediate") is True
+
+        asyncio.run(_run())

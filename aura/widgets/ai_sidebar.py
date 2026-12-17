@@ -730,6 +730,7 @@ class AISidebar(Widget):
         self._last_assistant_idx: int | None = None
         self._has_context_info = False
         self._ctx_page = 0
+        self._ctx_page_end: int | None = None
         self._ctx_section = ""
         self._ctx_compressed = False
         self._ctx_usage: TokenUsage | None = None
@@ -1269,7 +1270,12 @@ class AISidebar(Widget):
         if not self._has_context_info:
             status_label.update(usage_str)
             return
-        parts = [f"p.{self._ctx_page + 1}", self._context_scope.label]
+        page_str = (
+            f"p.{self._ctx_page + 1}-{self._ctx_page_end + 1}"
+            if self._ctx_page_end is not None and self._ctx_page_end > self._ctx_page
+            else f"p.{self._ctx_page + 1}"
+        )
+        parts = [page_str, self._context_scope.label]
         if self._ctx_section:
             parts.append(_escape_markup(self._ctx_section[:16]))
         if self._ctx_compressed:
@@ -1284,9 +1290,12 @@ class AISidebar(Widget):
         section: str,
         compressed: bool,
         token_usage: TokenUsage | None = None,
+        *,
+        page_end: int | None = None,
     ) -> None:
         self._has_context_info = True
         self._ctx_page = page
+        self._ctx_page_end = page_end
         self._ctx_section = section
         self._ctx_compressed = compressed
         if token_usage is not None:

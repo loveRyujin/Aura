@@ -146,11 +146,34 @@ class EmbeddingConfig:
         return os.environ.get(env_var, "").strip() if env_var else ""
 
 
+_VALID_LAYOUTS = frozenset({"single", "spread"})
+_VALID_IMAGE_FITS = frozenset({"fit-page", "fit-width", "fit-height"})
+
+
+def _normalize_text_width(raw: object) -> str:
+    """Normalize [ui].text_width to 'comfort', 'full', or clamped '50'..'100'."""
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return str(max(50, min(100, raw)))
+    if isinstance(raw, str):
+        val = raw.strip().lower()
+        if val in ("comfort", "full"):
+            return val
+        num_str = val[:-1].strip() if val.endswith("%") else val
+        if num_str.isdigit():
+            return str(max(50, min(100, int(num_str))))
+    return "comfort"
+
+
 @dataclass
 class UIConfig:
     theme: str = "textual-dark"
     colors: dict[str, str] = field(default_factory=dict)
     keybindings: dict[str, str] = field(default_factory=dict)
+    default_layout: str = "single"
+    text_width: str = "comfort"
+    image_fit: str = "fit-page"
+    spread_cover_page: bool = True
+    spread_min_width: int = 110
 
 
 @dataclass
@@ -222,6 +245,11 @@ class AppConfig:
             "",
             "[ui]",
             f"theme = {json.dumps(self.ui.theme)}",
+            f"default_layout = {json.dumps(self.ui.default_layout)}",
+            f"text_width = {json.dumps(self.ui.text_width)}",
+            f"image_fit = {json.dumps(self.ui.image_fit)}",
+            f"spread_cover_page = {'true' if self.ui.spread_cover_page else 'false'}",
+            f"spread_min_width = {self.ui.spread_min_width}",
         ]
         if self.ui.colors:
             lines.append("")
@@ -333,6 +361,44 @@ class AppConfig:
                 if isinstance(k, str) and isinstance(v, str) and v.strip():
                     keybindings[k.strip()] = v.strip()
 
-        ui = UIConfig(theme=theme, colors=colors, keybindings=keybindings)
+        raw_layout = ui_data.get("default_layout", UIConfig.default_layout)
+        default_layout = (
+            raw_layout.strip().lower()
+            if isinstance(raw_layout, str)
+            and raw_layout.strip().lower() in _VALID_LAYOUTS
+            else UIConfig.default_layout
+        )
+
+        text_width = _normalize_text_width(ui_data.get("text_width", UIConfig.text_width))
+
+        raw_fit = ui_data.get("image_fit", UIConfig.image_fit)
+        image_fit = (
+            raw_fit.strip().lower()
+            if isinstance(raw_fit, str) and raw_fit.strip().lower() in _VALID_IMAGE_FITS
+            else UIConfig.image_fit
+        )
+
+        raw_cover = ui_data.get("spread_cover_page", UIConfig.spread_cover_page)
+        spread_cover_page = (
+            raw_cover if isinstance(raw_cover, bool) else UIConfig.spread_cover_page
+        )
+
+        raw_min_width = ui_data.get("spread_min_width", UIConfig.spread_min_width)
+        spread_min_width = (
+            max(60, min(300, raw_min_width))
+            if isinstance(raw_min_width, int) and not isinstance(raw_min_width, bool)
+            else UIConfig.spread_min_width
+        )
+
+        ui = UIConfig(
+            theme=theme,
+            colors=colors,
+            keybindings=keybindings,
+            default_layout=default_layout,
+            text_width=text_width,
+            image_fit=image_fit,
+            spread_cover_page=spread_cover_page,
+            spread_min_width=spread_min_width,
+        )
 
         return cls(ai=ai, embedding=embedding, ui=ui)

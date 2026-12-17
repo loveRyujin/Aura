@@ -34,7 +34,14 @@ from aura.widgets.modals import (
     ModelConfigScreen,
     RenameSessionScreen,
 )
-from aura.widgets.pdf_viewer import PageIndicator, PDFViewer, ViewMode, ZoomMode
+from aura.widgets.pdf_viewer import (
+    PageIndicator,
+    PageLayout,
+    PDFViewer,
+    ScrollMode,
+    ViewMode,
+    ZoomMode,
+)
 from aura.widgets.search_dialog import SearchDialog, SearchResult
 
 
@@ -574,28 +581,58 @@ class TestAuraAppIntegration:
                     viewer = app.query_one(PDFViewer)
                     indicator = viewer.query_one(PageIndicator)
                     assert viewer.view_mode == ViewMode.IMAGE
-                    assert indicator.zoom_label == "FIT-W"
+                    assert indicator.zoom_label == "FIT-P"
 
-                    await pilot.press("plus")
-                    await app.workers.wait_for_complete()
-                    assert viewer._zoom_mode == ZoomMode.CUSTOM
-                    assert viewer._zoom_scale == 1.25
-                    assert indicator.zoom_label == "125%"
-
+                    # '-' at FIT-P stays at centered minimum FIT-P
                     await pilot.press("minus")
-                    await app.workers.wait_for_complete()
-                    assert viewer._zoom_scale == 1.0
-                    assert indicator.zoom_label == "100%"
+                    await pilot.pause()
+                    assert viewer._zoom_mode == ZoomMode.FIT_PAGE
 
-                    await pilot.press("f")
-                    await app.workers.wait_for_complete()
-                    assert viewer._zoom_mode == ZoomMode.FIT_HEIGHT
-                    assert indicator.zoom_label == "FIT-H"
+                    # Repeated '+' steps smoothly by 5% up to FIT-W and stays bounded safely
+                    first_scale = round(
+                        min(
+                            0.95,
+                            int((viewer._effective_image_zoom_scale() + 1e-6) / 0.05 + 1)
+                            * 0.05,
+                        ),
+                        2,
+                    )
+                    scale = first_scale
+                    while scale < 1.0 - 1e-6:
+                        await pilot.press("plus")
+                        await pilot.pause()
+                        assert viewer._zoom_mode == ZoomMode.CUSTOM
+                        assert viewer._zoom_scale == scale
+                        scale = round(scale + 0.05, 2)
 
-                    await pilot.press("0")
-                    await app.workers.wait_for_complete()
+                    for _ in range(5):
+                        await pilot.press("plus")
+                    await pilot.pause()
                     assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
                     assert indicator.zoom_label == "FIT-W"
+
+                    # '-' from FIT-W steps smoothly to 95%
+                    await pilot.press("minus")
+                    await pilot.pause()
+                    assert viewer._zoom_mode == ZoomMode.CUSTOM
+                    assert viewer._zoom_scale == 0.95
+                    assert indicator.zoom_label == "95%"
+
+                    # 'f' toggles CUSTOM/FIT-W <-> FIT-P, '0' resets to FIT-P
+                    await pilot.press("f")
+                    await pilot.pause()
+                    assert viewer._zoom_mode == ZoomMode.FIT_PAGE
+                    assert indicator.zoom_label == "FIT-P"
+
+                    await pilot.press("f")
+                    await pilot.pause()
+                    assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
+                    assert indicator.zoom_label == "FIT-W"
+
+                    await pilot.press("0")
+                    await pilot.pause()
+                    assert viewer._zoom_mode == ZoomMode.FIT_PAGE
+                    assert indicator.zoom_label == "FIT-P"
 
         asyncio.run(_run())
 
@@ -1363,5 +1400,221 @@ class TestAuraAppIntegration:
                         dialog=dialog_a,
                     )
                     assert len(dialog_b.query_one("#search-results", ListView).children) == 0
+
+        asyncio.run(_run())
+
+    def test_text_zoom_spread_shortcuts_pan_and_config_defaults(
+        self, isolated_aura_env: Path
+    ):
+        pdf_path = _create_sample_pdf(isolated_aura_env / "spread_keys.pdf", pages=4)
+        config = AppConfig(
+            ai=AIConfig(provider="openai", model="gpt-4o-mini", api_key="sk-test"),
+            embedding=EmbeddingConfig(dimension=3),
+            ui=UIConfig(
+                default_layout="spread",
+                text_width="80",
+                image_fit="fit-width",
+                spread_cover_page=True,
+                spread_min_width=110,
+            ),
+        )
+
+        async def _run():
+            with patch(
+                "aura.rag.RAGService.get_index_status",
+                return_value=SimpleNamespace(
+                    exists=True, ready=True, stale=False, chunk_count=4
+                ),
+            ):
+                app = AuraApp(file_path=pdf_path, config=config)
+                async with app.run_test(size=(130, 32)) as pilot:
+                    if app._open_worker:
+                        await app._open_worker.wait()
+                    await app.workers.wait_for_complete()
+                    await pilot.pause()
+
+                    viewer = app.query_one(PDFViewer)
+                    indicator = viewer.query_one(PageIndicator)
+                    sidebar = app.query_one(AISidebar)
+
+                    # Configured UI defaults applied at startup
+                    assert viewer.effective_layout == PageLayout.SPREAD
+                    assert indicator.text_width_label == "80%"
+
+                    # Step forward onto spread (1, 2) -> subtitle & sidebar reflect p.2-3
+                    await pilot.press("l")
+                    await pilot.pause(0.08)
+                    await app.workers.wait_for_complete()
+                    await pilot.pause()
+                    assert viewer.get_visible_pages() == (1, 2)
+                    assert "p.2-3/4" in app.sub_title
+                    assert "p.2-3" in str(sidebar.query_one("#status-line", Label).content)
+
+                    # Bookmark on right visible page (page 2) lights up BM in spread
+                    app._bookmarks.toggle_bookmark(str(viewer.engine.path), 2, "Right page")
+                    app._update_bookmark_indicator()
+                    assert indicator.bookmarked is True
+
+                    # Press 'c' in spread -> stays paginated (no continuous spread yet)
+                    await pilot.press("c")
+                    await pilot.pause()
+                    assert viewer.effective_scroll_mode == ScrollMode.PAGINATED
+
+                    # Press 'D' -> toggle cover pairing off -> (0, 1)
+                    await pilot.press("D")
+                    await pilot.pause(0.08)
+                    await app.workers.wait_for_complete()
+                    await pilot.pause()
+                    assert viewer.get_visible_pages() == (0, 1)
+                    assert indicator.layout_label == "2P"
+
+                    # Opening TOC + AI sidebars narrows viewer < 110 -> auto fallback 2P->1P
+                    await pilot.press("t")
+                    await pilot.press("a")
+                    await pilot.pause(0.08)
+                    await app.workers.wait_for_complete()
+                    await pilot.pause()
+                    assert viewer.effective_layout == PageLayout.SINGLE
+                    assert indicator.layout_label == "2P→1P"
+
+                    # Closing sidebars restores 2P spread
+                    app.query_one("#pdf-scroll").focus()
+                    await pilot.pause()
+                    await pilot.press("t")
+                    await pilot.press("a")
+                    await pilot.pause(0.08)
+                    await app.workers.wait_for_complete()
+                    await pilot.pause()
+                    assert viewer.effective_layout == PageLayout.SPREAD
+
+                    # Single page TEXT width keys (+, -, f, 0)
+                    await pilot.press("d")
+                    await pilot.pause()
+                    assert viewer.page_layout == PageLayout.SINGLE
+                    await pilot.press("minus")
+                    await pilot.pause()
+                    assert indicator.text_width_label == "70%"
+                    await pilot.press("f")
+                    await pilot.pause()
+                    assert indicator.text_width_label == "100%"
+                    await pilot.press("0")
+                    await pilot.pause()
+                    assert indicator.text_width_label == "80%"
+
+                    # IMAGE mode respects configured FIT-W, stays bounded on '+', and steps on '-' / '0'
+                    await pilot.press("v")
+                    await app.workers.wait_for_complete()
+                    await pilot.pause()
+                    assert indicator.zoom_label == "FIT-W"
+                    for _ in range(5):
+                        await pilot.press("plus")
+                    await pilot.pause()
+                    assert indicator.zoom_label == "FIT-W"
+                    await pilot.press("minus")
+                    await pilot.pause()
+                    assert indicator.zoom_label == "95%"
+                    await pilot.press("0")
+                    await pilot.pause()
+                    assert indicator.zoom_label == "FIT-W"
+
+        asyncio.run(_run())
+
+    def test_spread_ai_page_context_and_vision(self, isolated_aura_env: Path):
+        pdf_path = _create_sample_pdf(isolated_aura_env / "spread_ai.pdf", pages=4)
+        config = AppConfig(
+            ai=AIConfig(provider="openai", model="gpt-4o-mini", api_key="sk-test"),
+            embedding=EmbeddingConfig(dimension=3),
+        )
+        calls: list[dict] = []
+
+        def _fake_stream(
+            user_input: str,
+            rag_context: str = "",
+            page_context: str = "",
+            **kwargs,
+        ):
+            calls.append(
+                {
+                    "user_input": user_input,
+                    "rag_context": rag_context,
+                    "page_context": page_context,
+                    "kwargs": kwargs,
+                }
+            )
+
+            async def _gen():
+                yield "Spread answer."
+
+            return _gen()
+
+        async def _run():
+            with patch(
+                "aura.rag.RAGService.get_index_status",
+                return_value=SimpleNamespace(
+                    exists=True, ready=True, stale=False, chunk_count=4
+                ),
+            ), patch(
+                "aura.rag.RAGService.has_index_async",
+                AsyncMock(return_value=False),
+            ), patch.object(
+                AuraApp, "_maybe_compress_session", AsyncMock(return_value=None)
+            ):
+                app = AuraApp(file_path=pdf_path, config=config)
+                with patch.object(
+                    app._ai_service, "stream_response", side_effect=_fake_stream
+                ):
+                    async with app.run_test(size=(165, 32)) as pilot:
+                        if app._open_worker:
+                            await app._open_worker.wait()
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+
+                        viewer = app.query_one(PDFViewer)
+                        sidebar = app.query_one(AISidebar)
+                        ai_input = sidebar.query_one("#ai-input", ChatInput)
+
+                        # Toggle spread and move onto (1, 2)
+                        await pilot.press("d")
+                        await pilot.press("l")
+                        await pilot.pause(0.08)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert viewer.get_visible_pages() == (1, 2)
+
+                        # Ask in PAGE scope -> both page_2 and page_3 sent to AI
+                        await pilot.press("a")
+                        await pilot.pause()
+                        assert viewer.effective_layout == PageLayout.SPREAD
+                        sidebar.action_cycle_scope()  # Book -> Chapter
+                        sidebar.action_cycle_scope()  # Chapter -> Current Page
+                        assert sidebar.context_scope == ContextScope.PAGE
+                        ai_input.value = "Compare these two pages"
+                        sidebar._handle_input_submit()
+                        await asyncio.sleep(0.05)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+
+                        assert "page_2" in calls[-1]["page_context"]
+                        assert "page_3" in calls[-1]["page_context"]
+                        assert (
+                            calls[-1]["kwargs"].get("page_context_label")
+                            == "Current spread content (p.2-p.3)"
+                        )
+
+                        # /vision on spread captures composite spread image
+                        with patch.object(
+                            viewer.engine,
+                            "render_spread_image",
+                            wraps=viewer.engine.render_spread_image,
+                        ) as spy_spread:
+                            ai_input.value = "/vision"
+                            sidebar._handle_input_submit()
+                            await asyncio.sleep(0.05)
+                            await app.workers.wait_for_complete()
+                            await pilot.pause()
+                            spy_spread.assert_called_once_with(1, 2, 1400)
+                        assert calls[-1]["kwargs"].get("image_data_url", "").startswith(
+                            "data:image/png;base64,"
+                        )
 
         asyncio.run(_run())
