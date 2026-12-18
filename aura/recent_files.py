@@ -128,7 +128,13 @@ class RecentFileManager:
 
         self._save_all(records)
 
-    def update_progress(self, path: str, current_page: int) -> None:
+    def update_progress(
+        self,
+        path: str,
+        current_page: int,
+        *,
+        commit: bool = True,
+    ) -> None:
         target = _normalize_path(path)
         if self._db is not None:
             with self._db.lock:
@@ -137,7 +143,8 @@ class RecentFileManager:
                     "UPDATE recent_files SET current_page = ? WHERE path = ?",
                     (current_page, target),
                 )
-                conn.commit()
+                if commit:
+                    conn.commit()
             return
 
         records = self._load_all()

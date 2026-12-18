@@ -2,23 +2,17 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Iterable
 from pathlib import Path
 
-from rich.markup import escape
 from textual.app import ComposeResult
 from textual.containers import Vertical
-from textual.message import Message
 from textual.screen import ModalScreen
 from textual.widgets import DirectoryTree, Label, ListItem, ListView
 
+from aura.markup import escape_markup as _escape_markup
 from aura.pdf_engine import is_supported_document
 from aura.recent_files import RecentFile
-
-
-def _escape_markup(text: str) -> str:
-    return re.sub(r"(?<!\\)\[", r"\\[", escape(text))
 
 
 class FilteredDirectoryTree(DirectoryTree):
@@ -87,13 +81,6 @@ class FileDialog(ModalScreen[Path | None]):
     BINDINGS = [
         ("escape", "cancel", "Cancel"),
     ]
-
-    class FileSelected(Message):
-        """Emitted when a PDF file is selected."""
-
-        def __init__(self, path: Path) -> None:
-            super().__init__()
-            self.path = path
 
     def __init__(
         self,

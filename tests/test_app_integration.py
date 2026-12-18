@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import sqlite3
 import threading
 import zipfile
 from pathlib import Path
@@ -21,8 +22,16 @@ from aura.bookmarks import Bookmark
 from aura.config import AIConfig, AppConfig, EmbeddingConfig, UIConfig
 from aura.pdf_engine import PDFEngine
 from aura.rag import RetrievedChunk
-from aura.session import ChatMessage
-from aura.widgets.ai_sidebar import AISidebar, ChatBubble, ChatInput, CitationChip, PinChip
+from aura.session import ChatMessage, SessionManager
+from aura.storage import AuraDatabase
+from aura.widgets.ai_sidebar import (
+    AISidebar,
+    ChatBubble,
+    ChatInput,
+    CitationChip,
+    PinChip,
+    SessionItem,
+)
 from aura.widgets.file_dialog import FileDialog, RecentFileItem
 from aura.widgets.modals import (
     BookmarksScreen,
@@ -1589,5 +1598,248 @@ class TestAuraAppIntegration:
                             .get("image_data_url", "")
                             .startswith("data:image/png;base64,")
                         )
+
+        asyncio.run(_run())
+
+    def test_hidden_sidebar_skips_session_list_refresh_until_unhide_and_dedupes_delete(
+        self, isolated_aura_env: Path
+    ):
+        pdf_path = _create_sample_pdf(isolated_aura_env / "sessions.pdf", pages=3)
+        # Pre-seed 3 sessions (latest with 2 messages to verify rebuild_chat is NOT deferred)
+        seed_db = AuraDatabase()
+        seed_mgr = SessionManager(db=seed_db)
+        for idx in range(3):
+            s = seed_mgr.create_session(str(pdf_path), title=f"Session {idx}")
+            s.messages.append(ChatMessage(role="user", content=f"Q{idx}"))
+            s.messages.append(ChatMessage(role="assistant", content=f"A{idx}"))
+            seed_mgr.save_session(s)
+        seed_db.close()
+
+        config = AppConfig(
+            ai=AIConfig(provider="openai", model="gpt-4o-mini", api_key="sk-test"),
+            embedding=EmbeddingConfig(dimension=3),
+        )
+
+        async def _run():
+            with (
+                patch("aura.rag.RAGService.build_index", AsyncMock(return_value=3)),
+                patch(
+                    "aura.rag.RAGService.get_index_status",
+                    return_value=SimpleNamespace(
+                        exists=True, ready=True, stale=False, chunk_count=3
+                    ),
+                ),
+            ):
+                app = AuraApp(file_path=pdf_path, config=config)
+                with (
+                    patch.object(
+                        app._session_mgr,
+                        "list_session_summaries",
+                        wraps=app._session_mgr.list_session_summaries,
+                    ) as spy_summaries,
+                    patch.object(
+                        app._session_mgr,
+                        "list_sessions",
+                        wraps=app._session_mgr.list_sessions,
+                    ) as spy_full,
+                ):
+                    async with app.run_test(size=(120, 32)) as pilot:
+                        if app._open_worker:
+                            await app._open_worker.wait()
+                        await pilot.pause()
+
+                        sidebar = app.query_one(AISidebar)
+                        assert sidebar.has_class("hidden")
+                        # Hidden sidebar skipped session list queries & SessionItem mounting
+                        spy_summaries.assert_not_called()
+                        spy_full.assert_not_called()
+                        assert len(list(sidebar.query(SessionItem))) == 0
+                        # rebuild_chat() was NOT deferred: active session history is mounted
+                        assert len(list(sidebar.query(".user-msg"))) == 1
+
+                        # Unhiding sidebar triggers a single lightweight summary query
+                        await pilot.press("a")
+                        await pilot.pause()
+                        assert not sidebar.has_class("hidden")
+                        assert spy_summaries.call_count == 1
+                        spy_full.assert_not_called()
+                        assert len(list(sidebar.query(SessionItem))) == 3
+
+                        # Deleting active session queries summaries only ONCE (no double refresh)
+                        spy_summaries.reset_mock()
+                        app._on_session_deleted(True)
+                        await pilot.pause()
+                        assert spy_summaries.call_count == 1
+                        spy_full.assert_not_called()
+                        assert len(list(sidebar.query(SessionItem))) == 2
+
+        asyncio.run(_run())
+
+    def test_flush_progress_save_is_synchronous_single_txn_without_rewriting_messages(
+        self, isolated_aura_env: Path
+    ):
+        pdf_path = _create_sample_pdf(isolated_aura_env / "progress.pdf", pages=4)
+        config = AppConfig(
+            ai=AIConfig(provider="openai", model="gpt-4o-mini", api_key="sk-test"),
+            embedding=EmbeddingConfig(dimension=3),
+        )
+
+        async def _run():
+            with (
+                patch("aura.rag.RAGService.build_index", AsyncMock(return_value=4)),
+                patch(
+                    "aura.rag.RAGService.get_index_status",
+                    return_value=SimpleNamespace(
+                        exists=True, ready=True, stale=False, chunk_count=4
+                    ),
+                ),
+            ):
+                app = AuraApp(file_path=pdf_path, config=config)
+                async with app.run_test() as pilot:
+                    if app._open_worker:
+                        await app._open_worker.wait()
+                    await pilot.pause()
+
+                    session = app._session_mgr.active_session
+                    assert session is not None
+                    session.messages.append(ChatMessage(role="user", content="Keep me"))
+                    session.messages.append(ChatMessage(role="assistant", content="Kept answer"))
+                    app._session_mgr.save_session(session)
+
+                    conn = app._db.connection()
+                    before_msg_ids = [
+                        r[0]
+                        for r in conn.execute(
+                            "SELECT id FROM session_messages WHERE session_id = ? ORDER BY position",
+                            (session.id,),
+                        ).fetchall()
+                    ]
+                    assert len(before_msg_ids) == 2
+
+                    app.query_one(PDFViewer).go_to_page(2)
+                    await pilot.pause()
+                    assert app._pending_progress == (str(pdf_path), 2)
+
+                    with (
+                        patch.object(
+                            app._session_mgr,
+                            "save_session",
+                            wraps=app._session_mgr.save_session,
+                        ) as spy_save_full,
+                        patch.object(
+                            app._session_mgr,
+                            "update_session_progress",
+                            wraps=app._session_mgr.update_session_progress,
+                        ) as spy_sess_prog,
+                        patch.object(
+                            app._recent_files,
+                            "update_progress",
+                            wraps=app._recent_files.update_progress,
+                        ) as spy_recent_prog,
+                    ):
+                        app._flush_progress_save()
+
+                    spy_save_full.assert_not_called()
+                    spy_sess_prog.assert_called_once_with(session, commit=False)
+                    spy_recent_prog.assert_called_once_with(str(pdf_path), 2, commit=False)
+
+                    # Verify committed synchronously to disk without touching session_messages rows
+                    verify_conn = sqlite3.connect(str(app._db.db_path))
+                    try:
+                        sess_page = verify_conn.execute(
+                            "SELECT current_page FROM sessions WHERE id = ?",
+                            (session.id,),
+                        ).fetchone()[0]
+                        recent_page = verify_conn.execute(
+                            "SELECT current_page FROM recent_files WHERE path = ?",
+                            (str(pdf_path),),
+                        ).fetchone()[0]
+                        after_msg_ids = [
+                            r[0]
+                            for r in verify_conn.execute(
+                                "SELECT id FROM session_messages WHERE session_id = ? ORDER BY position",
+                                (session.id,),
+                            ).fetchall()
+                        ]
+                    finally:
+                        verify_conn.close()
+
+                    assert sess_page == 2
+                    assert recent_page == 2
+                    assert after_msg_ids == before_msg_ids
+
+        asyncio.run(_run())
+
+    def test_open_file_single_recent_query_and_export_single_pass_qa_counts(
+        self, isolated_aura_env: Path
+    ):
+        books_dir = isolated_aura_env / "books"
+        books_dir.mkdir()
+        pdf_path = _create_sample_pdf(books_dir / "doc.pdf", pages=2)
+        config = AppConfig(
+            ai=AIConfig(provider="openai", model="gpt-4o-mini", api_key="sk-test"),
+            embedding=EmbeddingConfig(dimension=3),
+        )
+
+        async def _run():
+            with (
+                patch("aura.rag.RAGService.build_index", AsyncMock(return_value=2)),
+                patch(
+                    "aura.rag.RAGService.get_index_status",
+                    return_value=SimpleNamespace(
+                        exists=True, ready=True, stale=False, chunk_count=2
+                    ),
+                ),
+            ):
+                # 1) Empty launch: action_open_file calls list_recent() once and derives start_dir
+                app = AuraApp(file_path=None, config=config)
+                app._recent_files.record_open(str(pdf_path), current_page=0)
+                async with app.run_test() as pilot:
+                    with (
+                        patch.object(
+                            app._recent_files,
+                            "list_recent",
+                            wraps=app._recent_files.list_recent,
+                        ) as spy_recent,
+                        patch.object(
+                            app._recent_files,
+                            "most_recent_dir",
+                            wraps=app._recent_files.most_recent_dir,
+                        ) as spy_dir,
+                    ):
+                        app.action_open_file()
+                        await pilot.pause()
+
+                    spy_recent.assert_called_once()
+                    spy_dir.assert_not_called()
+                    assert isinstance(app.screen, FileDialog)
+                    assert app.screen._start_dir == books_dir
+                    await pilot.press("escape")
+                    await pilot.pause()
+
+                    # 2) Open doc & verify single-pass Q&A count on action_export_notes
+                    app._open_pdf(pdf_path)
+                    if app._open_worker:
+                        await app._open_worker.wait()
+                    await pilot.pause()
+
+                    session = app._session_mgr.active_session
+                    assert session is not None
+                    session.messages.extend(
+                        [
+                            ChatMessage(role="user", content="Q1"),
+                            ChatMessage(role="assistant", content="A1 pinned", pinned=True),
+                            ChatMessage(role="user", content="Q2"),
+                            ChatMessage(role="assistant", content="   ", pinned=True),
+                            ChatMessage(role="assistant", content="A3 unpinned", pinned=False),
+                        ]
+                    )
+                    app._session_mgr.save_session(session)
+
+                    app.action_export_notes()
+                    await pilot.pause()
+                    assert isinstance(app.screen, ExportNotesScreen)
+                    assert app.screen._pinned_qa_count == 1
+                    assert app.screen._total_qa_count == 2
 
         asyncio.run(_run())
