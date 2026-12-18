@@ -40,17 +40,13 @@ from aura.widgets.ai_sidebar import (
 
 
 def _fake_completion_result(text: str):
-    return SimpleNamespace(
-        choices=[SimpleNamespace(message=SimpleNamespace(content=text))]
-    )
+    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=text))])
 
 
 def _fake_stream_chunks(tokens: list[str], usage=None):
     async def _gen():
         for tok in tokens:
-            yield SimpleNamespace(
-                choices=[SimpleNamespace(delta=SimpleNamespace(content=tok))]
-            )
+            yield SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=tok))])
         if usage is not None:
             yield SimpleNamespace(choices=[], usage=usage)
 
@@ -262,8 +258,7 @@ class TestSystemPromptAndMessages:
             for m in sent_messages
         )
         assert any(
-            m["role"] == "system"
-            and m["content"] == "Related content from document:\nRAG text"
+            m["role"] == "system" and m["content"] == "Related content from document:\nRAG text"
             for m in sent_messages
         )
         assert session.messages == [
@@ -397,9 +392,7 @@ class TestMaybeCompress:
             await asyncio.sleep(0.01)
             # Simulate a new round arriving while compression is awaiting LLM
             session.messages.append(ChatMessage(role="user", content="concurrent-user"))
-            session.messages.append(
-                ChatMessage(role="assistant", content="concurrent-assistant")
-            )
+            session.messages.append(ChatMessage(role="assistant", content="concurrent-assistant"))
             return _fake_completion_result("Summary before concurrent turn")
 
         with patch("aura.ai_service.acompletion", side_effect=_slow_acompletion):
@@ -516,24 +509,16 @@ class _SidebarTestApp(App):
     def compose(self) -> ComposeResult:
         yield AISidebar()
 
-    def on_aisidebar_chat_message_sent(
-        self, event: AISidebar.ChatMessageSent
-    ) -> None:
+    def on_aisidebar_chat_message_sent(self, event: AISidebar.ChatMessageSent) -> None:
         self.sent_messages.append(event)
 
-    def on_aisidebar_citation_clicked(
-        self, event: AISidebar.CitationClicked
-    ) -> None:
+    def on_aisidebar_citation_clicked(self, event: AISidebar.CitationClicked) -> None:
         self.cited_pages.append(event.page)
 
-    def on_aisidebar_context_scope_changed(
-        self, event: AISidebar.ContextScopeChanged
-    ) -> None:
+    def on_aisidebar_context_scope_changed(self, event: AISidebar.ContextScopeChanged) -> None:
         self.scope_changes.append(event.scope)
 
-    def on_aisidebar_model_switch_requested(
-        self, event: AISidebar.ModelSwitchRequested
-    ) -> None:
+    def on_aisidebar_model_switch_requested(self, event: AISidebar.ModelSwitchRequested) -> None:
         self.model_switch_requests += 1
 
     def on_aisidebar_delete_session_requested(
@@ -541,9 +526,7 @@ class _SidebarTestApp(App):
     ) -> None:
         self.delete_session_requests += 1
 
-    def on_aisidebar_message_pin_toggled(
-        self, event: AISidebar.MessagePinToggled
-    ) -> None:
+    def on_aisidebar_message_pin_toggled(self, event: AISidebar.MessagePinToggled) -> None:
         self.pin_events.append((event.message_index, event.pinned))
 
 
@@ -561,31 +544,21 @@ class TestAISidebar:
                 # Blocked state
                 sidebar.update_rag_status("Building index...", ready=False)
                 assert input_w.disabled is True
-                assert (
-                    input_w.placeholder
-                    == "Wait for indexing to finish before asking questions"
-                )
+                assert input_w.placeholder == "Wait for indexing to finish before asking questions"
                 assert sidebar._ready_for_questions is False
                 assert not rag_label.has_class("ready")
 
                 # Fallback mode (index unavailable/building, allow page questions)
-                sidebar.update_rag_status(
-                    "Index unavailable", ready=False, allow_questions=True
-                )
+                sidebar.update_rag_status("Index unavailable", ready=False, allow_questions=True)
                 assert input_w.disabled is False
-                assert (
-                    input_w.placeholder
-                    == "Ask about the current page... (/ for commands)"
-                )
+                assert input_w.placeholder == "Ask about the current page... (/ for commands)"
                 assert sidebar._ready_for_questions is True
                 assert not rag_label.has_class("ready")
 
                 # Ready mode
                 sidebar.update_rag_status("Ready", ready=True)
                 assert input_w.disabled is False
-                assert (
-                    input_w.placeholder == "Ask about the book... (/ for commands)"
-                )
+                assert input_w.placeholder == "Ask about the book... (/ for commands)"
                 assert sidebar._ready_for_questions is True
                 assert rag_label.has_class("ready")
 
@@ -596,9 +569,7 @@ class TestAISidebar:
             app = _SidebarTestApp()
             async with app.run_test() as pilot:
                 sidebar = app.query_one(AISidebar)
-                sidebar.update_rag_status(
-                    "Fallback", ready=False, allow_questions=True
-                )
+                sidebar.update_rag_status("Fallback", ready=False, allow_questions=True)
                 input_w = sidebar.query_one("#ai-input", ChatInput)
                 input_w.value = "/summary"
                 sidebar._handle_input_submit()
@@ -607,9 +578,7 @@ class TestAISidebar:
                 assert len(app.sent_messages) == 1
                 msg = app.sent_messages[0]
                 assert msg.raw_text == "/summary"
-                assert msg.text == (
-                    "Please provide a concise summary of the following content."
-                )
+                assert msg.text == ("Please provide a concise summary of the following content.")
 
         asyncio.run(_run())
 
@@ -771,8 +740,12 @@ class TestPhase3AISidebar:
             async with app.run_test() as pilot:
                 sidebar = app.query_one(AISidebar)
                 sources = [
-                    RetrievedChunk(text="Gradient descent snippet", page_num=3, section="Ch2", distance=0.1),
-                    RetrievedChunk(text="Backprop snippet", page_num=6, section="Ch3", distance=0.2),
+                    RetrievedChunk(
+                        text="Gradient descent snippet", page_num=3, section="Ch2", distance=0.1
+                    ),
+                    RetrievedChunk(
+                        text="Backprop snippet", page_num=6, section="Ch3", distance=0.2
+                    ),
                 ]
                 sidebar.begin_ai_response("gpt-4o-mini")
                 sidebar.append_ai_token("See [p.4] and [p.7].")

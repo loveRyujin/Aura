@@ -41,15 +41,10 @@ class EmbeddingService:
             response = await self._call(batch)
             data = list(response.data or [])
             if any(_get_item_index(item) is not None for item in data):
-                data = [
-                    item
-                    for _, item in sorted(enumerate(data), key=_indexed_sort_key)
-                ]
+                data = [item for _, item in sorted(enumerate(data), key=_indexed_sort_key)]
             batch_embeddings = [item["embedding"] for item in data]
             if len(batch_embeddings) != len(batch):
-                raise ValueError(
-                    f"Expected {len(batch)} embeddings, got {len(batch_embeddings)}"
-                )
+                raise ValueError(f"Expected {len(batch)} embeddings, got {len(batch_embeddings)}")
             all_embeddings.extend(batch_embeddings)
         return all_embeddings
 

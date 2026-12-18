@@ -56,18 +56,23 @@ def _select_image_widget() -> type[_BaseImageWidget]:
     """
     if _RENDERER_OVERRIDE == "sixel":
         from textual_image.widget.sixel import Image as SixelWidget
+
         return SixelWidget
     elif _RENDERER_OVERRIDE == "tgp":
         from textual_image.widget import TGPImage
+
         return TGPImage
     elif _RENDERER_OVERRIDE == "halfcell":
         from textual_image.widget import HalfcellImage
+
         return HalfcellImage
     elif _RENDERER_OVERRIDE == "unicode":
         from textual_image.widget import UnicodeImage
+
         return UnicodeImage
     else:
         from textual_image.widget import Image as AutoWidget
+
         return AutoWidget
 
 
@@ -113,9 +118,7 @@ class ZoomMode(Enum):
     CUSTOM = "custom"
 
 
-def spread_pages_for(
-    page: int, total_pages: int, *, cover_page: bool = True
-) -> tuple[int, ...]:
+def spread_pages_for(page: int, total_pages: int, *, cover_page: bool = True) -> tuple[int, ...]:
     """Return 1 or 2 visible 0-indexed page numbers for the spread containing *page*."""
     if total_pages <= 0:
         return ()
@@ -201,8 +204,7 @@ def highlight_markdown(
         if "\n" not in text:
             return _wrap_highlight_segment(text)
         return "\n".join(
-            _wrap_highlight_segment(line) if line.strip() else line
-            for line in text.split("\n")
+            _wrap_highlight_segment(line) if line.strip() else line for line in text.split("\n")
         )
 
     out: list[str] = []
@@ -514,9 +516,7 @@ class PDFViewer(Widget):
             return ()
         total = self._engine.page_count
         if self.effective_layout == PageLayout.SPREAD:
-            return spread_pages_for(
-                self.current_page, total, cover_page=self._cover_page
-            )
+            return spread_pages_for(self.current_page, total, cover_page=self._cover_page)
         return (min(max(0, self.current_page), total - 1),)
 
     def get_visible_page_label(self) -> str:
@@ -533,9 +533,7 @@ class PDFViewer(Widget):
         self._cover_page = bool(ui_config.spread_cover_page)
         self._spread_min_width = max(60, min(300, int(ui_config.spread_min_width)))
         self._default_page_layout = (
-            PageLayout.SPREAD
-            if ui_config.default_layout == "spread"
-            else PageLayout.SINGLE
+            PageLayout.SPREAD if ui_config.default_layout == "spread" else PageLayout.SINGLE
         )
 
         raw_tw = str(ui_config.text_width).strip().lower()
@@ -628,9 +626,7 @@ class PDFViewer(Widget):
             )
         return max(1200, cols * 12) if spread else max(800, cols * 10)
 
-    def _resolve_image_dimensions(
-        self, img_w: int = 0, img_h: int = 0
-    ) -> tuple[int, int]:
+    def _resolve_image_dimensions(self, img_w: int = 0, img_h: int = 0) -> tuple[int, int]:
         if img_w > 0 and img_h > 0:
             return (img_w, img_h)
         last_w, last_h = self._last_image_size
@@ -698,9 +694,7 @@ class PDFViewer(Widget):
     def _clamp_image_cols(self, target_cols: int, rw: int, rh: int) -> int:
         clamped = min(target_cols, self._MAX_TGP_CELLS)
         if rw > 0 and rh > 0:
-            max_w_from_h = max(
-                20, int(self._MAX_TGP_CELLS * (rw / rh) * self._cell_aspect_ratio())
-            )
+            max_w_from_h = max(20, int(self._MAX_TGP_CELLS * (rw / rh) * self._cell_aspect_ratio()))
             clamped = min(clamped, max_w_from_h)
         return max(1, clamped)
 
@@ -766,9 +760,7 @@ class PDFViewer(Widget):
                 if avail > 0:
                     clamped = self._clamp_image_cols(avail, rw, rh)
                     img_widget.styles.width = clamped if clamped < avail else "1fr"
-                    img_widget.styles.height = self._estimate_image_rows(
-                        clamped, rw, rh
-                    )
+                    img_widget.styles.height = self._estimate_image_rows(clamped, rw, rh)
                 else:
                     img_widget.styles.width = "1fr"
                     img_widget.styles.height = "auto"
@@ -806,9 +798,7 @@ class PDFViewer(Widget):
                 )
                 target_cols = self._clamp_image_cols(raw_cols, rw, rh)
                 img_widget.styles.width = target_cols
-                img_widget.styles.height = self._estimate_image_rows(
-                    target_cols, rw, rh
-                )
+                img_widget.styles.height = self._estimate_image_rows(target_cols, rw, rh)
                 scroll.styles.align_horizontal = "left" if target_cols > cols else "center"
             elif rows > self._MAX_TGP_CELLS:
                 img_widget.styles.width = "auto"
@@ -930,17 +920,13 @@ class PDFViewer(Widget):
                 self._last_viewport_height = new_height
                 if self._zoom_mode == ZoomMode.FIT_PAGE:
                     cols, rows = self._viewport_dimensions()
-                    self._apply_image_zoom_styles(
-                        cols or new_width, rows or new_height
-                    )
+                    self._apply_image_zoom_styles(cols or new_width, rows or new_height)
             return
 
         self._last_viewport_height = new_height
         if self._resize_timer is not None:
             self._resize_timer.stop()
-        self._resize_timer = self.set_timer(
-            0.15, lambda w=new_width: self._on_resize_debounced(w)
-        )
+        self._resize_timer = self.set_timer(0.15, lambda w=new_width: self._on_resize_debounced(w))
 
     def _on_resize_debounced(self, width: int) -> None:
         self._resize_timer = None
@@ -1104,7 +1090,11 @@ class PDFViewer(Widget):
         if self.page_layout != PageLayout.SPREAD:
             return False
         self._cover_page = not self._cover_page
-        if self._engine and self._engine.page_count > 0 and self.effective_layout == PageLayout.SPREAD:
+        if (
+            self._engine
+            and self._engine.page_count > 0
+            and self.effective_layout == PageLayout.SPREAD
+        ):
             spread = spread_pages_for(
                 self.current_page,
                 self._engine.page_count,
@@ -1136,9 +1126,7 @@ class PDFViewer(Widget):
         scroll = self.query_one("#pdf-scroll")
         scroll.styles.align_horizontal = "center"
         scroll.styles.scrollbar_gutter = (
-            "stable"
-            if self.view_mode == ViewMode.IMAGE and self._engine.page_count > 0
-            else "auto"
+            "stable" if self.view_mode == ViewMode.IMAGE and self._engine.page_count > 0 else "auto"
         )
         md_widget = self.query_one("#pdf-content", Markdown)
         spread_widget = self.query_one("#pdf-spread")
@@ -1168,9 +1156,7 @@ class PDFViewer(Widget):
             img_widget.display = False
             spread_widget.display = False
             md_widget.display = False
-            end = min(
-                self.current_page + self._LOAD_AHEAD + 1, self._engine.page_count
-            )
+            end = min(self.current_page + self._LOAD_AHEAD + 1, self._engine.page_count)
             self._load_dynamic_pages(self.current_page, end)
 
         scroll.scroll_home(animate=False)
@@ -1189,9 +1175,7 @@ class PDFViewer(Widget):
         scroll = self.query_one("#pdf-scroll")
         scroll.styles.align_horizontal = "center"
         scroll.styles.scrollbar_gutter = (
-            "stable"
-            if self.view_mode == ViewMode.IMAGE and self._engine.page_count > 0
-            else "auto"
+            "stable" if self.view_mode == ViewMode.IMAGE and self._engine.page_count > 0 else "auto"
         )
         md_widget = self.query_one("#pdf-content", Markdown)
         spread_widget = self.query_one("#pdf-spread")
@@ -1239,9 +1223,7 @@ class PDFViewer(Widget):
         self._scroll_load_seq += 1
         self._wake_refresh_waiters()
 
-    def _load_dynamic_pages(
-        self, start: int, end: int, scroll_to: int | None = None
-    ) -> None:
+    def _load_dynamic_pages(self, start: int, end: int, scroll_to: int | None = None) -> None:
         """Load and mount Markdown widgets for pages [start, end) asynchronously."""
         engine = self._engine
         if not engine or getattr(engine, "_closed", False) or engine.page_count <= 0:
@@ -1260,9 +1242,7 @@ class PDFViewer(Widget):
         if not pages_to_load:
             if scroll_to is not None and scroll_to in self._loaded_pages:
                 try:
-                    self.query_one(f"#sep-{scroll_to}").scroll_visible(
-                        top=True, animate=False
-                    )
+                    self.query_one(f"#sep-{scroll_to}").scroll_visible(top=True, animate=False)
                 except Exception:
                     pass
             return
@@ -1424,25 +1404,18 @@ class PDFViewer(Widget):
                             anchor_widget = candidate
                             before_widget = candidate
                             is_prepend = anchor_page <= self.current_page or (
-                                bool(existing_pages)
-                                and group_items[0][0] < existing_pages[0]
+                                bool(existing_pages) and group_items[0][0] < existing_pages[0]
                             )
                     except Exception:
                         anchor_widget = None
 
-                mounted_pages, batch = self._build_dynamic_page_widgets(
-                    group_items, total_pages
-                )
+                mounted_pages, batch = self._build_dynamic_page_widgets(group_items, total_pages)
                 if not batch:
                     continue
 
-                anchor_y_before = (
-                    anchor_widget.virtual_region.y if anchor_widget is not None else 0
-                )
+                anchor_y_before = anchor_widget.virtual_region.y if anchor_widget is not None else 0
                 anchor_laid_out = (
-                    anchor_widget.outer_size.height > 0
-                    if anchor_widget is not None
-                    else False
+                    anchor_widget.outer_size.height > 0 if anchor_widget is not None else False
                 )
                 await scroll.mount_all(batch, before=before_widget)
                 if self._is_continuous_load_stale(engine, seq):
@@ -1515,9 +1488,7 @@ class PDFViewer(Widget):
                     and anchor_widget.parent is scroll
                 ):
                     if anchor_laid_out:
-                        added_height = max(
-                            0, anchor_widget.virtual_region.y - anchor_y_before
-                        )
+                        added_height = max(0, anchor_widget.virtual_region.y - anchor_y_before)
                     else:
                         added_height = self._widgets_layout_height(batch)
                     if added_height > 0:
@@ -1565,9 +1536,7 @@ class PDFViewer(Widget):
             return
         min_keep = self.current_page - 10
         max_keep = self.current_page + 15
-        to_evict = sorted(
-            p for p in self._loaded_pages if p < min_keep or p > max_keep
-        )
+        to_evict = sorted(p for p in self._loaded_pages if p < min_keep or p > max_keep)
         if not to_evict:
             return
         widgets: list[Widget] = []
@@ -1588,9 +1557,7 @@ class PDFViewer(Widget):
             app = self._get_app()
             batch_ctx = app.batch_update() if app is not None else nullcontext()
             with batch_ctx:
-                removed_height = (
-                    self._widgets_layout_height(top_removed) if top_removed else 0
-                )
+                removed_height = self._widgets_layout_height(top_removed) if top_removed else 0
                 # remove() detaches asynchronously; hide now so any frame painted
                 # before the prune completes already excludes these widgets and
                 # matches the compensated scroll offset.
@@ -1716,9 +1683,7 @@ class PDFViewer(Widget):
                 img = engine.render_spread_image(visible[0], visible[1], render_width)
             else:
                 img = engine.render_page_image(visible[0], render_width)
-            if getattr(TIImage, "is_fast_tgp", False) and isinstance(
-                img, PILImage.Image
-            ):
+            if getattr(TIImage, "is_fast_tgp", False) and isinstance(img, PILImage.Image):
                 encode_pil_png_base64(img)
             return img
 
@@ -1814,9 +1779,7 @@ class PDFViewer(Widget):
             group="pdf-text",
         )
 
-    async def _render_spread_text_async(
-        self, left: int, right: int, seq: int
-    ) -> None:
+    async def _render_spread_text_async(self, left: int, right: int, seq: int) -> None:
         """Render two side-by-side text pages off the UI thread."""
         if not self._engine:
             return
@@ -1859,12 +1822,8 @@ class PDFViewer(Widget):
             )
         try:
             total = engine.page_count
-            self.query_one("#spread-left-sep", Static).update(
-                f"── Page {left + 1} / {total} ──"
-            )
-            self.query_one("#spread-right-sep", Static).update(
-                f"── Page {right + 1} / {total} ──"
-            )
+            self.query_one("#spread-left-sep", Static).update(f"── Page {left + 1} / {total} ──")
+            self.query_one("#spread-right-sep", Static).update(f"── Page {right + 1} / {total} ──")
             self.query_one("#pdf-spread-left", Markdown).update(left_md)
             self.query_one("#pdf-spread-right", Markdown).update(right_md)
             self._apply_text_width_styles()
@@ -1986,9 +1945,7 @@ class PDFViewer(Widget):
                     self._prefetch_timer.stop()
                 self._prefetch_timer = self.set_timer(
                     0.05,
-                    lambda pp=p, rw=render_width, pe=preencode: self._prefetch_one(
-                        pp, rw, pe
-                    ),
+                    lambda pp=p, rw=render_width, pe=preencode: self._prefetch_one(pp, rw, pe),
                 )
                 return
 
@@ -2053,8 +2010,10 @@ class PDFViewer(Widget):
 
         def _prefetch_image() -> None:
             img = engine.render_page_image(page_num, render_width)
-            if preencode and getattr(TIImage, "is_fast_tgp", False) and isinstance(
-                img, PILImage.Image
+            if (
+                preencode
+                and getattr(TIImage, "is_fast_tgp", False)
+                and isinstance(img, PILImage.Image)
             ):
                 encode_pil_png_base64(img)
 
@@ -2082,9 +2041,7 @@ class PDFViewer(Widget):
             return
         total = self._engine.page_count
         if self.effective_layout == PageLayout.SPREAD:
-            target = next_spread_anchor(
-                self.current_page, total, cover_page=self._cover_page
-            )
+            target = next_spread_anchor(self.current_page, total, cover_page=self._cover_page)
             if target is None:
                 return
         else:
@@ -2099,9 +2056,7 @@ class PDFViewer(Widget):
             return
         total = self._engine.page_count
         if self.effective_layout == PageLayout.SPREAD:
-            target = prev_spread_anchor(
-                self.current_page, total, cover_page=self._cover_page
-            )
+            target = prev_spread_anchor(self.current_page, total, cover_page=self._cover_page)
             if target is None:
                 return
         else:
@@ -2116,9 +2071,7 @@ class PDFViewer(Widget):
             return
         target = page
         if self.effective_layout == PageLayout.SPREAD:
-            spread = spread_pages_for(
-                page, self._engine.page_count, cover_page=self._cover_page
-            )
+            spread = spread_pages_for(page, self._engine.page_count, cover_page=self._cover_page)
             if spread:
                 target = spread[0]
         if record_history and target != self.current_page:
@@ -2150,9 +2103,7 @@ class PDFViewer(Widget):
                 break
         if target is None:
             return False
-        if 0 <= self.current_page < total and (
-            not dest or dest[-1] != self.current_page
-        ):
+        if 0 <= self.current_page < total and (not dest or dest[-1] != self.current_page):
             dest.append(self.current_page)
             if len(dest) > self._MAX_JUMP_HISTORY:
                 dest.pop(0)
@@ -2178,9 +2129,7 @@ class PDFViewer(Widget):
             return
         total = self._engine.page_count
         if self.effective_layout == PageLayout.SPREAD:
-            spread = spread_pages_for(
-                total - 1, total, cover_page=self._cover_page
-            )
+            spread = spread_pages_for(total - 1, total, cover_page=self._cover_page)
             target = spread[0] if spread else total - 1
         else:
             target = total - 1
@@ -2218,11 +2167,7 @@ class PDFViewer(Widget):
             cur_r = max(min_r, min(self._TEXT_WIDTH_MAX_RATIO, self._text_width_ratio))
             next_r = round(cur_r + delta_steps * self._TEXT_WIDTH_STEP, 2)
         elif cols <= 0:
-            cur_r = (
-                1.0
-                if self._text_width_mode == TextWidthMode.FULL
-                else self._TEXT_COMFORT_RATIO
-            )
+            cur_r = 1.0 if self._text_width_mode == TextWidthMode.FULL else self._TEXT_COMFORT_RATIO
             next_r = round(cur_r + delta_steps * self._TEXT_WIDTH_STEP, 2)
         else:
             computed = self._compute_text_width(cols, spread=is_spread)
@@ -2293,9 +2238,7 @@ class PDFViewer(Widget):
         if immediate or self._get_app() is None:
             self._flush_image_zoom()
             return
-        self._zoom_timer = self.set_timer(
-            self._zoom_debounce_seconds(), self._flush_image_zoom
-        )
+        self._zoom_timer = self.set_timer(self._zoom_debounce_seconds(), self._flush_image_zoom)
 
     def zoom_in(self) -> None:
         if not self._has_document():
@@ -2312,9 +2255,7 @@ class PDFViewer(Widget):
             next_scale = round(self._zoom_scale + self._ZOOM_STEP, 2)
         else:
             eff = self._effective_image_zoom_scale()
-            next_scale = round(
-                math.ceil((eff + 1e-6) / self._ZOOM_STEP) * self._ZOOM_STEP, 2
-            )
+            next_scale = round(math.ceil((eff + 1e-6) / self._ZOOM_STEP) * self._ZOOM_STEP, 2)
         if next_scale >= 1.0 - 1e-6:
             self._zoom_mode = ZoomMode.FIT_WIDTH
             self._zoom_scale = 1.0
@@ -2336,9 +2277,7 @@ class PDFViewer(Widget):
             next_scale = round(self._zoom_scale - self._ZOOM_STEP, 2)
         else:
             eff = self._effective_image_zoom_scale()
-            next_scale = round(
-                math.floor((eff - 1e-6) / self._ZOOM_STEP) * self._ZOOM_STEP, 2
-            )
+            next_scale = round(math.floor((eff - 1e-6) / self._ZOOM_STEP) * self._ZOOM_STEP, 2)
         if next_scale <= fit_p_r + 1e-6:
             self._zoom_mode = ZoomMode.FIT_PAGE
             self._zoom_scale = 1.0
@@ -2448,8 +2387,5 @@ class PDFViewer(Widget):
             return ""
         if len(visible) == 1:
             return self._engine.get_page_markdown(visible[0])
-        parts = [
-            f"--- Page {p + 1} ---\n{self._engine.get_page_markdown(p)}"
-            for p in visible
-        ]
+        parts = [f"--- Page {p + 1} ---\n{self._engine.get_page_markdown(p)}" for p in visible]
         return "\n\n".join(parts)

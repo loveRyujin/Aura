@@ -101,9 +101,7 @@ class _CleanScrollBarRender(ScrollBarRender):
         blank = " " * width_thickness
 
         if window_size and int_size and virtual_size and int_size != virtual_size:
-            thumb_len = max(
-                1, min(int_size, round(int_size * (window_size / virtual_size)))
-            )
+            thumb_len = max(1, min(int_size, round(int_size * (window_size / virtual_size))))
             max_pos = virtual_size - window_size
             pos_ratio = min(1.0, max(0.0, position / max_pos)) if max_pos > 0 else 0.0
             start_idx = min(
@@ -112,9 +110,7 @@ class _CleanScrollBarRender(ScrollBarRender):
             )
             end_idx = start_idx + thumb_len
 
-            upper_seg = Segment(
-                blank, Style(bgcolor=back_color, meta={"@mouse.down": "scroll_up"})
-            )
+            upper_seg = Segment(blank, Style(bgcolor=back_color, meta={"@mouse.down": "scroll_up"}))
             lower_seg = Segment(
                 blank, Style(bgcolor=back_color, meta={"@mouse.down": "scroll_down"})
             )
@@ -252,9 +248,7 @@ class AuraApp(App):
                 if theme_kwargs:
                     primary = str(theme_kwargs.pop("primary", "#0178D4"))
                     dark = colors.get("dark", "true").lower() != "false"
-                    custom_theme = Theme(
-                        name="custom", primary=primary, dark=dark, **theme_kwargs
-                    )
+                    custom_theme = Theme(name="custom", primary=primary, dark=dark, **theme_kwargs)
                     custom_theme.to_color_system()
                     self.register_theme(custom_theme)
                     if target_theme == "textual-dark":
@@ -387,9 +381,7 @@ class AuraApp(App):
         def _load_book_state():
             engine = PDFEngine(normalized)
             try:
-                session = self._session_mgr.load_or_create_for_book(
-                    book_path, set_active=False
-                )
+                session = self._session_mgr.load_or_create_for_book(book_path, set_active=False)
                 start_page = min(
                     max(0, session.current_page),
                     max(0, engine.page_count - 1),
@@ -504,9 +496,7 @@ class AuraApp(App):
         self._pending_progress = (book_path, page)
         if self._progress_timer is not None:
             self._progress_timer.stop()
-        self._progress_timer = self.set_timer(
-            _PROGRESS_SAVE_DELAY, self._flush_progress_save
-        )
+        self._progress_timer = self.set_timer(_PROGRESS_SAVE_DELAY, self._flush_progress_save)
 
     def _flush_progress_save(self) -> None:
         if self._progress_timer is not None:
@@ -547,9 +537,7 @@ class AuraApp(App):
         visible = viewer.get_visible_pages()
         page = visible[0] if visible else viewer.current_page
         label = viewer.get_visible_page_label() or f"p.{page + 1}"
-        self.sub_title = (
-            f"{viewer.engine.filename}  {label}/{viewer.engine.page_count}"
-        )
+        self.sub_title = f"{viewer.engine.filename}  {label}/{viewer.engine.page_count}"
         self._update_ai_location()
         self._update_bookmark_indicator()
         self._update_sidebar_context()
@@ -584,9 +572,7 @@ class AuraApp(App):
 
         def _on_progress(done: int, total: int) -> None:
             if self._active_book_path == book_path:
-                sidebar.update_rag_status(
-                    f"Building index: {done}/{total}", ready=False
-                )
+                sidebar.update_rag_status(f"Building index: {done}/{total}", ready=False)
 
         try:
             count = await self._rag_service.build_index(
@@ -597,9 +583,7 @@ class AuraApp(App):
             )
             if cancel_event is not None and cancel_event.is_set():
                 return
-            status = await asyncio.to_thread(
-                self._rag_service.get_index_status, book_path
-            )
+            status = await asyncio.to_thread(self._rag_service.get_index_status, book_path)
             if cancel_event is not None and cancel_event.is_set():
                 return
             if self._active_book_path == book_path:
@@ -635,9 +619,7 @@ class AuraApp(App):
             ):
                 self._rag_indexing = False
 
-    def on_aisidebar_chat_message_sent(
-        self, event: AISidebar.ChatMessageSent
-    ) -> None:
+    def on_aisidebar_chat_message_sent(self, event: AISidebar.ChatMessageSent) -> None:
         if event.text == "__clear__":
             self._pending_chat_rebuild = False
             session = self._session_mgr.active_session
@@ -689,9 +671,7 @@ class AuraApp(App):
                             f"--- Page {p + 1} ---\n{md}"
                             for p, md in ((visible[0], left_md), (visible[1], right_md))
                         )
-                        label = (
-                            f"Current spread content (p.{visible[0] + 1}-p.{visible[1] + 1})"
-                        )
+                        label = f"Current spread content (p.{visible[0] + 1}-p.{visible[1] + 1})"
                         return joined, label
                     md = await asyncio.to_thread(engine.get_page_markdown, current_page)
                     return md, ""
@@ -703,41 +683,23 @@ class AuraApp(App):
                             engine.render_spread_image, visible[0], visible[1], 1400
                         )
                     else:
-                        img = await asyncio.to_thread(
-                            engine.render_page_image, current_page, 1200
-                        )
-                    image_data_url = await asyncio.to_thread(
-                        encode_pil_image_data_url, img
-                    )
+                        img = await asyncio.to_thread(engine.render_page_image, current_page, 1200)
+                    image_data_url = await asyncio.to_thread(encode_pil_image_data_url, img)
                 elif scope == ContextScope.CHAPTER:
-                    start, end = engine.get_section_page_range(
-                        current_page, max_pages=10
-                    )
-                    page_context = await asyncio.to_thread(
-                        engine.get_page_range_text, start, end
-                    )
+                    start, end = engine.get_section_page_range(current_page, max_pages=10)
+                    page_context = await asyncio.to_thread(engine.get_page_range_text, start, end)
                     if page_context:
-                        page_context_label = (
-                            f"Current chapter content (p.{start + 1}-p.{end})"
-                        )
+                        page_context_label = f"Current chapter content (p.{start + 1}-p.{end})"
                 elif (cmd and cmd.needs_page_context) or scope == ContextScope.PAGE:
-                    page_context, page_context_label = (
-                        await _fetch_visible_page_context()
-                    )
+                    page_context, page_context_label = await _fetch_visible_page_context()
                 elif await self._rag_service.has_index_async(book_path):
                     try:
-                        retrieved_chunks = await self._rag_service.retrieve(
-                            text, book_path
-                        )
+                        retrieved_chunks = await self._rag_service.retrieve(text, book_path)
                         rag_context = RAGService.format_context(retrieved_chunks)
                     except Exception:
-                        page_context, page_context_label = (
-                            await _fetch_visible_page_context()
-                        )
+                        page_context, page_context_label = await _fetch_visible_page_context()
                 else:
-                    page_context, page_context_label = (
-                        await _fetch_visible_page_context()
-                    )
+                    page_context, page_context_label = await _fetch_visible_page_context()
         except Exception as exc:
             sidebar.show_error(str(exc))
             return
@@ -756,9 +718,7 @@ class AuraApp(App):
         )
         await self._consume_stream(stream, sources=retrieved_chunks)
 
-    async def _consume_stream(
-        self, stream, *, sources: list[RetrievedChunk] | None = None
-    ) -> None:
+    async def _consume_stream(self, stream, *, sources: list[RetrievedChunk] | None = None) -> None:
         sidebar = self.query_one(AISidebar)
         starting_session = self._session_mgr.active_session
         sidebar.begin_ai_response(self._ai_service.model_name)
@@ -783,11 +743,7 @@ class AuraApp(App):
             session = self._session_mgr.active_session
             msg_idx: int | None = None
             msg_pinned = False
-            if (
-                session
-                and session.messages
-                and session.messages[-1].role == "assistant"
-            ):
+            if session and session.messages and session.messages[-1].role == "assistant":
                 msg_idx = len(session.messages) - 1
                 msg_pinned = session.messages[-1].pinned
             sidebar.end_ai_response(
@@ -827,11 +783,7 @@ class AuraApp(App):
     async def _maybe_compress_session(self) -> None:
         session = self._session_mgr.active_session
         compressed = await self._ai_service.maybe_compress()
-        if (
-            compressed
-            and session is not None
-            and session is self._session_mgr.active_session
-        ):
+        if compressed and session is not None and session is self._session_mgr.active_session:
             self._session_mgr.save_session(session)
             sidebar = self.query_one(AISidebar)
             if not sidebar._streaming:
@@ -841,9 +793,7 @@ class AuraApp(App):
                 self._pending_chat_rebuild = True
             self._update_sidebar_context()
 
-    def on_aisidebar_citation_clicked(
-        self, event: AISidebar.CitationClicked
-    ) -> None:
+    def on_aisidebar_citation_clicked(self, event: AISidebar.CitationClicked) -> None:
         viewer = self.query_one(PDFViewer)
         if not viewer.engine:
             return
@@ -855,17 +805,13 @@ class AuraApp(App):
                 severity="warning",
             )
 
-    def on_aisidebar_model_switch_requested(
-        self, event: AISidebar.ModelSwitchRequested
-    ) -> None:
+    def on_aisidebar_model_switch_requested(self, event: AISidebar.ModelSwitchRequested) -> None:
         self.push_screen(
             ModelConfigScreen(self.config.ai, is_first_run=False),
             callback=self._on_model_configured,
         )
 
-    def on_aisidebar_theme_switch_requested(
-        self, event: AISidebar.ThemeSwitchRequested
-    ) -> None:
+    def on_aisidebar_theme_switch_requested(self, event: AISidebar.ThemeSwitchRequested) -> None:
         name = event.theme_name.strip()
         themes = sorted(self.available_themes.keys())
         if not name or name == "list":
@@ -881,9 +827,7 @@ class AuraApp(App):
         self.config.ui.theme = name
         self.notify(f"Switched theme to {name}.", severity="information")
 
-    def on_aisidebar_message_pin_toggled(
-        self, event: AISidebar.MessagePinToggled
-    ) -> None:
+    def on_aisidebar_message_pin_toggled(self, event: AISidebar.MessagePinToggled) -> None:
         session = self._session_mgr.active_session
         if not session:
             return
@@ -919,9 +863,7 @@ class AuraApp(App):
                 emb_defaults.get("model", self.config.embedding.model)
             )
             self.config.embedding.api_base = str(emb_defaults.get("api_base", ""))
-            self.config.embedding.dimension = (
-                int(raw_dim) if raw_dim is not None else default_dim
-            )
+            self.config.embedding.dimension = int(raw_dim) if raw_dim is not None else default_dim
             embedding_changed = True
 
         if self.config.embedding.provider == result.provider:
@@ -969,8 +911,7 @@ class AuraApp(App):
                 self.notify(f"Failed to save config: {exc}", severity="error")
                 return
             self.notify(
-                f"Model switched to {self.config.ai.resolved_model} "
-                f"(saved to {saved_path.name}).",
+                f"Model switched to {self.config.ai.resolved_model} (saved to {saved_path.name}).",
                 severity="information",
             )
         else:
@@ -979,9 +920,7 @@ class AuraApp(App):
                 severity="information",
             )
 
-    async def _ensure_rag_index_after_config(
-        self, engine: PDFEngine, book_path: str
-    ) -> None:
+    async def _ensure_rag_index_after_config(self, engine: PDFEngine, book_path: str) -> None:
         if (
             not self.is_running
             or self._active_book_path != book_path
@@ -1013,9 +952,7 @@ class AuraApp(App):
 
     # ── Cancel ───────────────────────────────────────────────────
 
-    def on_aisidebar_cancel_requested(
-        self, event: AISidebar.CancelRequested
-    ) -> None:
+    def on_aisidebar_cancel_requested(self, event: AISidebar.CancelRequested) -> None:
         if self._ai_worker and self._ai_worker.is_running:
             self._ai_worker.cancel()
             sidebar = self.query_one(AISidebar)
@@ -1023,9 +960,7 @@ class AuraApp(App):
 
     # ── Session management ───────────────────────────────────────
 
-    def on_aisidebar_new_session_requested(
-        self, event: AISidebar.NewSessionRequested
-    ) -> None:
+    def on_aisidebar_new_session_requested(self, event: AISidebar.NewSessionRequested) -> None:
         self._flush_progress_save()
         self._cancel_ai_stream_if_running()
         viewer = self.query_one(PDFViewer)
@@ -1034,9 +969,7 @@ class AuraApp(App):
         session = self._session_mgr.create_session(book_path)
         self._activate_session(session)
 
-    def on_aisidebar_session_switched(
-        self, event: AISidebar.SessionSwitched
-    ) -> None:
+    def on_aisidebar_session_switched(self, event: AISidebar.SessionSwitched) -> None:
         self._flush_progress_save()
         self._cancel_ai_stream_if_running()
         self._session_mgr.save_session()
@@ -1145,9 +1078,7 @@ class AuraApp(App):
         self._update_sidebar_context()
         self._refresh_session_list()
 
-    def _next_session_after_delete(
-        self, book_path: str, deleted_id: str
-    ):
+    def _next_session_after_delete(self, book_path: str, deleted_id: str):
         sessions = self._session_mgr.list_sessions(book_path)
         for candidate in sessions:
             if candidate.id != deleted_id:
@@ -1222,14 +1153,10 @@ class AuraApp(App):
             refresh=False,
         )
         if self._search_matches and self._search_match_idx >= 0:
-            viewer.set_search_status(
-                f"[{self._search_match_idx + 1}/{len(self._search_matches)}]"
-            )
+            viewer.set_search_status(f"[{self._search_match_idx + 1}/{len(self._search_matches)}]")
         viewer.go_to_page(result.page, record_history=True)
 
-    def on_search_dialog_search_requested(
-        self, event: SearchDialog.SearchRequested
-    ) -> None:
+    def on_search_dialog_search_requested(self, event: SearchDialog.SearchRequested) -> None:
         viewer = self.query_one(PDFViewer)
         engine = viewer.engine
         if not engine:
@@ -1334,9 +1261,7 @@ class AuraApp(App):
         self._g_pending = True
         if self._g_timer is not None:
             self._g_timer.stop()
-        self._g_timer = self.set_timer(
-            _G_CHORD_TIMEOUT, self._trigger_go_to_page_dialog
-        )
+        self._g_timer = self.set_timer(_G_CHORD_TIMEOUT, self._trigger_go_to_page_dialog)
 
     def _trigger_go_to_page_dialog(self) -> None:
         self._g_timer = None
@@ -1355,12 +1280,8 @@ class AuraApp(App):
             return
         viewer = self.query_one(PDFViewer)
         if self._search_matches:
-            self._search_match_idx = (self._search_match_idx + 1) % len(
-                self._search_matches
-            )
-            viewer.set_search_status(
-                f"[{self._search_match_idx + 1}/{len(self._search_matches)}]"
-            )
+            self._search_match_idx = (self._search_match_idx + 1) % len(self._search_matches)
+            viewer.set_search_status(f"[{self._search_match_idx + 1}/{len(self._search_matches)}]")
             viewer.go_to_page(
                 self._search_matches[self._search_match_idx],
                 record_history=True,
@@ -1372,12 +1293,8 @@ class AuraApp(App):
         if self._reader_action_blocked() or not self._search_matches:
             return
         viewer = self.query_one(PDFViewer)
-        self._search_match_idx = (self._search_match_idx - 1) % len(
-            self._search_matches
-        )
-        viewer.set_search_status(
-            f"[{self._search_match_idx + 1}/{len(self._search_matches)}]"
-        )
+        self._search_match_idx = (self._search_match_idx - 1) % len(self._search_matches)
+        viewer.set_search_status(f"[{self._search_match_idx + 1}/{len(self._search_matches)}]")
         viewer.go_to_page(
             self._search_matches[self._search_match_idx],
             record_history=True,
@@ -1492,9 +1409,7 @@ class AuraApp(App):
         page = viewer.current_page
         bookmark = self._bookmarks.get_bookmark(book_path, page)
         initial_title = (
-            bookmark.title
-            if bookmark
-            else self._default_bookmark_title(viewer.engine, page)
+            bookmark.title if bookmark else self._default_bookmark_title(viewer.engine, page)
         )
         initial_note = bookmark.note if bookmark else ""
         initial_excerpt = bookmark.excerpt if bookmark else ""
@@ -1667,10 +1582,7 @@ class AuraApp(App):
             return
         viewer = self.query_one(PDFViewer)
         viewer.toggle_layout()
-        if (
-            viewer.page_layout == PageLayout.SPREAD
-            and viewer.effective_layout == PageLayout.SINGLE
-        ):
+        if viewer.page_layout == PageLayout.SPREAD and viewer.effective_layout == PageLayout.SINGLE:
             self.notify(
                 f"Spread layout enabled (requires ≥{viewer._spread_min_width} columns; "
                 "using single page until widened).",

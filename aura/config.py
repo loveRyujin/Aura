@@ -45,6 +45,7 @@ def _effective_default_config_paths() -> list[Path]:
             unique.append(path)
     return unique
 
+
 ENV_API_KEY_MAP: dict[str, str] = {
     "openai": "OPENAI_API_KEY",
     "anthropic": "ANTHROPIC_API_KEY",
@@ -316,9 +317,7 @@ class AppConfig:
         )
 
         default_emb_provider = (
-            provider
-            if provider in EMBEDDING_PROVIDER_DEFAULTS
-            else EmbeddingConfig.provider
+            provider if provider in EMBEDDING_PROVIDER_DEFAULTS else EmbeddingConfig.provider
         )
         emb_data = data.get("embedding", {})
         emb_provider = emb_data.get("provider", default_emb_provider)
@@ -326,9 +325,7 @@ class AppConfig:
         default_dimension = EmbeddingConfig.default_dimension_for(emb_provider)
         embedding = EmbeddingConfig(
             provider=emb_provider,
-            model=emb_data.get(
-                "model", emb_defaults.get("model", EmbeddingConfig.model)
-            ),
+            model=emb_data.get("model", emb_defaults.get("model", EmbeddingConfig.model)),
             api_key=emb_data.get("api_key", EmbeddingConfig.api_key),
             api_base=emb_data.get("api_base", EmbeddingConfig.api_base),
             dimension=emb_data.get("dimension", default_dimension),
@@ -364,8 +361,7 @@ class AppConfig:
         raw_layout = ui_data.get("default_layout", UIConfig.default_layout)
         default_layout = (
             raw_layout.strip().lower()
-            if isinstance(raw_layout, str)
-            and raw_layout.strip().lower() in _VALID_LAYOUTS
+            if isinstance(raw_layout, str) and raw_layout.strip().lower() in _VALID_LAYOUTS
             else UIConfig.default_layout
         )
 
@@ -379,9 +375,7 @@ class AppConfig:
         )
 
         raw_cover = ui_data.get("spread_cover_page", UIConfig.spread_cover_page)
-        spread_cover_page = (
-            raw_cover if isinstance(raw_cover, bool) else UIConfig.spread_cover_page
-        )
+        spread_cover_page = raw_cover if isinstance(raw_cover, bool) else UIConfig.spread_cover_page
 
         raw_min_width = ui_data.get("spread_min_width", UIConfig.spread_min_width)
         spread_min_width = (

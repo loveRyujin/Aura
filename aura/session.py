@@ -120,9 +120,7 @@ class SessionManager:
 
     # ── CRUD ─────────────────────────────────────────────────────
 
-    def create_session(
-        self, book_path: str = "", title: str = ""
-    ) -> ChatSession:
+    def create_session(self, book_path: str = "", title: str = "") -> ChatSession:
         normalized_path = _normalize_path(book_path)
         if not title and normalized_path:
             title = Path(normalized_path).stem[:40]
@@ -135,9 +133,7 @@ class SessionManager:
         self.save_session(session)
         return session
 
-    def _load_messages_sql(
-        self, conn: sqlite3.Connection, session_id: str
-    ) -> list[ChatMessage]:
+    def _load_messages_sql(self, conn: sqlite3.Connection, session_id: str) -> list[ChatMessage]:
         rows = conn.execute(
             "SELECT role, content, pinned FROM session_messages "
             "WHERE session_id = ? ORDER BY position ASC, id ASC",
@@ -152,9 +148,7 @@ class SessionManager:
             for r in rows
         ]
 
-    def _row_to_session(
-        self, conn: sqlite3.Connection, row: sqlite3.Row
-    ) -> ChatSession:
+    def _row_to_session(self, conn: sqlite3.Connection, row: sqlite3.Row) -> ChatSession:
         sid = str(row["id"])
         return ChatSession(
             id=sid,
@@ -301,9 +295,7 @@ class SessionManager:
         fp = self._base_dir / f"{h}_{session.id}.json"
         _atomic_write_json(fp, asdict(session))
 
-    def toggle_message_pin(
-        self, session: ChatSession, message_index: int
-    ) -> bool | None:
+    def toggle_message_pin(self, session: ChatSession, message_index: int) -> bool | None:
         """Toggle the pinned flag on ``session.messages[message_index]`` and persist."""
         if message_index < 0 or message_index >= len(session.messages):
             return None
@@ -314,9 +306,7 @@ class SessionManager:
         self.save_session(session)
         return msg.pinned
 
-    def load_or_create_for_book(
-        self, book_path: str, *, set_active: bool = True
-    ) -> ChatSession:
+    def load_or_create_for_book(self, book_path: str, *, set_active: bool = True) -> ChatSession:
         """Resume the most recent session for *book_path*, or create one."""
         normalized_path = _normalize_path(book_path)
         existing = self.list_sessions(normalized_path)

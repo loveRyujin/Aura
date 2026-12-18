@@ -151,8 +151,7 @@ class TOCPanel(Widget):
         return {
             i
             for i, entry in enumerate(entries)
-            if i + 1 < len(entries)
-            and max(1, entries[i + 1].level) > max(1, entry.level)
+            if i + 1 < len(entries) and max(1, entries[i + 1].level) > max(1, entry.level)
         }
 
     def _navigate_to(self, page: int | None) -> None:

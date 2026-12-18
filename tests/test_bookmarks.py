@@ -100,9 +100,7 @@ class TestBookmarkManager:
             assert manager.is_bookmarked("../books/book.pdf", 2) is True
             assert manager.list_bookmarks(cwd_book)[0].book_path == cwd_book
 
-    def test_cache_hits_and_invalidates_on_external_change_and_local_write(
-        self, monkeypatch
-    ):
+    def test_cache_hits_and_invalidates_on_external_change_and_local_write(self, monkeypatch):
         with tempfile.TemporaryDirectory() as tmpdir:
             bookmarks_path = Path(tmpdir) / "bookmarks.json"
             manager = BookmarkManager(bookmarks_path)

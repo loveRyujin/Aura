@@ -81,12 +81,17 @@ class TestAuraAppIntegration:
         )
 
         async def _run():
-            with patch(
-                "aura.rag.RAGService.build_index",
-                AsyncMock(return_value=4),
-            ), patch(
-                "aura.rag.RAGService.get_index_status",
-                return_value=SimpleNamespace(exists=True, ready=True, stale=False, chunk_count=4),
+            with (
+                patch(
+                    "aura.rag.RAGService.build_index",
+                    AsyncMock(return_value=4),
+                ),
+                patch(
+                    "aura.rag.RAGService.get_index_status",
+                    return_value=SimpleNamespace(
+                        exists=True, ready=True, stale=False, chunk_count=4
+                    ),
+                ),
             ):
                 app = AuraApp(file_path=pdf_path, config=config)
                 async with app.run_test() as pilot:
@@ -225,17 +230,22 @@ class TestAuraAppIntegration:
             return _gen()
 
         async def _run():
-            with patch(
-                "aura.rag.RAGService.get_index_status",
-                return_value=SimpleNamespace(exists=False, ready=False, stale=False, chunk_count=0),
-            ), patch(
-                "aura.rag.RAGService.build_index",
-                AsyncMock(side_effect=RuntimeError("Ollama down")),
-            ), patch(
-                "aura.rag.RAGService.has_index_async",
-                AsyncMock(return_value=False),
-            ), patch.object(
-                AuraApp, "_maybe_compress_session", AsyncMock(return_value=None)
+            with (
+                patch(
+                    "aura.rag.RAGService.get_index_status",
+                    return_value=SimpleNamespace(
+                        exists=False, ready=False, stale=False, chunk_count=0
+                    ),
+                ),
+                patch(
+                    "aura.rag.RAGService.build_index",
+                    AsyncMock(side_effect=RuntimeError("Ollama down")),
+                ),
+                patch(
+                    "aura.rag.RAGService.has_index_async",
+                    AsyncMock(return_value=False),
+                ),
+                patch.object(AuraApp, "_maybe_compress_session", AsyncMock(return_value=None)),
             ):
                 app = AuraApp(file_path=pdf_path, config=config)
                 with patch.object(app._ai_service, "stream_response", side_effect=_fake_stream):
@@ -375,9 +385,7 @@ class TestAuraAppIntegration:
 
         asyncio.run(_run())
 
-    def test_jump_history_vim_navigation_and_gg_g_chord(
-        self, isolated_aura_env: Path
-    ):
+    def test_jump_history_vim_navigation_and_gg_g_chord(self, isolated_aura_env: Path):
         doc = pymupdf.open()
         for i in range(6):
             pg = doc.new_page()
@@ -454,9 +462,7 @@ class TestAuraAppIntegration:
 
         asyncio.run(_run())
 
-    def test_search_options_highlight_and_match_navigation(
-        self, isolated_aura_env: Path
-    ):
+    def test_search_options_highlight_and_match_navigation(self, isolated_aura_env: Path):
         doc = pymupdf.open()
         texts = [
             "Intro page without token",
@@ -552,9 +558,7 @@ class TestAuraAppIntegration:
 
         asyncio.run(_run())
 
-    def test_image_zoom_shortcuts_and_cbz_auto_image_mode(
-        self, isolated_aura_env: Path
-    ):
+    def test_image_zoom_shortcuts_and_cbz_auto_image_mode(self, isolated_aura_env: Path):
         cbz_path = isolated_aura_env / "comic.cbz"
         buf = io.BytesIO()
         Image.new("RGB", (120, 160), (20, 160, 80)).save(buf, format="PNG")
@@ -592,8 +596,7 @@ class TestAuraAppIntegration:
                     first_scale = round(
                         min(
                             0.95,
-                            int((viewer._effective_image_zoom_scale() + 1e-6) / 0.05 + 1)
-                            * 0.05,
+                            int((viewer._effective_image_zoom_scale() + 1e-6) / 0.05 + 1) * 0.05,
                         ),
                         2,
                     )
@@ -636,9 +639,7 @@ class TestAuraAppIntegration:
 
         asyncio.run(_run())
 
-    def test_citation_jump_scope_switching_and_vision_query(
-        self, isolated_aura_env: Path
-    ):
+    def test_citation_jump_scope_switching_and_vision_query(self, isolated_aura_env: Path):
         pdf_path = _create_sample_pdf(isolated_aura_env / "phase3.pdf", pages=4)
         config = AppConfig(
             ai=AIConfig(provider="openai", model="gpt-4o-mini", api_key="sk-test"),
@@ -675,24 +676,25 @@ class TestAuraAppIntegration:
                     distance=0.05,
                 )
             ]
-            with patch(
-                "aura.rag.RAGService.get_index_status",
-                return_value=SimpleNamespace(
-                    exists=True, ready=True, stale=False, chunk_count=4
+            with (
+                patch(
+                    "aura.rag.RAGService.get_index_status",
+                    return_value=SimpleNamespace(
+                        exists=True, ready=True, stale=False, chunk_count=4
+                    ),
                 ),
-            ), patch(
-                "aura.rag.RAGService.has_index_async",
-                AsyncMock(return_value=True),
-            ), patch(
-                "aura.rag.RAGService.retrieve",
-                AsyncMock(return_value=retrieved),
-            ), patch.object(
-                AuraApp, "_maybe_compress_session", AsyncMock(return_value=None)
+                patch(
+                    "aura.rag.RAGService.has_index_async",
+                    AsyncMock(return_value=True),
+                ),
+                patch(
+                    "aura.rag.RAGService.retrieve",
+                    AsyncMock(return_value=retrieved),
+                ),
+                patch.object(AuraApp, "_maybe_compress_session", AsyncMock(return_value=None)),
             ):
                 app = AuraApp(file_path=pdf_path, config=config)
-                with patch.object(
-                    app._ai_service, "stream_response", side_effect=_fake_stream
-                ):
+                with patch.object(app._ai_service, "stream_response", side_effect=_fake_stream):
                     async with app.run_test() as pilot:
                         if app._open_worker:
                             await app._open_worker.wait()
@@ -735,7 +737,9 @@ class TestAuraAppIntegration:
                         await pilot.pause()
                         assert "page_1" in calls[-1]["page_context"]
                         assert "page_2" in calls[-1]["page_context"]
-                        assert "Current chapter content" in calls[-1]["kwargs"]["page_context_label"]
+                        assert (
+                            "Current chapter content" in calls[-1]["kwargs"]["page_context_label"]
+                        )
 
                         # /vision renders current page image and sends data URL
                         ai_input.value = "/vision explain diagram"
@@ -758,9 +762,7 @@ class TestAuraAppIntegration:
         async def _run():
             with patch(
                 "aura.rag.RAGService.get_index_status",
-                return_value=SimpleNamespace(
-                    exists=True, ready=True, stale=False, chunk_count=2
-                ),
+                return_value=SimpleNamespace(exists=True, ready=True, stale=False, chunk_count=2),
             ):
                 app = AuraApp(file_path=pdf_path)
                 async with app.run_test() as pilot:
@@ -804,9 +806,7 @@ class TestAuraAppIntegration:
 
         asyncio.run(_run())
 
-    def test_bookmark_notes_pinning_and_markdown_export(
-        self, isolated_aura_env: Path
-    ):
+    def test_bookmark_notes_pinning_and_markdown_export(self, isolated_aura_env: Path):
         pdf_path = _create_sample_pdf(isolated_aura_env / "study.pdf", pages=3)
         config = AppConfig(
             ai=AIConfig(provider="openai", model="gpt-4o-mini", api_key="sk-test"),
@@ -816,28 +816,25 @@ class TestAuraAppIntegration:
         async def _fake_acompletion(**kwargs):
             async def _gen():
                 yield SimpleNamespace(
-                    choices=[
-                        SimpleNamespace(
-                            delta=SimpleNamespace(content="Pinned answer [p.1].")
-                        )
-                    ]
+                    choices=[SimpleNamespace(delta=SimpleNamespace(content="Pinned answer [p.1]."))]
                 )
 
             return _gen()
 
         async def _run():
-            with patch(
-                "aura.rag.RAGService.get_index_status",
-                return_value=SimpleNamespace(
-                    exists=True, ready=True, stale=False, chunk_count=3
+            with (
+                patch(
+                    "aura.rag.RAGService.get_index_status",
+                    return_value=SimpleNamespace(
+                        exists=True, ready=True, stale=False, chunk_count=3
+                    ),
                 ),
-            ), patch(
-                "aura.rag.RAGService.has_index_async",
-                AsyncMock(return_value=False),
-            ), patch(
-                "aura.ai_service.acompletion", side_effect=_fake_acompletion
-            ), patch.object(
-                AuraApp, "_maybe_compress_session", AsyncMock(return_value=None)
+                patch(
+                    "aura.rag.RAGService.has_index_async",
+                    AsyncMock(return_value=False),
+                ),
+                patch("aura.ai_service.acompletion", side_effect=_fake_acompletion),
+                patch.object(AuraApp, "_maybe_compress_session", AsyncMock(return_value=None)),
             ):
                 app = AuraApp(file_path=pdf_path, config=config)
                 async with app.run_test() as pilot:
@@ -850,7 +847,9 @@ class TestAuraAppIntegration:
                     await pilot.pause()
                     assert isinstance(app.screen, EditBookmarkScreen)
                     app.screen.query_one("#bookmark-title-input", Input).value = "Key Section"
-                    app.screen.query_one("#bookmark-note-input", TextArea).load_text("My study note")
+                    app.screen.query_one("#bookmark-note-input", TextArea).load_text(
+                        "My study note"
+                    )
                     app.screen.query_one("#bookmark-excerpt-input", Input).value = "Verbatim quote"
                     await pilot.click("#bookmark-save")
                     await pilot.pause()
@@ -899,9 +898,7 @@ class TestAuraAppIntegration:
 
         asyncio.run(_run())
 
-    def test_custom_theme_keymap_and_runtime_theme_command(
-        self, isolated_aura_env: Path
-    ):
+    def test_custom_theme_keymap_and_runtime_theme_command(self, isolated_aura_env: Path):
         pdf_path = _create_sample_pdf(isolated_aura_env / "themed.pdf", pages=4)
         config = AppConfig(
             ai=AIConfig(provider="openai", model="gpt-4o-mini", api_key="sk-test"),
@@ -916,9 +913,7 @@ class TestAuraAppIntegration:
         async def _run():
             with patch(
                 "aura.rag.RAGService.get_index_status",
-                return_value=SimpleNamespace(
-                    exists=True, ready=True, stale=False, chunk_count=4
-                ),
+                return_value=SimpleNamespace(exists=True, ready=True, stale=False, chunk_count=4),
             ):
                 app = AuraApp(file_path=pdf_path, config=config)
                 async with app.run_test() as pilot:
@@ -965,15 +960,18 @@ class TestAuraAppIntegration:
         )
 
         async def _run():
-            with patch(
-                "aura.rag.RAGService.get_index_status",
-                return_value=SimpleNamespace(
-                    exists=True, ready=True, stale=False, chunk_count=2
+            with (
+                patch(
+                    "aura.rag.RAGService.get_index_status",
+                    return_value=SimpleNamespace(
+                        exists=True, ready=True, stale=False, chunk_count=2
+                    ),
                 ),
-            ), patch.object(
-                PDFEngine,
-                "render_page_image",
-                side_effect=RuntimeError("render boom"),
+                patch.object(
+                    PDFEngine,
+                    "render_page_image",
+                    side_effect=RuntimeError("render boom"),
+                ),
             ):
                 app = AuraApp(file_path=pdf_path, config=config)
                 async with app.run_test() as pilot:
@@ -999,9 +997,7 @@ class TestAuraAppIntegration:
                     sidebar._handle_input_submit()
                     await asyncio.sleep(0.05)
                     await pilot.pause()
-                    err_bubbles = [
-                        b for b in sidebar.query(".error-msg")
-                    ]
+                    err_bubbles = [b for b in sidebar.query(".error-msg")]
                     assert len(err_bubbles) == 1
 
                     # __clear__ resets session stats and status line compressed flag
@@ -1013,9 +1009,7 @@ class TestAuraAppIntegration:
                     await pilot.pause()
                     assert app._ai_service.session_usage.total_tokens == 0
                     assert app._ai_service._rounds_since_compress == 0
-                    assert "compressed" not in str(
-                        sidebar.query_one("#status-line", Label).content
-                    )
+                    assert "compressed" not in str(sidebar.query_one("#status-line", Label).content)
 
         asyncio.run(_run())
 
@@ -1056,17 +1050,12 @@ class TestAuraAppIntegration:
 
             def _fake_status(self, book_path: str):
                 if Path(book_path).name == "good_a.pdf" and gate.is_set():
-                    return SimpleNamespace(
-                        exists=True, ready=True, stale=False, chunk_count=3
-                    )
-                return SimpleNamespace(
-                    exists=False, ready=False, stale=False, chunk_count=0
-                )
+                    return SimpleNamespace(exists=True, ready=True, stale=False, chunk_count=3)
+                return SimpleNamespace(exists=False, ready=False, stale=False, chunk_count=0)
 
-            with patch(
-                "aura.rag.RAGService.get_index_status", _fake_status
-            ), patch(
-                "aura.rag.RAGService.build_index", _gated_build_index
+            with (
+                patch("aura.rag.RAGService.get_index_status", _fake_status),
+                patch("aura.rag.RAGService.build_index", _gated_build_index),
             ):
                 app = AuraApp(file_path=pdf_a, config=config)
                 async with app.run_test() as pilot:
@@ -1115,9 +1104,7 @@ class TestAuraAppIntegration:
                         await app._rag_worker.wait()
                     await pilot.pause()
 
-                    assert "No extractable text (current-page mode)" in str(
-                        rag_label.content
-                    )
+                    assert "No extractable text (current-page mode)" in str(rag_label.content)
                     assert not rag_label.has_class("ready")
                     assert ai_input.disabled is False
                     assert sidebar._ready_for_questions is True
@@ -1136,9 +1123,7 @@ class TestAuraAppIntegration:
         async def _run():
             with patch(
                 "aura.rag.RAGService.get_index_status",
-                return_value=SimpleNamespace(
-                    exists=True, ready=True, stale=False, chunk_count=3
-                ),
+                return_value=SimpleNamespace(exists=True, ready=True, stale=False, chunk_count=3),
             ):
                 app = AuraApp(file_path=pdf_path, config=config)
                 async with app.run_test() as pilot:
@@ -1166,9 +1151,7 @@ class TestAuraAppIntegration:
                     assert app._ai_service._session is session
                     assert app._ai_service.session_usage.total_tokens == 420
                     assert app._ai_service._rounds_since_compress == 4
-                    assert "Study Notes" in str(
-                        sidebar.query_one("#session-bar", Label).content
-                    )
+                    assert "Study Notes" in str(sidebar.query_one("#session-bar", Label).content)
                     assert len(list(sidebar.query(".user-msg"))) == 1
                     assert app._pending_progress is None
                     reloaded = app._session_mgr.get_session(session.id)
@@ -1177,12 +1160,8 @@ class TestAuraAppIntegration:
 
                     # Compression finishing while streaming defers rebuild until stream ends
                     for i in range(5):
-                        session.messages.append(
-                            ChatMessage(role="user", content=f"q{i}")
-                        )
-                        session.messages.append(
-                            ChatMessage(role="assistant", content=f"a{i}")
-                        )
+                        session.messages.append(ChatMessage(role="user", content=f"q{i}"))
+                        session.messages.append(ChatMessage(role="assistant", content=f"a{i}"))
                     app._ai_service._rounds_since_compress = 5
                     sidebar.append_user_message("Streaming question")
                     assert len(list(sidebar.query(ChatBubble))) == 2
@@ -1229,9 +1208,7 @@ class TestAuraAppIntegration:
             ready_now = False
             build_calls: list[tuple[str, int, str]] = []
 
-            async def _fake_build(
-                self, engine, book_path, on_progress=None, cancel_event=None
-            ):
+            async def _fake_build(self, engine, book_path, on_progress=None, cancel_event=None):
                 nonlocal ready_now
                 build_calls.append(
                     (
@@ -1248,17 +1225,12 @@ class TestAuraAppIntegration:
 
             def _fake_status(self, book_path: str):
                 if ready_now:
-                    return SimpleNamespace(
-                        exists=True, ready=True, stale=False, chunk_count=2
-                    )
-                return SimpleNamespace(
-                    exists=False, ready=False, stale=False, chunk_count=0
-                )
+                    return SimpleNamespace(exists=True, ready=True, stale=False, chunk_count=2)
+                return SimpleNamespace(exists=False, ready=False, stale=False, chunk_count=0)
 
-            with patch(
-                "aura.rag.RAGService.get_index_status", _fake_status
-            ), patch(
-                "aura.rag.RAGService.build_index", _fake_build
+            with (
+                patch("aura.rag.RAGService.get_index_status", _fake_status),
+                patch("aura.rag.RAGService.build_index", _fake_build),
             ):
                 app = AuraApp(file_path=pdf_path, config=config)
                 async with app.run_test() as pilot:
@@ -1350,12 +1322,15 @@ class TestAuraAppIntegration:
                 release.wait(timeout=2.0)
                 return [(2, "stale match")]
 
-            with patch(
-                "aura.rag.RAGService.get_index_status",
-                return_value=SimpleNamespace(
-                    exists=True, ready=True, stale=False, chunk_count=3
+            with (
+                patch(
+                    "aura.rag.RAGService.get_index_status",
+                    return_value=SimpleNamespace(
+                        exists=True, ready=True, stale=False, chunk_count=3
+                    ),
                 ),
-            ), patch.object(PDFEngine, "search_text", _slow_search):
+                patch.object(PDFEngine, "search_text", _slow_search),
+            ):
                 app = AuraApp(file_path=pdf_path, config=config)
                 async with app.run_test() as pilot:
                     if app._open_worker:
@@ -1403,9 +1378,7 @@ class TestAuraAppIntegration:
 
         asyncio.run(_run())
 
-    def test_text_zoom_spread_shortcuts_pan_and_config_defaults(
-        self, isolated_aura_env: Path
-    ):
+    def test_text_zoom_spread_shortcuts_pan_and_config_defaults(self, isolated_aura_env: Path):
         pdf_path = _create_sample_pdf(isolated_aura_env / "spread_keys.pdf", pages=4)
         config = AppConfig(
             ai=AIConfig(provider="openai", model="gpt-4o-mini", api_key="sk-test"),
@@ -1422,9 +1395,7 @@ class TestAuraAppIntegration:
         async def _run():
             with patch(
                 "aura.rag.RAGService.get_index_status",
-                return_value=SimpleNamespace(
-                    exists=True, ready=True, stale=False, chunk_count=4
-                ),
+                return_value=SimpleNamespace(exists=True, ready=True, stale=False, chunk_count=4),
             ):
                 app = AuraApp(file_path=pdf_path, config=config)
                 async with app.run_test(size=(130, 32)) as pilot:
@@ -1548,21 +1519,21 @@ class TestAuraAppIntegration:
             return _gen()
 
         async def _run():
-            with patch(
-                "aura.rag.RAGService.get_index_status",
-                return_value=SimpleNamespace(
-                    exists=True, ready=True, stale=False, chunk_count=4
+            with (
+                patch(
+                    "aura.rag.RAGService.get_index_status",
+                    return_value=SimpleNamespace(
+                        exists=True, ready=True, stale=False, chunk_count=4
+                    ),
                 ),
-            ), patch(
-                "aura.rag.RAGService.has_index_async",
-                AsyncMock(return_value=False),
-            ), patch.object(
-                AuraApp, "_maybe_compress_session", AsyncMock(return_value=None)
+                patch(
+                    "aura.rag.RAGService.has_index_async",
+                    AsyncMock(return_value=False),
+                ),
+                patch.object(AuraApp, "_maybe_compress_session", AsyncMock(return_value=None)),
             ):
                 app = AuraApp(file_path=pdf_path, config=config)
-                with patch.object(
-                    app._ai_service, "stream_response", side_effect=_fake_stream
-                ):
+                with patch.object(app._ai_service, "stream_response", side_effect=_fake_stream):
                     async with app.run_test(size=(165, 32)) as pilot:
                         if app._open_worker:
                             await app._open_worker.wait()
@@ -1613,8 +1584,10 @@ class TestAuraAppIntegration:
                             await app.workers.wait_for_complete()
                             await pilot.pause()
                             spy_spread.assert_called_once_with(1, 2, 1400)
-                        assert calls[-1]["kwargs"].get("image_data_url", "").startswith(
-                            "data:image/png;base64,"
+                        assert (
+                            calls[-1]["kwargs"]
+                            .get("image_data_url", "")
+                            .startswith("data:image/png;base64,")
                         )
 
         asyncio.run(_run())

@@ -956,17 +956,13 @@ class AISidebar(Widget):
         scroll.mount(bubble)
         self._current_bubble = bubble
         scroll.scroll_end(animate=False)
-        self.query_one("#status-line", Label).update(
-            "Thinking... [dim]Esc to cancel[/]"
-        )
+        self.query_one("#status-line", Label).update("Thinking... [dim]Esc to cancel[/]")
 
     def append_ai_token(self, token: str) -> None:
         self._ai_tokens.append(token)
         if self._current_bubble and not self._stream_flush_pending:
             self._stream_flush_pending = True
-            self._stream_flush_timer = self.set_timer(
-                0.04, self._flush_stream_tokens
-            )
+            self._stream_flush_timer = self.set_timer(0.04, self._flush_stream_tokens)
 
     def _flush_stream_tokens(self) -> None:
         self._stream_flush_pending = False
@@ -1150,9 +1146,7 @@ class AISidebar(Widget):
     def set_context_scope(self, scope: ContextScope) -> None:
         self._context_scope = scope
         try:
-            self.query_one("#scope-btn", _ToolbarButton).update(
-                f"Scope: {scope.label} [^S]"
-            )
+            self.query_one("#scope-btn", _ToolbarButton).update(f"Scope: {scope.label} [^S]")
         except Exception:
             pass
         self._render_status_line()
@@ -1181,20 +1175,14 @@ class AISidebar(Widget):
     def action_jump_citation(self) -> None:
         if not self._last_cited_pages:
             return
-        self._citation_cycle_idx = (self._citation_cycle_idx + 1) % len(
-            self._last_cited_pages
-        )
-        self.post_message(
-            self.CitationClicked(self._last_cited_pages[self._citation_cycle_idx])
-        )
+        self._citation_cycle_idx = (self._citation_cycle_idx + 1) % len(self._last_cited_pages)
+        self.post_message(self.CitationClicked(self._last_cited_pages[self._citation_cycle_idx]))
 
     def action_pin_last_message(self) -> None:
         if self._streaming or self._last_assistant_idx is None:
             return
         new_pinned = self._toggle_bar_pin_for_index(self._last_assistant_idx)
-        self.post_message(
-            self.MessagePinToggled(self._last_assistant_idx, new_pinned)
-        )
+        self.post_message(self.MessagePinToggled(self._last_assistant_idx, new_pinned))
 
     # ── Toggle ───────────────────────────────────────────────────
 
@@ -1228,15 +1216,11 @@ class AISidebar(Widget):
         input_widget = self.query_one("#ai-input", ChatInput)
         input_widget.disabled = not can_ask
         if not can_ask:
-            input_widget.placeholder = (
-                "Wait for indexing to finish before asking questions"
-            )
+            input_widget.placeholder = "Wait for indexing to finish before asking questions"
         elif ready:
             input_widget.placeholder = "Ask about the book... (/ for commands)"
         else:
-            input_widget.placeholder = (
-                "Ask about the current page... (/ for commands)"
-            )
+            input_widget.placeholder = "Ask about the current page... (/ for commands)"
         if ready:
             label.add_class("ready")
         else:
@@ -1246,9 +1230,7 @@ class AISidebar(Widget):
         scroll = self.query_one("#chat-scroll", VerticalScroll)
         hint = ChatBubble(classes="ai-msg")
         if not self._has_document:
-            hint.update(
-                "[dim]No document loaded. Press 'o' to open a document first.[/]"
-            )
+            hint.update("[dim]No document loaded. Press 'o' to open a document first.[/]")
         else:
             hint.update(
                 "[dim]The retrieval index for this book is still being built. "

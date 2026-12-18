@@ -170,6 +170,7 @@ class PDFMetadata:
 
 # ── Slash commands ───────────────────────────────────────────────
 
+
 @dataclass
 class SlashCommand:
     name: str
@@ -231,9 +232,7 @@ SLASH_COMMANDS: dict[str, SlashCommand] = {
     "vision": SlashCommand(
         name="vision",
         description="Analyze current page image (formulas, diagrams, scans)",
-        prompt_template=(
-            "Analyze the attached image of the current document page. {args}"
-        ),
+        prompt_template=("Analyze the attached image of the current document page. {args}"),
         needs_page_context=False,
         needs_vision=True,
     ),
@@ -280,6 +279,7 @@ def expand_slash_command(raw_input: str) -> str | None:
     parsed = parse_slash_command(raw_input)
     return parsed.expanded_prompt if parsed else None
 
+
 # ── Compression prompt ───────────────────────────────────────────
 
 _COMPRESS_PROMPT = (
@@ -292,6 +292,7 @@ _RECENT_ROUNDS = 3
 
 
 # ── AI Service ───────────────────────────────────────────────────
+
 
 class AIService:
     """Manages AI conversations with structured prompts and compression."""
@@ -435,9 +436,7 @@ class AIService:
                 if not choices:
                     continue
                 delta_obj = getattr(choices[0], "delta", None)
-                delta = (
-                    getattr(delta_obj, "content", None) if delta_obj is not None else None
-                )
+                delta = getattr(delta_obj, "content", None) if delta_obj is not None else None
                 if delta:
                     full_response.append(delta)
                     yield delta
@@ -486,13 +485,10 @@ class AIService:
 
             older_count = len(session.messages) - keep
             older = session.messages[:older_count]
-            conversation_text = "\n".join(
-                f"{m.role}: {m.content}" for m in older
-            )
+            conversation_text = "\n".join(f"{m.role}: {m.content}" for m in older)
             if session.compressed_summary.strip():
                 conversation_text = (
-                    f"Previous summary:\n{session.compressed_summary}\n\n"
-                    f"{conversation_text}"
+                    f"Previous summary:\n{session.compressed_summary}\n\n{conversation_text}"
                 )
 
             try:
@@ -563,10 +559,12 @@ class AIService:
         ]
 
         if self._session and self._session.compressed_summary:
-            messages.append(ChatMessage(
-                role="system",
-                content=f"Previous conversation summary:\n{self._session.compressed_summary}",
-            ))
+            messages.append(
+                ChatMessage(
+                    role="system",
+                    content=f"Previous conversation summary:\n{self._session.compressed_summary}",
+                )
+            )
 
         keep = _RECENT_ROUNDS * 2
         recent = self.history[-keep:] if self.history else []
@@ -577,20 +575,22 @@ class AIService:
             if page_context_label:
                 header = page_context_label
             else:
-                section_suffix = (
-                    f", {m.current_section}" if m.current_section else ""
-                )
+                section_suffix = f", {m.current_section}" if m.current_section else ""
                 header = f"Current page content (p.{m.current_page + 1}{section_suffix})"
-            messages.append(ChatMessage(
-                role="system",
-                content=f"{header}:\n{page_context}",
-            ))
+            messages.append(
+                ChatMessage(
+                    role="system",
+                    content=f"{header}:\n{page_context}",
+                )
+            )
 
         if rag_context:
-            messages.append(ChatMessage(
-                role="system",
-                content=f"Related content from document:\n{rag_context}",
-            ))
+            messages.append(
+                ChatMessage(
+                    role="system",
+                    content=f"Related content from document:\n{rag_context}",
+                )
+            )
 
         messages.append(ChatMessage(role="user", content=user_input))
         return messages

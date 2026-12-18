@@ -79,10 +79,7 @@ class VectorStore:
         conn = self._conn
         assert conn is not None
         conn.execute(
-            "CREATE TABLE IF NOT EXISTS metadata ("
-            "  key TEXT PRIMARY KEY,"
-            "  value TEXT NOT NULL"
-            ")"
+            "CREATE TABLE IF NOT EXISTS metadata (  key TEXT PRIMARY KEY,  value TEXT NOT NULL)"
         )
         conn.execute(
             "CREATE TABLE IF NOT EXISTS chunks ("

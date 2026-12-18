@@ -13,9 +13,7 @@ from typing import Any
 import pymupdf
 import pymupdf4llm
 
-SUPPORTED_EXTENSIONS: frozenset[str] = frozenset(
-    {".pdf", ".epub", ".mobi", ".xps", ".cbz"}
-)
+SUPPORTED_EXTENSIONS: frozenset[str] = frozenset({".pdf", ".epub", ".mobi", ".xps", ".cbz"})
 
 
 def is_supported_document(path: Path | str) -> bool:
@@ -126,9 +124,7 @@ class PDFEngine:
     def _extract_markdown_pages(self, pages: list[int]) -> str:
         """Extract Markdown for *pages*, falling back to plain text on error."""
         try:
-            return pymupdf4llm.to_markdown(
-                self._doc, pages=pages, use_ocr=False
-            )
+            return pymupdf4llm.to_markdown(self._doc, pages=pages, use_ocr=False)
         except Exception:
             return "\n\n".join(self._doc[p].get_text("text") for p in pages)
 
@@ -195,9 +191,7 @@ class PDFEngine:
                 break
         return current_section
 
-    def get_section_page_range(
-        self, page_num: int, max_pages: int = 10
-    ) -> tuple[int, int]:
+    def get_section_page_range(self, page_num: int, max_pages: int = 10) -> tuple[int, int]:
         """Return [start, end) (0-indexed half-open) for the section containing *page_num*.
 
         The returned range is capped at *max_pages* and handles empty TOC or
@@ -241,9 +235,7 @@ class PDFEngine:
             if self._closed or self._doc.is_closed:
                 raise ValueError("document closed")
             total = (
-                min(max(0, max_pages), len(self._doc))
-                if max_pages is not None
-                else len(self._doc)
+                min(max(0, max_pages), len(self._doc)) if max_pages is not None else len(self._doc)
             )
             if total == 0:
                 return ""
@@ -291,9 +283,7 @@ class PDFEngine:
                 if self._closed or self._doc.is_closed:
                     raise ValueError("document closed")
                 pix = self.render_page_pixmap(page_num, width)
-                image = PILImage.frombytes(
-                    "RGB", (pix.width, pix.height), bytes(pix.samples)
-                )
+                image = PILImage.frombytes("RGB", (pix.width, pix.height), bytes(pix.samples))
 
         with self._cache_lock:
             if not self._closed and self._max_image_cache > 0:

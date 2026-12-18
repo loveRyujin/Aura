@@ -139,29 +139,21 @@ class AuraDatabase:
             (key, value),
         )
 
-    def _maybe_migrate_legacy(
-        self, conn: sqlite3.Connection, legacy_dir: Path
-    ) -> dict[str, int]:
+    def _maybe_migrate_legacy(self, conn: sqlite3.Connection, legacy_dir: Path) -> dict[str, int]:
         counts = {"bookmarks": 0, "sessions": 0, "recent": 0}
         if not legacy_dir.exists():
             return counts
 
         if self._get_meta(conn, "migrated_bookmarks") != "1":
-            counts["bookmarks"] = self._import_legacy_bookmarks(
-                conn, legacy_dir / "bookmarks.json"
-            )
+            counts["bookmarks"] = self._import_legacy_bookmarks(conn, legacy_dir / "bookmarks.json")
             self._set_meta(conn, "migrated_bookmarks", "1")
 
         if self._get_meta(conn, "migrated_sessions") != "1":
-            counts["sessions"] = self._import_legacy_sessions(
-                conn, legacy_dir / "sessions"
-            )
+            counts["sessions"] = self._import_legacy_sessions(conn, legacy_dir / "sessions")
             self._set_meta(conn, "migrated_sessions", "1")
 
         if self._get_meta(conn, "migrated_recent") != "1":
-            counts["recent"] = self._import_legacy_recent(
-                conn, legacy_dir / "recent_files.json"
-            )
+            counts["recent"] = self._import_legacy_recent(conn, legacy_dir / "recent_files.json")
             self._set_meta(conn, "migrated_recent", "1")
 
         conn.commit()
@@ -183,9 +175,7 @@ class AuraDatabase:
         except Exception:
             return None
 
-    def _import_legacy_bookmarks(
-        self, conn: sqlite3.Connection, json_path: Path
-    ) -> int:
+    def _import_legacy_bookmarks(self, conn: sqlite3.Connection, json_path: Path) -> int:
         data = self._read_json(json_path)
         if not isinstance(data, list):
             return 0
@@ -213,9 +203,7 @@ class AuraDatabase:
                 imported += 1
         return imported
 
-    def _import_legacy_sessions(
-        self, conn: sqlite3.Connection, sessions_dir: Path
-    ) -> int:
+    def _import_legacy_sessions(self, conn: sqlite3.Connection, sessions_dir: Path) -> int:
         if not sessions_dir.is_dir():
             return 0
         imported = 0
@@ -257,9 +245,7 @@ class AuraDatabase:
                         )
         return imported
 
-    def _import_legacy_recent(
-        self, conn: sqlite3.Connection, json_path: Path
-    ) -> int:
+    def _import_legacy_recent(self, conn: sqlite3.Connection, json_path: Path) -> int:
         data = self._read_json(json_path)
         if not isinstance(data, list):
             return 0

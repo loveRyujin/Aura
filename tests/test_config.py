@@ -141,9 +141,7 @@ class TestAppConfigLoad:
         assert config.embedding.provider == "openai"
 
     def test_load_from_specific_path(self):
-        with tempfile.NamedTemporaryFile(
-            mode="wb", suffix=".toml", delete=False
-        ) as f:
+        with tempfile.NamedTemporaryFile(mode="wb", suffix=".toml", delete=False) as f:
             f.write(
                 b"""
 [ai]
@@ -166,9 +164,7 @@ model = "nomic-embed-text"
             os.unlink(f.name)
 
     def test_load_uses_defaults_for_missing_fields(self):
-        with tempfile.NamedTemporaryFile(
-            mode="wb", suffix=".toml", delete=False
-        ) as f:
+        with tempfile.NamedTemporaryFile(mode="wb", suffix=".toml", delete=False) as f:
             f.write(b"[ai]\nprovider = 'anthropic'\n")
             f.flush()
 
@@ -181,9 +177,7 @@ model = "nomic-embed-text"
             os.unlink(f.name)
 
     def test_load_ai_temperature(self):
-        with tempfile.NamedTemporaryFile(
-            mode="wb", suffix=".toml", delete=False
-        ) as f:
+        with tempfile.NamedTemporaryFile(mode="wb", suffix=".toml", delete=False) as f:
             f.write(b"[ai]\ntemperature = 0.3\n")
             f.flush()
 
@@ -193,9 +187,7 @@ model = "nomic-embed-text"
             os.unlink(f.name)
 
     def test_load_embedding_dimension(self):
-        with tempfile.NamedTemporaryFile(
-            mode="wb", suffix=".toml", delete=False
-        ) as f:
+        with tempfile.NamedTemporaryFile(mode="wb", suffix=".toml", delete=False) as f:
             f.write(b"[embedding]\ndimension = 768\n")
             f.flush()
 
@@ -205,9 +197,7 @@ model = "nomic-embed-text"
             os.unlink(f.name)
 
     def test_load_anthropic_ai_falls_back_to_openai_embedding(self):
-        with tempfile.NamedTemporaryFile(
-            mode="wb", suffix=".toml", delete=False
-        ) as f:
+        with tempfile.NamedTemporaryFile(mode="wb", suffix=".toml", delete=False) as f:
             f.write(b'[ai]\nprovider = "anthropic"\n')
             f.flush()
 
@@ -219,9 +209,7 @@ model = "nomic-embed-text"
             os.unlink(f.name)
 
     def test_load_ollama_ai_inherits_ollama_embedding(self):
-        with tempfile.NamedTemporaryFile(
-            mode="wb", suffix=".toml", delete=False
-        ) as f:
+        with tempfile.NamedTemporaryFile(mode="wb", suffix=".toml", delete=False) as f:
             f.write(b'[ai]\nprovider = "ollama"\n')
             f.flush()
 
@@ -242,9 +230,7 @@ model = "nomic-embed-text"
         assert config.embedding.provider == "openai"
         assert config.embedding.dimension == 512
 
-    def test_load_explicit_embedding_dimension_overrides_provider_default(
-        self, tmp_path: Path
-    ):
+    def test_load_explicit_embedding_dimension_overrides_provider_default(self, tmp_path: Path):
         cfg_file = tmp_path / "custom_dim.toml"
         cfg_file.write_text(
             '[ai]\nprovider = "ollama"\n\n[embedding]\ndimension = 384\n',
@@ -359,9 +345,7 @@ class TestConfigEnvAndSave:
                 "export_notes": "E",
             }
 
-    def test_ui_colors_native_bool_and_dynamic_xdg_paths(
-        self, tmp_path: Path, monkeypatch
-    ):
+    def test_ui_colors_native_bool_and_dynamic_xdg_paths(self, tmp_path: Path, monkeypatch):
         toml_file = tmp_path / "bool_colors.toml"
         toml_file.write_text(
             '[ui]\ntheme = "custom"\n\n[ui.colors]\nprimary = "#112233"\ndark = false\n',

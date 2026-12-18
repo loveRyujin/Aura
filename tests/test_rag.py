@@ -327,9 +327,7 @@ class TestEmbeddingService:
 
         async def _fake_aembedding(**kwargs):
             recorded_calls.append(kwargs)
-            return SimpleNamespace(
-                data=[{"index": 0, "embedding": [0.1, 0.2]}]
-            )
+            return SimpleNamespace(data=[{"index": 0, "embedding": [0.1, 0.2]}])
 
         monkeypatch.setattr("aura.embedding.aembedding", _fake_aembedding)
 

@@ -221,9 +221,7 @@ class BookmarkManager:
                     return None
                 new_title = cleaned_title if cleaned_title is not None else existing.title
                 new_note = note.strip() if note is not None else existing.note
-                new_excerpt = (
-                    excerpt.strip() if excerpt is not None else existing.excerpt
-                )
+                new_excerpt = excerpt.strip() if excerpt is not None else existing.excerpt
                 conn = self._db.connection()
                 conn.execute(
                     "UPDATE bookmarks SET title = ?, note = ?, excerpt = ?, updated_at = ? "
@@ -269,9 +267,7 @@ class BookmarkManager:
             with self._db.lock:
                 existing = self.get_bookmark(target, page)
                 if existing is not None:
-                    final_title = (
-                        title.strip() or existing.title.strip() or f"p.{page + 1}"
-                    )
+                    final_title = title.strip() or existing.title.strip() or f"p.{page + 1}"
                     updated = self.update_bookmark(
                         target,
                         page,
@@ -323,9 +319,7 @@ class BookmarkManager:
 
         records = self._load_all()
         filtered = [
-            item
-            for item in records
-            if not (item.book_path == target and item.page == page)
+            item for item in records if not (item.book_path == target and item.page == page)
         ]
         if len(filtered) == len(records):
             return False

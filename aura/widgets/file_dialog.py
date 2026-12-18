@@ -25,10 +25,7 @@ class FilteredDirectoryTree(DirectoryTree):
     """DirectoryTree that only shows supported documents and directories."""
 
     def filter_paths(self, paths: Iterable[Path]) -> list[Path]:
-        return [
-            p for p in paths
-            if p.is_dir() or is_supported_document(p)
-        ]
+        return [p for p in paths if p.is_dir() or is_supported_document(p)]
 
 
 class RecentFileItem(ListItem):
@@ -126,9 +123,7 @@ class FileDialog(ModalScreen[Path | None]):
         if isinstance(item, RecentFileItem):
             self.dismiss(Path(item.entry.path))
 
-    def on_directory_tree_file_selected(
-        self, event: DirectoryTree.FileSelected
-    ) -> None:
+    def on_directory_tree_file_selected(self, event: DirectoryTree.FileSelected) -> None:
         path = Path(str(event.path))
         if is_supported_document(path):
             self.dismiss(path)

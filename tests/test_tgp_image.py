@@ -100,7 +100,9 @@ class TestFastTGPImage:
             orig_save = PILImage.Image.save
             with (
                 patch.object(tgp_image_mod, "_write_tgp_sequences", side_effect=_capture),
-                patch.object(PILImage.Image, "save", autospec=True, side_effect=orig_save) as spy_save,
+                patch.object(
+                    PILImage.Image, "save", autospec=True, side_effect=orig_save
+                ) as spy_save,
             ):
                 app = _TGPApp()
                 async with app.run_test(size=(120, 30)) as pilot:
@@ -237,9 +239,7 @@ class TestFastTGPImage:
                     assert viewer._zoom_debounce_seconds() == pytest.approx(0.016)
                     engine = PDFEngine(pdf_file)
                     try:
-                        with patch.object(
-                            engine, "_render_with_pdf2image", return_value=None
-                        ):
+                        with patch.object(engine, "_render_with_pdf2image", return_value=None):
                             viewer.load_pdf(engine)
                             await app.workers.wait_for_complete()
 
@@ -266,11 +266,7 @@ class TestFastTGPImage:
                             for _ in range(4):
                                 viewer.zoom_out()
                                 await pilot.pause(0.04)
-                            all_cmds = [
-                                _parse_tgp_cmd(s)
-                                for batch in batches
-                                for s in batch
-                            ]
+                            all_cmds = [_parse_tgp_cmd(s) for batch in batches for s in batch]
                             assert all_cmds
                             assert all(p.get("a") != "t" for p, _ in all_cmds)
                             assert all(p.get("d") != "I" for p, _ in all_cmds)
@@ -392,9 +388,7 @@ class TestFastTGPImage:
                     viewer = app.query_one(PDFViewer)
                     engine = PDFEngine(pdf_file)
                     try:
-                        with patch.object(
-                            engine, "_render_with_pdf2image", return_value=None
-                        ):
+                        with patch.object(engine, "_render_with_pdf2image", return_value=None):
                             viewer.load_pdf(engine)
                             await app.workers.wait_for_complete()
                             scroll = viewer.query_one("#pdf-scroll")
@@ -414,9 +408,7 @@ class TestFastTGPImage:
                                 target_state = (img.region.x, img.region.width, img.region.height)
                                 assert target_state != prev_state
                                 changed = [
-                                    (x, w, h)
-                                    for _, x, w, h, _ in frames
-                                    if (x, w, h) != prev_state
+                                    (x, w, h) for _, x, w, h, _ in frames if (x, w, h) != prev_state
                                 ]
                                 # Every frame showing the zoom update must already match the settled (x, w, h)
                                 assert all(state == target_state for state in changed)
@@ -463,9 +455,7 @@ class TestFastTGPImage:
             texts = [seg.text for seg in rendered.segments if seg.text != "\n"]
             assert texts
             assert all(
-                unicodedata.east_asian_width(ch) in ("N", "Na")
-                for text in texts
-                for ch in text
+                unicodedata.east_asian_width(ch) in ("N", "Na") for text in texts for ch in text
             )
             if vertical:
                 assert any("▐" in seg.text for seg in rendered.segments)
@@ -499,9 +489,7 @@ class TestFastTGPImage:
         async def _run() -> None:
             with patch(
                 "aura.rag.RAGService.get_index_status",
-                return_value=SimpleNamespace(
-                    exists=True, ready=True, stale=False, chunk_count=1
-                ),
+                return_value=SimpleNamespace(exists=True, ready=True, stale=False, chunk_count=1),
             ):
                 app = AuraApp(file_path=pdf_file, config=AppConfig())
                 async with app.run_test(size=(120, 25)) as pilot:
@@ -528,9 +516,7 @@ class TestFastTGPImage:
                     assert app.screen.show_vertical_scrollbar is False
 
                     # ScrollTo tracks instantaneously without 0.1s easing animation fighting
-                    with patch.object(
-                        scroll, "scroll_to", wraps=scroll.scroll_to
-                    ) as spy_scroll_to:
+                    with patch.object(scroll, "scroll_to", wraps=scroll.scroll_to) as spy_scroll_to:
                         scroll.post_message(ScrollTo(y=12, animate=True))
                         await pilot.pause()
                         assert scroll.scroll_y == pytest.approx(12.0)
@@ -570,9 +556,7 @@ class TestTGPResourceSafety:
 
         import textual_image.renderable.tgp as tgp_mod
 
-        with patch.object(
-            tgp_mod.Image, "_image_id_counter", itertools.count(2**32 - 1)
-        ):
+        with patch.object(tgp_mod.Image, "_image_id_counter", itertools.count(2**32 - 1)):
             ids = [tgp_image_mod._next_terminal_image_id() for _ in range(3)]
         assert ids == [2**32 - 1, 1, 2]
         assert all(1 <= i <= 0xFFFFFFFF for i in ids)

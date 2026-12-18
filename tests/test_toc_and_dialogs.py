@@ -30,9 +30,7 @@ class _DialogHostApp(App):
         super().__init__()
         self.search_requests: list[SearchDialog.SearchRequested] = []
 
-    def on_search_dialog_search_requested(
-        self, event: SearchDialog.SearchRequested
-    ) -> None:
+    def on_search_dialog_search_requested(self, event: SearchDialog.SearchRequested) -> None:
         self.search_requests.append(event)
 
 
@@ -103,9 +101,7 @@ class TestFileDialogMarkupEscaping:
         escaped = _escape_markup("doc [unclosed [")
         assert escaped.count(r"\[") == 2
 
-    def test_recent_file_item_with_unclosed_bracket_renders_safely(
-        self, tmp_path: Path
-    ) -> None:
+    def test_recent_file_item_with_unclosed_bracket_renders_safely(self, tmp_path: Path) -> None:
         recent = [
             RecentFile(
                 path=str(tmp_path / "draft [unclosed [1.pdf"),
@@ -200,7 +196,9 @@ class TestSearchDialogRequestTracking:
                 search_input.value = "alpha"
                 await pilot.press("enter")
                 await pilot.pause()
-                dialog.show_results([(1, "alpha match")], request_id=app.search_requests[-1].request_id)
+                dialog.show_results(
+                    [(1, "alpha match")], request_id=app.search_requests[-1].request_id
+                )
                 await pilot.pause()
                 assert lv.display is True
                 assert len(lv.children) == 1
@@ -218,7 +216,9 @@ class TestSearchDialogRequestTracking:
                 assert app.search_requests[-1].case_sensitive is True
 
                 # Populate results again, then clear input -> stale results must disappear.
-                dialog.show_results([(2, "alpha case")], request_id=app.search_requests[-1].request_id)
+                dialog.show_results(
+                    [(2, "alpha case")], request_id=app.search_requests[-1].request_id
+                )
                 await pilot.pause()
                 assert lv.display is True
 

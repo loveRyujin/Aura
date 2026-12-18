@@ -89,7 +89,9 @@ class BookmarksScreen(ModalScreen[int | BookmarkAction | None]):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="bookmarks-container"):
-            yield Label("Bookmarks (Enter: jump, e: note/edit, d: delete, x: export)", id="bookmarks-title")
+            yield Label(
+                "Bookmarks (Enter: jump, e: note/edit, d: delete, x: export)", id="bookmarks-title"
+            )
             if self._bookmarks:
                 with ListView(id="bookmarks-list"):
                     for item in self._bookmarks:

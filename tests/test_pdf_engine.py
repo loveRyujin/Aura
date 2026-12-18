@@ -109,11 +109,11 @@ class TestPDFEngineTOCAndSections:
         pages = [f"Content for page {i}" for i in range(25)]
         # PyMuPDF TOC is 1-based page numbers.
         toc = [
-            [1, "Chapter 1", 3],    # 0-based page 2
-            [1, "Chapter 2", 8],    # 0-based page 7
+            [1, "Chapter 1", 3],  # 0-based page 2
+            [1, "Chapter 2", 8],  # 0-based page 7
             [2, "Section 2.1", 8],  # same page as Chapter 2
-            [2, "Section 2.2", 10], # 0-based page 9
-            [1, "Chapter 3", 12],   # 0-based page 11..24 (14 pages)
+            [2, "Section 2.2", 10],  # 0-based page 9
+            [1, "Chapter 3", 12],  # 0-based page 11..24 (14 pages)
         ]
         pdf_file = _create_pdf(tmp_path / "toc.pdf", pages, toc=toc)
         engine = PDFEngine(pdf_file)
@@ -225,9 +225,7 @@ class TestPDFEngineLRUCaches:
 
 
 class TestPDFEngineSearchAndConcurrency:
-    def test_search_text_normal_and_fallback_when_find_misses(
-        self, tmp_path: Path
-    ) -> None:
+    def test_search_text_normal_and_fallback_when_find_misses(self, tmp_path: Path) -> None:
         long_prefix = "Prefixwords " * 8  # > 80 chars
         pages = [
             "Introductory text discussing quantum entanglement in detail.",
@@ -335,7 +333,9 @@ class TestPDFViewerAsyncAndEviction:
 
                     viewer.current_page = 2
                     stale_seq = viewer._image_render_seq
-                    with patch("aura.widgets.pdf_viewer.asyncio.to_thread", side_effect=_fake_to_thread):
+                    with patch(
+                        "aura.widgets.pdf_viewer.asyncio.to_thread", side_effect=_fake_to_thread
+                    ):
                         await viewer._render_image_async(stale_seq)
                     assert img_widget.image is first_img
 
@@ -416,9 +416,7 @@ class TestPDFViewerAsyncAndEviction:
 
 
 class TestLockFreeMetadataAndChunkerIsolation:
-    def test_metadata_and_cache_checks_do_not_block_on_doc_lock(
-        self, tmp_path: Path
-    ) -> None:
+    def test_metadata_and_cache_checks_do_not_block_on_doc_lock(self, tmp_path: Path) -> None:
         pages = [f"Page {i} content" for i in range(4)]
         toc = [[1, "Intro", 1], [1, "Chapter 2", 3]]
         pdf_file = _create_pdf(tmp_path / "lockfree.pdf", pages, toc=toc)
@@ -574,9 +572,7 @@ def _create_epub(path: Path) -> Path:
 
 
 class TestSearchOptionsAndFormats:
-    def test_search_case_sensitive_and_regex_and_invalid_regex(
-        self, tmp_path: Path
-    ) -> None:
+    def test_search_case_sensitive_and_regex_and_invalid_regex(self, tmp_path: Path) -> None:
         pages = [
             "apple Banana item_10",
             "Apple banana item_25",
@@ -591,9 +587,7 @@ class TestSearchOptionsAndFormats:
             regex_hits = engine.search_text(r"item_\d+", regex=True)
             assert [p for p, _ in regex_hits] == [0, 1]
 
-            case_regex_hits = engine.search_text(
-                r"\bApple\b", case_sensitive=True, regex=True
-            )
+            case_regex_hits = engine.search_text(r"\bApple\b", case_sensitive=True, regex=True)
             assert [p for p, _ in case_regex_hits] == [1]
 
             with pytest.raises(ValueError, match="Invalid regex"):
@@ -783,9 +777,7 @@ class TestPDFEngineSafetyAndEdgeCases:
         with pytest.raises(ValueError, match="Document contains no pages"):
             PDFEngine(empty_cbz)
 
-    def test_get_section_for_page_skips_unlinked_toc_entries(
-        self, tmp_path: Path
-    ) -> None:
+    def test_get_section_for_page_skips_unlinked_toc_entries(self, tmp_path: Path) -> None:
         pages = [f"Page {i}" for i in range(10)]
         # PyMuPDF stores -1 for unlinked TOC items -> TOCEntry.page == -2.
         toc = [
@@ -806,9 +798,7 @@ class TestPDFEngineSafetyAndEdgeCases:
         finally:
             engine.close()
 
-    def test_full_and_range_text_closed_guard_and_fallback(
-        self, tmp_path: Path
-    ) -> None:
+    def test_full_and_range_text_closed_guard_and_fallback(self, tmp_path: Path) -> None:
         pages = ["Alpha page zero", "Beta page one", "Gamma page two"]
         pdf_file = _create_pdf(tmp_path / "text_guard.pdf", pages)
         engine = PDFEngine(pdf_file)

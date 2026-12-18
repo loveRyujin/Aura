@@ -49,9 +49,7 @@ def render_book_notes_markdown(
     normalized_source = normalize_path(book_path) if book_path else ""
     timestamp = exported_at or datetime.now(UTC).isoformat()
     selected_bookmarks = (
-        sorted(bookmarks, key=lambda b: (b.page, b.created_at))
-        if include_bookmarks
-        else []
+        sorted(bookmarks, key=lambda b: (b.page, b.created_at)) if include_bookmarks else []
     )
     qa_pairs = extract_qa_pairs(sessions, only_pinned=only_pinned_qa)
 

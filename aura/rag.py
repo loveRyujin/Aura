@@ -25,6 +25,7 @@ def _effective_index_dir() -> Path:
         return _INDEX_DIR
     return get_index_dir()
 
+
 _EMBED_BATCH = 50
 
 
@@ -95,12 +96,9 @@ class RAGService:
         stored_mtime = store.get_metadata("file_mtime")
         chunk_count = int(store.get_metadata("chunk_count") or "0")
         current_mtime = self._file_mtime(normalized)
-        mtime_stale = (
-            current_mtime is not None and stored_mtime != current_mtime
-        )
+        mtime_stale = current_mtime is not None and stored_mtime != current_mtime
         config_stale = any(
-            store.get_metadata(key) != value
-            for key, value in self._expected_metadata().items()
+            store.get_metadata(key) != value for key, value in self._expected_metadata().items()
         )
         stale = mtime_stale or config_stale
         return IndexStatus(
@@ -208,9 +206,7 @@ class RAGService:
         except Exception:
             results = await asyncio.to_thread(store.search_fts, query, k)
         else:
-            results = await asyncio.to_thread(
-                store.search_hybrid, query, query_emb, k
-            )
+            results = await asyncio.to_thread(store.search_hybrid, query, query_emb, k)
         return [
             RetrievedChunk(
                 text=r.text,

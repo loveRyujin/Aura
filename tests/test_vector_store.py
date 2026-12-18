@@ -233,7 +233,9 @@ class TestVectorStore:
             with ThreadPoolExecutor(max_workers=4) as pool:
                 outcomes = list(pool.map(_worker, range(12)))
 
-            assert all(indexed and val is not None and count == 1 for indexed, val, count in outcomes)
+            assert all(
+                indexed and val is not None and count == 1 for indexed, val, count in outcomes
+            )
             store.close()
 
     def test_fts_search_and_punctuation_safety(self):

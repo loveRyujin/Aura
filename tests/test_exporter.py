@@ -78,7 +78,7 @@ class TestMarkdownExporter:
             only_pinned_qa=True,
             exported_at="2026-12-13T12:00:00Z",
         )
-        assert "---\ntitle: \"Deep Learning\"" in md
+        assert '---\ntitle: "Deep Learning"' in md
         assert "bookmarks_count: 2" in md
         assert "qa_count: 1" in md
         assert "### p.2 — Intro" in md

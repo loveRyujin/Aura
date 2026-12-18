@@ -110,9 +110,7 @@ class TestPDFViewerZeroPage:
 
 
 class TestPDFViewerContinuousScroll:
-    def test_eviction_and_upward_load_ahead_keep_viewport_anchored(
-        self, tmp_path: Path
-    ) -> None:
+    def test_eviction_and_upward_load_ahead_keep_viewport_anchored(self, tmp_path: Path) -> None:
         page_body = "\n\n".join(
             f"Paragraph {n} with enough text to occupy vertical lines in terminal."
             for n in range(4)
@@ -275,9 +273,7 @@ class TestPDFViewerContinuousScroll:
                         side_effect=_blocked_to_thread,
                     ):
                         stale_task = asyncio.create_task(
-                            viewer._load_dynamic_pages_async(
-                                engine, [0, 1], stale_seq
-                            )
+                            viewer._load_dynamic_pages_async(engine, [0, 1], stale_seq)
                         )
                         await asyncio.wait_for(started.wait(), timeout=5.0)
 
@@ -306,15 +302,9 @@ class TestHighlightMarkdownEdgeCases:
         )
 
         # Fenced code blocks (backticks, nested 4-backtick fences, and tildes)
-        fenced = (
-            "````md\n```\naura\n```\n````\n"
-            "~~~python\n# aura\n~~~\n"
-            "Plain aura."
-        )
+        fenced = "````md\n```\naura\n```\n````\n~~~python\n# aura\n~~~\nPlain aura."
         assert highlight_markdown(fenced, "aura") == (
-            "````md\n```\naura\n```\n````\n"
-            "~~~python\n# aura\n~~~\n"
-            "Plain **`aura`**."
+            "````md\n```\naura\n```\n````\n~~~python\n# aura\n~~~\nPlain **`aura`**."
         )
 
         # Autolinks (<https://...> and <mailto:...>)
@@ -348,7 +338,9 @@ class TestHighlightMarkdownEdgeCases:
         assert highlight_markdown(blocks, "-") == blocks
         assert highlight_markdown(blocks, ":") == blocks
         hl_blocks = highlight_markdown(blocks, "aura")
-        assert hl_blocks.startswith("# **`aura`** heading\n> **`aura`** quote\n>> nested **`aura`**")
+        assert hl_blocks.startswith(
+            "# **`aura`** heading\n> **`aura`** quote\n>> nested **`aura`**"
+        )
         assert "\n| --- | :---: |\n" in hl_blocks
 
         # Matches spanning newlines highlight each non-empty line separately
@@ -374,9 +366,7 @@ class TestPDFViewerNarrowZoomAndJumpHistory:
                 viewer = app.query_one(PDFViewer)
                 engine = PDFEngine(pdf_file)
                 try:
-                    with patch.object(
-                        engine, "_render_with_pdf2image", return_value=None
-                    ):
+                    with patch.object(engine, "_render_with_pdf2image", return_value=None):
                         viewer.load_pdf(engine)
                         await app.workers.wait_for_complete()
 
@@ -424,9 +414,7 @@ class TestPDFViewerNarrowZoomAndJumpHistory:
 
         asyncio.run(_run())
 
-    def test_jump_back_and_forward_skip_current_and_invalid_entries(
-        self, tmp_path: Path
-    ) -> None:
+    def test_jump_back_and_forward_skip_current_and_invalid_entries(self, tmp_path: Path) -> None:
         pages = [f"Page {i}" for i in range(6)]
         pdf_file = _create_pdf(tmp_path / "jump_dedup.pdf", pages)
 
@@ -608,9 +596,7 @@ class TestPhase1ReadableWidthAndImageFit:
         asyncio.run(_run_wide())
         asyncio.run(_run_narrow())
 
-    def test_image_fit_page_cycle_center_and_horizontal_pan(
-        self, tmp_path: Path
-    ) -> None:
+    def test_image_fit_page_cycle_center_and_horizontal_pan(self, tmp_path: Path) -> None:
         pdf_path = tmp_path / "aspect_mix.pdf"
         doc = pymupdf.open()
         p0 = doc.new_page(width=600, height=850)
@@ -626,9 +612,7 @@ class TestPhase1ReadableWidthAndImageFit:
                 viewer = app.query_one(PDFViewer)
                 engine = PDFEngine(pdf_path)
                 try:
-                    with patch.object(
-                        engine, "_render_with_pdf2image", return_value=None
-                    ):
+                    with patch.object(engine, "_render_with_pdf2image", return_value=None):
                         viewer.load_pdf(engine)
                         await app.workers.wait_for_complete()
                         viewer.view_mode = ViewMode.IMAGE
@@ -692,12 +676,12 @@ class TestPhase1ReadableWidthAndImageFit:
                         assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
 
                         # TGP 290-cell safety clamp protects oversized viewports vertically & horizontally
-                        viewer._apply_image_zoom_styles(
-                            cols=400, rows=120, img_w=600, img_h=850
-                        )
+                        viewer._apply_image_zoom_styles(cols=400, rows=120, img_w=600, img_h=850)
                         clamped_w = img.styles.width.value
                         assert 20 <= clamped_w <= viewer._MAX_TGP_CELLS
-                        assert (clamped_w / viewer._cell_aspect_ratio()) * (850 / 600) <= viewer._MAX_TGP_CELLS
+                        assert (clamped_w / viewer._cell_aspect_ratio()) * (
+                            850 / 600
+                        ) <= viewer._MAX_TGP_CELLS
 
                         # 'f' toggles cleanly between FIT-W and FIT-P
                         viewer.toggle_fit_mode()
@@ -747,9 +731,7 @@ class TestPhase1ReadableWidthAndImageFit:
                 viewer = app.query_one(PDFViewer)
                 engine = PDFEngine(pdf_file)
                 try:
-                    with patch.object(
-                        engine, "_render_with_pdf2image", return_value=None
-                    ):
+                    with patch.object(engine, "_render_with_pdf2image", return_value=None):
                         viewer.load_pdf(engine)
                         await app.workers.wait_for_complete()
                         viewer.view_mode = ViewMode.IMAGE
@@ -785,9 +767,7 @@ class TestPhase1ReadableWidthAndImageFit:
                     with ScrollableContainer(id="s"):
                         yield FastTGP(id="img")
 
-            with patch.object(
-                tgp_image_mod, "_write_tgp_sequences", side_effect=_spy_write
-            ):
+            with patch.object(tgp_image_mod, "_write_tgp_sequences", side_effect=_spy_write):
                 app = _TGPApp()
                 async with app.run_test(size=(120, 30)) as pilot:
                     img = app.query_one("#img", FastTGP)
@@ -867,9 +847,7 @@ class TestPhase2SpreadLayout:
                     right_md = viewer.query_one("#pdf-spread-right", Markdown)
                     assert "page_1" in left_md._markdown
                     assert "page_2" in right_md._markdown
-                    assert "Page 2 / 5" in str(
-                        viewer.query_one("#spread-left-sep", Static).content
-                    )
+                    assert "Page 2 / 5" in str(viewer.query_one("#spread-left-sep", Static).content)
                     assert "Page 3 / 5" in str(
                         viewer.query_one("#spread-right-sep", Static).content
                     )
@@ -920,9 +898,7 @@ class TestPhase2SpreadLayout:
 
         asyncio.run(_run())
 
-    def test_image_spread_composite_and_responsive_fallback(
-        self, tmp_path: Path
-    ) -> None:
+    def test_image_spread_composite_and_responsive_fallback(self, tmp_path: Path) -> None:
         pages = [f"Spread image page {i}" for i in range(4)]
         pdf_file = _create_pdf(tmp_path / "spread_img.pdf", pages)
 
@@ -930,14 +906,10 @@ class TestPhase2SpreadLayout:
             app = _ViewerApp()
             async with app.run_test(size=(140, 30)) as pilot:
                 viewer = app.query_one(PDFViewer)
-                viewer.configure_defaults(
-                    UIConfig(default_layout="single", spread_min_width=110)
-                )
+                viewer.configure_defaults(UIConfig(default_layout="single", spread_min_width=110))
                 engine = PDFEngine(pdf_file)
                 try:
-                    with patch.object(
-                        engine, "_render_with_pdf2image", return_value=None
-                    ):
+                    with patch.object(engine, "_render_with_pdf2image", return_value=None):
                         viewer.load_pdf(engine)
                         await app.workers.wait_for_complete()
 
@@ -1035,9 +1007,7 @@ class TestEvictionFrameConsistency:
 
 
 class TestSpreadPrefetchPreencode:
-    def test_half_width_spread_pages_are_not_png_preencoded(
-        self, tmp_path: Path
-    ) -> None:
+    def test_half_width_spread_pages_are_not_png_preencoded(self, tmp_path: Path) -> None:
         pages = [f"Spread image page {i}" for i in range(8)]
         pdf_file = _create_pdf(tmp_path / "spread_prefetch.pdf", pages)
         encoded: list[tuple[int, int]] = []
@@ -1051,9 +1021,7 @@ class TestSpreadPrefetchPreencode:
             app = _ViewerApp()
             async with app.run_test(size=(140, 30)) as pilot:
                 viewer = app.query_one(PDFViewer)
-                viewer.configure_defaults(
-                    UIConfig(default_layout="spread", spread_min_width=110)
-                )
+                viewer.configure_defaults(UIConfig(default_layout="spread", spread_min_width=110))
                 engine = PDFEngine(pdf_file)
                 try:
                     with (
@@ -1075,9 +1043,7 @@ class TestSpreadPrefetchPreencode:
                             200, (viewer._get_image_render_width(spread=True) - 12) // 2
                         )
                         # Prefetch warmed the half-width page cache...
-                        assert any(
-                            engine.is_image_cached(p, half_width) for p in range(8)
-                        )
+                        assert any(engine.is_image_cached(p, half_width) for p in range(8))
                         # ...but only composited spreads / full-width pages got encoded.
                         assert encoded
                         assert all(w != half_width for w, _h in encoded)
