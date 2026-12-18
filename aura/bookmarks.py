@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import json
-import os
-import tempfile
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from aura.paths import atomic_write_json as _atomic_write_json
 from aura.paths import normalize_path as _normalize_path
 
 if TYPE_CHECKING:
@@ -18,29 +18,6 @@ if TYPE_CHECKING:
     from aura.storage import AuraDatabase
 
 _DEFAULT_PATH = Path.home() / ".config" / "aura" / "bookmarks.json"
-
-
-def _atomic_write_json(target: Path, data: object) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(data, ensure_ascii=False, indent=2)
-    fd, tmp_name = tempfile.mkstemp(
-        dir=target.parent,
-        prefix=f".{target.name}.",
-        suffix=".tmp",
-    )
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, target)
-    except Exception:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
 
 
 @dataclass
@@ -263,47 +240,26 @@ class BookmarkManager:
     ) -> Bookmark:
         """Create or update a bookmark with optional note and excerpt."""
         target = _normalize_path(book_path)
-        if self._db is not None:
-            with self._db.lock:
-                existing = self.get_bookmark(target, page)
-                if existing is not None:
-                    final_title = title.strip() or existing.title.strip() or f"p.{page + 1}"
-                    updated = self.update_bookmark(
-                        target,
-                        page,
-                        final_title,
-                        note=note,
-                        excerpt=excerpt,
-                    )
-                    assert updated is not None
-                    return updated
-                return self.add_bookmark(
+        with self._db.lock if self._db is not None else nullcontext():
+            existing = self.get_bookmark(target, page)
+            if existing is not None:
+                final_title = title.strip() or existing.title.strip() or f"p.{page + 1}"
+                updated = self.update_bookmark(
                     target,
                     page,
-                    title,
+                    final_title,
                     note=note,
                     excerpt=excerpt,
                 )
-
-        existing = self.get_bookmark(target, page)
-        if existing is not None:
-            final_title = title.strip() or existing.title.strip() or f"p.{page + 1}"
-            updated = self.update_bookmark(
+                assert updated is not None
+                return updated
+            return self.add_bookmark(
                 target,
                 page,
-                final_title,
+                title,
                 note=note,
                 excerpt=excerpt,
             )
-            assert updated is not None
-            return updated
-        return self.add_bookmark(
-            target,
-            page,
-            title,
-            note=note,
-            excerpt=excerpt,
-        )
 
     def remove_bookmark(self, book_path: str, page: int) -> bool:
         target = _normalize_path(book_path)

@@ -64,6 +64,7 @@ class AuraDatabase:
                 try:
                     conn.row_factory = sqlite3.Row
                     conn.execute("PRAGMA journal_mode=WAL")
+                    conn.execute("PRAGMA synchronous=NORMAL")
                     conn.execute("PRAGMA foreign_keys=ON")
                     self._ensure_schema(conn)
                     if self._auto_migrate and self._legacy_dir is not None:
@@ -128,10 +129,6 @@ class AuraDatabase:
         )
         conn.commit()
 
-    def _get_meta(self, conn: sqlite3.Connection, key: str) -> str | None:
-        row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
-        return str(row["value"]) if row else None
-
     def _set_meta(self, conn: sqlite3.Connection, key: str, value: str) -> None:
         conn.execute(
             "INSERT INTO meta (key, value) VALUES (?, ?) "
@@ -144,19 +141,33 @@ class AuraDatabase:
         if not legacy_dir.exists():
             return counts
 
-        if self._get_meta(conn, "migrated_bookmarks") != "1":
+        migrated = {
+            str(row["key"])
+            for row in conn.execute(
+                "SELECT key FROM meta WHERE key IN "
+                "('migrated_bookmarks', 'migrated_sessions', 'migrated_recent') "
+                "AND value = '1'"
+            ).fetchall()
+        }
+        changed = False
+
+        if "migrated_bookmarks" not in migrated:
             counts["bookmarks"] = self._import_legacy_bookmarks(conn, legacy_dir / "bookmarks.json")
             self._set_meta(conn, "migrated_bookmarks", "1")
+            changed = True
 
-        if self._get_meta(conn, "migrated_sessions") != "1":
+        if "migrated_sessions" not in migrated:
             counts["sessions"] = self._import_legacy_sessions(conn, legacy_dir / "sessions")
             self._set_meta(conn, "migrated_sessions", "1")
+            changed = True
 
-        if self._get_meta(conn, "migrated_recent") != "1":
+        if "migrated_recent" not in migrated:
             counts["recent"] = self._import_legacy_recent(conn, legacy_dir / "recent_files.json")
             self._set_meta(conn, "migrated_recent", "1")
+            changed = True
 
-        conn.commit()
+        if changed:
+            conn.commit()
         return counts
 
     def migrate_legacy_json(self, legacy_dir: Path | None = None) -> dict[str, int]:

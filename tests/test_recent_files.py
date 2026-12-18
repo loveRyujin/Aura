@@ -102,10 +102,41 @@ class TestRecentFileManager:
             def fail_replace(src, dst):
                 raise OSError("simulated replace failure")
 
-            monkeypatch.setattr("aura.recent_files.os.replace", fail_replace)
+            monkeypatch.setattr("aura.paths.os.replace", fail_replace)
 
             with pytest.raises(OSError):
                 mgr.update_progress(str(book), 9)
 
             assert list(Path(tmpdir).glob("*.tmp")) == []
             assert RecentFileManager(recent_path).list_recent()[0].current_page == 2
+
+    def test_list_recent_short_circuits_exists_checks_at_limit(self, monkeypatch):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            recent_path = Path(tmpdir) / "recent.json"
+            books = []
+            for idx in range(5):
+                b = Path(tmpdir) / f"book_{idx}.pdf"
+                b.write_text("test")
+                books.append(b)
+
+            mgr = RecentFileManager(recent_path)
+            for b in books:
+                mgr.record_open(str(b), current_page=1)
+
+            orig_exists = Path.exists
+            checked: list[Path] = []
+
+            def counted_exists(self: Path) -> bool:
+                if self in books:
+                    checked.append(self)
+                return orig_exists(self)
+
+            monkeypatch.setattr(Path, "exists", counted_exists)
+
+            assert mgr.list_recent(limit=0) == []
+            assert mgr.list_recent(limit=-3) == []
+            assert checked == []
+
+            top_one = mgr.list_recent(limit=1)
+            assert len(top_one) == 1
+            assert len(checked) == 1

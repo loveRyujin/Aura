@@ -413,3 +413,10 @@ class TestConfigEnvAndSave:
         full_file = tmp_path / "full.toml"
         full_file.write_text('[ui]\ntext_width = "FULL"\n', encoding="utf-8")
         assert AppConfig.load(full_file).ui.text_width == "full"
+
+    def test_save_preserves_0600_mode(self, tmp_path: Path):
+        target = tmp_path / "aura.toml"
+        saved = AppConfig().save(target)
+        assert saved == target
+        if os.name == "posix":
+            assert saved.stat().st_mode & 0o777 == 0o600

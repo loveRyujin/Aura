@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import sqlite3
 import threading
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -92,10 +93,10 @@ class VectorStore:
         )
         self._create_vec_table(conn)
         self._create_fts_table(conn)
-        chunk_row = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()
-        if chunk_row and chunk_row[0] > 0:
-            fts_row = conn.execute("SELECT COUNT(*) FROM chunks_fts").fetchone()
-            if not fts_row or fts_row[0] == 0:
+        has_chunks = conn.execute("SELECT 1 FROM chunks LIMIT 1").fetchone() is not None
+        if has_chunks:
+            has_fts = conn.execute("SELECT 1 FROM chunks_fts LIMIT 1").fetchone() is not None
+            if not has_fts:
                 conn.execute(
                     "INSERT INTO chunks_fts (rowid, text, section) "
                     "SELECT id, text, section FROM chunks"
@@ -107,33 +108,56 @@ class VectorStore:
             if not self._db_path.exists():
                 return False
             conn = self._get_conn()
-            row = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()
-            return bool(row and row[0] > 0)
+            return conn.execute("SELECT 1 FROM chunks LIMIT 1").fetchone() is not None
 
     def add_chunks(
         self,
-        chunks: list[Chunk],
-        embeddings: list[list[float]],
+        chunks: Sequence[Chunk],
+        embeddings: Sequence[Sequence[float]] | np.ndarray,
+        *,
+        metadata: Mapping[str, str] | None = None,
     ) -> None:
+        if len(chunks) != len(embeddings):
+            raise ValueError(
+                f"chunks and embeddings length mismatch: {len(chunks)} != {len(embeddings)}"
+            )
+        emb_array = (
+            np.ascontiguousarray(embeddings, dtype=np.float32)
+            if len(chunks) > 0
+            else np.empty((0, self._dimension), dtype=np.float32)
+        )
         with self._lock:
             conn = self._get_conn()
-            for chunk, emb in zip(chunks, embeddings, strict=True):
-                rowid = chunk.chunk_index
-                conn.execute(
-                    "INSERT INTO chunks (id, page, section, text, chunk_index) "
-                    "VALUES (?, ?, ?, ?, ?)",
-                    (rowid, chunk.page_num, chunk.section, chunk.text, rowid),
-                )
-                vec = np.array(emb, dtype=np.float32)
-                conn.execute(
-                    "INSERT INTO vec_chunks (rowid, embedding) VALUES (?, ?)",
-                    (rowid, vec),
-                )
-                conn.execute(
-                    "INSERT INTO chunks_fts (rowid, text, section) VALUES (?, ?, ?)",
-                    (rowid, chunk.text, chunk.section),
-                )
-            conn.commit()
+            with conn:
+                if chunks:
+                    conn.executemany(
+                        "INSERT INTO chunks (id, page, section, text, chunk_index) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        (
+                            (
+                                chunk.chunk_index,
+                                chunk.page_num,
+                                chunk.section,
+                                chunk.text,
+                                chunk.chunk_index,
+                            )
+                            for chunk in chunks
+                        ),
+                    )
+                    conn.executemany(
+                        "INSERT INTO vec_chunks (rowid, embedding) VALUES (?, ?)",
+                        ((chunk.chunk_index, emb_array[i]) for i, chunk in enumerate(chunks)),
+                    )
+                    conn.executemany(
+                        "INSERT INTO chunks_fts (rowid, text, section) VALUES (?, ?, ?)",
+                        ((chunk.chunk_index, chunk.text, chunk.section) for chunk in chunks),
+                    )
+                if metadata:
+                    conn.executemany(
+                        "INSERT INTO metadata (key, value) VALUES (?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        metadata.items(),
+                    )
 
     def set_metadata(self, key: str, value: str) -> None:
         with self._lock:
@@ -154,40 +178,32 @@ class VectorStore:
             ).fetchone()
             return row[0] if row else None
 
-    def _search_vec_rows(
+    def get_all_metadata(self) -> dict[str, str]:
+        with self._lock:
+            conn = self._get_conn()
+            rows = conn.execute("SELECT key, value FROM metadata").fetchall()
+            return {str(row[0]): str(row[1]) for row in rows}
+
+    def _search_vec_ids(
         self,
-        query_embedding: list[float],
+        query_embedding: Sequence[float] | np.ndarray,
         top_k: int,
-    ) -> list[tuple[int, SearchResult]]:
+    ) -> list[tuple[int, float]]:
         if top_k <= 0:
             return []
         conn = self._get_conn()
-        query_vec = np.array(query_embedding, dtype=np.float32)
+        query_vec = np.ascontiguousarray(query_embedding, dtype=np.float32)
         rows = conn.execute(
-            "SELECT v.rowid, v.distance, c.text, c.page, c.section "
-            "FROM vec_chunks v "
-            "JOIN chunks c ON c.id = v.rowid "
-            "WHERE v.embedding MATCH ? AND k = ?",
+            "SELECT rowid, distance FROM vec_chunks WHERE embedding MATCH ? AND k = ?",
             (query_vec, top_k),
         ).fetchall()
-        return [
-            (
-                int(row[0]),
-                SearchResult(
-                    text=row[2],
-                    page_num=row[3],
-                    section=row[4],
-                    distance=float(row[1]),
-                ),
-            )
-            for row in rows
-        ]
+        return [(int(row[0]), float(row[1])) for row in rows]
 
-    def _search_fts_rows(
+    def _search_fts_ids(
         self,
         query: str,
         top_k: int,
-    ) -> list[tuple[int, SearchResult]]:
+    ) -> list[tuple[int, float]]:
         if top_k <= 0:
             return []
         fts_query = _build_fts_query(query)
@@ -196,9 +212,8 @@ class VectorStore:
         conn = self._get_conn()
         try:
             rows = conn.execute(
-                "SELECT f.rowid, bm25(chunks_fts) AS rank, c.text, c.page, c.section "
-                "FROM chunks_fts f "
-                "JOIN chunks c ON c.id = f.rowid "
+                "SELECT rowid, bm25(chunks_fts) AS rank "
+                "FROM chunks_fts "
                 "WHERE chunks_fts MATCH ? "
                 "ORDER BY rank "
                 "LIMIT ?",
@@ -206,18 +221,41 @@ class VectorStore:
             ).fetchall()
         except sqlite3.OperationalError:
             return []
-        return [
-            (
-                int(row[0]),
+        return [(int(row[0]), float(row[1])) for row in rows]
+
+    def _hydrate_results(
+        self,
+        scored_ids: Sequence[tuple[int, float]],
+    ) -> list[SearchResult]:
+        if not scored_ids:
+            return []
+        conn = self._get_conn()
+        unique_ids = list(dict.fromkeys(rid for rid, _ in scored_ids))
+        by_id: dict[int, tuple[str, int, str]] = {}
+        for start in range(0, len(unique_ids), 900):
+            batch = unique_ids[start : start + 900]
+            placeholders = ",".join("?" for _ in batch)
+            rows = conn.execute(
+                f"SELECT id, text, page, section FROM chunks WHERE id IN ({placeholders})",
+                batch,
+            ).fetchall()
+            for row in rows:
+                by_id[int(row[0])] = (row[1], row[2], row[3])
+
+        results: list[SearchResult] = []
+        for rid, distance in scored_ids:
+            if rid not in by_id:
+                continue
+            text, page_num, section = by_id[rid]
+            results.append(
                 SearchResult(
-                    text=row[2],
-                    page_num=row[3],
-                    section=row[4],
-                    distance=float(row[1]),
-                ),
+                    text=text,
+                    page_num=page_num,
+                    section=section,
+                    distance=distance,
+                )
             )
-            for row in rows
-        ]
+        return results
 
     def search(
         self,
@@ -225,7 +263,7 @@ class VectorStore:
         top_k: int = 5,
     ) -> list[SearchResult]:
         with self._lock:
-            return [res for _, res in self._search_vec_rows(query_embedding, top_k)]
+            return self._hydrate_results(self._search_vec_ids(query_embedding, top_k))
 
     def search_fts(
         self,
@@ -234,7 +272,37 @@ class VectorStore:
     ) -> list[SearchResult]:
         """Full-text keyword search over indexed chunks using SQLite FTS5."""
         with self._lock:
-            return [res for _, res in self._search_fts_rows(query, top_k)]
+            if top_k <= 0:
+                return []
+            fts_query = _build_fts_query(query)
+            if not fts_query:
+                return []
+            conn = self._get_conn()
+            try:
+                rows = conn.execute(
+                    "SELECT f.rowid, f.rank, c.text, c.page, c.section "
+                    "FROM ("
+                    "  SELECT rowid, bm25(chunks_fts) AS rank "
+                    "  FROM chunks_fts "
+                    "  WHERE chunks_fts MATCH ? "
+                    "  ORDER BY rank "
+                    "  LIMIT ?"
+                    ") f "
+                    "JOIN chunks c ON c.id = f.rowid "
+                    "ORDER BY f.rank",
+                    (fts_query, top_k),
+                ).fetchall()
+            except sqlite3.OperationalError:
+                return []
+            return [
+                SearchResult(
+                    text=row[2],
+                    page_num=row[3],
+                    section=row[4],
+                    distance=float(row[1]),
+                )
+                for row in rows
+            ]
 
     def search_hybrid(
         self,
@@ -248,21 +316,18 @@ class VectorStore:
             if top_k <= 0:
                 return []
             candidate_k = max(top_k * 3, 15)
-            vec_hits = self._search_vec_rows(query_embedding, candidate_k)
-            fts_hits = self._search_fts_rows(query, candidate_k)
+            vec_hits = self._search_vec_ids(query_embedding, candidate_k)
+            fts_hits = self._search_fts_ids(query, candidate_k)
 
             scores: dict[int, float] = {}
-            results_by_id: dict[int, SearchResult] = {}
             vec_rank: dict[int, int] = {}
 
-            for rank, (rowid, res) in enumerate(vec_hits, start=1):
+            for rank, (rowid, _) in enumerate(vec_hits, start=1):
                 scores[rowid] = scores.get(rowid, 0.0) + 1.0 / (rrf_k + rank)
-                results_by_id[rowid] = res
                 vec_rank[rowid] = rank
 
-            for rank, (rowid, res) in enumerate(fts_hits, start=1):
+            for rank, (rowid, _) in enumerate(fts_hits, start=1):
                 scores[rowid] = scores.get(rowid, 0.0) + 1.0 / (rrf_k + rank)
-                results_by_id.setdefault(rowid, res)
 
             ranked_ids = sorted(
                 scores.keys(),
@@ -273,18 +338,8 @@ class VectorStore:
                 ),
             )[:top_k]
 
-            fused: list[SearchResult] = []
-            for rid in ranked_ids:
-                base = results_by_id[rid]
-                fused.append(
-                    SearchResult(
-                        text=base.text,
-                        page_num=base.page_num,
-                        section=base.section,
-                        distance=round(1.0 / (1.0 + scores[rid]), 6),
-                    )
-                )
-            return fused
+            scored = [(rid, round(1.0 / (1.0 + scores[rid]), 6)) for rid in ranked_ids]
+            return self._hydrate_results(scored)
 
     def clear(self) -> None:
         with self._lock:

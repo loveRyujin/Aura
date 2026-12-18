@@ -2,13 +2,31 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Awaitable, Callable
 from typing import Any
-
-from litellm import aembedding
 
 from aura.config import EmbeddingConfig
 
 _BATCH_SIZE = 50
+_litellm_aembedding: Callable[..., Awaitable[Any]] | None = None
+
+
+def _load_litellm_aembedding() -> Callable[..., Awaitable[Any]]:
+    global _litellm_aembedding
+    if _litellm_aembedding is None:
+        from litellm import aembedding as litellm_aembedding
+
+        _litellm_aembedding = litellm_aembedding
+    return _litellm_aembedding
+
+
+async def aembedding(*args: Any, **kwargs: Any) -> Any:
+    """Lazy wrapper around ``litellm.aembedding`` to avoid importing LiteLLM at startup."""
+    fn = _litellm_aembedding
+    if fn is None:
+        fn = await asyncio.to_thread(_load_litellm_aembedding)
+    return await fn(*args, **kwargs)
 
 
 def _get_item_index(item: Any) -> int | None:

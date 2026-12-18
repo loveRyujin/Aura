@@ -10,6 +10,8 @@ import pytest
 
 from aura.bookmarks import BookmarkManager
 from aura.paths import (
+    atomic_write_json,
+    atomic_write_text,
     get_cache_dir,
     get_config_dir,
     get_config_file,
@@ -49,6 +51,28 @@ class TestXDGPaths:
         assert normalize_path("") == ""
         sample = tmp_path / "sub" / ".." / "book.pdf"
         assert normalize_path(sample) == os.path.abspath(str(sample))
+
+    def test_atomic_write_text_mode_and_cleanup_on_failure(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        target = tmp_path / "nested" / "secret.toml"
+        atomic_write_text(target, "key = 'val'\n", mode=0o600)
+        assert target.read_text(encoding="utf-8") == "key = 'val'\n"
+        if os.name == "posix":
+            assert target.stat().st_mode & 0o777 == 0o600
+
+        json_target = tmp_path / "nested" / "data.json"
+        atomic_write_json(json_target, {"ok": True})
+        assert json.loads(json_target.read_text(encoding="utf-8")) == {"ok": True}
+
+        def fail_replace(src: object, dst: object) -> None:
+            raise OSError("boom")
+
+        monkeypatch.setattr("aura.paths.os.replace", fail_replace)
+        with pytest.raises(OSError, match="boom"):
+            atomic_write_text(target, "corrupted")
+        assert list(target.parent.glob("*.tmp")) == []
+        assert target.read_text(encoding="utf-8") == "key = 'val'\n"
 
 
 class TestUnifiedSQLiteStorage:
@@ -227,3 +251,26 @@ class TestUnifiedSQLiteStorage:
         with pytest.raises(RuntimeError, match="schema boom"):
             broken_db.connection()
         assert broken_db._conn is None
+
+    def test_wal_synchronous_normal_and_noop_migration_skips_commit(self, tmp_path: Path):
+        legacy_dir = tmp_path / "legacy"
+        legacy_dir.mkdir()
+        db = AuraDatabase(tmp_path / "aura.db", legacy_dir=legacy_dir)
+        conn = db.connection()
+
+        assert str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower() == "wal"
+        assert int(conn.execute("PRAGMA synchronous").fetchone()[0]) == 1  # NORMAL
+
+        statements: list[str] = []
+        conn.set_trace_callback(statements.append)
+        try:
+            counts = db.migrate_legacy_json(legacy_dir)
+        finally:
+            conn.set_trace_callback(None)
+
+        assert counts == {"bookmarks": 0, "sessions": 0, "recent": 0}
+        meta_selects = [s for s in statements if "FROM meta" in s]
+        commits = [s for s in statements if s.strip().upper().startswith("COMMIT")]
+        assert len(meta_selects) == 1
+        assert commits == []
+        db.close()

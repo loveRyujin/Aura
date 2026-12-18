@@ -4,20 +4,17 @@ from __future__ import annotations
 
 import json
 import os
-import tempfile
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from aura.paths import get_config_file, get_legacy_config_dir
+from aura.paths import atomic_write_text, get_config_file, get_legacy_config_dir, normalize_path
 
 CONFIG_FILENAME = "aura.toml"
 USER_CONFIG_PATH = get_config_file()
 _LEGACY_CONFIG_PATH = get_legacy_config_dir() / CONFIG_FILENAME
-DEFAULT_CONFIG_PATHS = (
-    [Path.cwd() / CONFIG_FILENAME, USER_CONFIG_PATH]
-    if USER_CONFIG_PATH == _LEGACY_CONFIG_PATH
-    else [Path.cwd() / CONFIG_FILENAME, USER_CONFIG_PATH, _LEGACY_CONFIG_PATH]
+DEFAULT_CONFIG_PATHS = list(
+    dict.fromkeys([Path.cwd() / CONFIG_FILENAME, USER_CONFIG_PATH, _LEGACY_CONFIG_PATH])
 )
 _INITIAL_USER_CONFIG_PATH = USER_CONFIG_PATH
 _INITIAL_DEFAULT_CONFIG_PATHS = list(DEFAULT_CONFIG_PATHS)
@@ -32,18 +29,15 @@ def _effective_user_config_path() -> Path:
 def _effective_default_config_paths() -> list[Path]:
     if DEFAULT_CONFIG_PATHS != _INITIAL_DEFAULT_CONFIG_PATHS:
         return list(DEFAULT_CONFIG_PATHS)
-    candidates = [
-        Path.cwd() / CONFIG_FILENAME,
-        _effective_user_config_path(),
-        get_legacy_config_dir() / CONFIG_FILENAME,
-    ]
-    seen: set[Path] = set()
-    unique: list[Path] = []
-    for path in candidates:
-        if path not in seen:
-            seen.add(path)
-            unique.append(path)
-    return unique
+    return list(
+        dict.fromkeys(
+            [
+                Path.cwd() / CONFIG_FILENAME,
+                _effective_user_config_path(),
+                get_legacy_config_dir() / CONFIG_FILENAME,
+            ]
+        )
+    )
 
 
 ENV_API_KEY_MAP: dict[str, str] = {
@@ -89,8 +83,6 @@ class AIConfig:
             return f"ollama/{self.model}"
         if self.provider == "gemini" and not self.model.startswith("gemini/"):
             return f"gemini/{self.model}"
-        if self.provider == "anthropic" and not self.model.startswith("anthropic/"):
-            return self.model
         return self.model
 
     @property
@@ -268,28 +260,8 @@ class AppConfig:
     def save(self, path: Path | None = None) -> Path:
         """Persist configuration atomically to TOML."""
         target_base = path if path is not None else _effective_user_config_path()
-        target = Path(os.path.abspath(os.path.expanduser(str(target_base))))
-        target.parent.mkdir(parents=True, exist_ok=True)
-        content = self.to_toml()
-        fd, tmp_path = tempfile.mkstemp(
-            dir=target.parent,
-            prefix=f".{target.name}.",
-            suffix=".tmp",
-        )
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(content)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp_path, target)
-            try:
-                os.chmod(target, 0o600)
-            except OSError:
-                pass
-        except Exception:
-            if os.path.exists(tmp_path):
-                os.unlink(tmp_path)
-            raise
+        target = Path(normalize_path(target_base))
+        atomic_write_text(target, self.to_toml(), mode=0o600)
         return target
 
     @classmethod

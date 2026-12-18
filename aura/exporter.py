@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 import json
-import os
-import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 
 from aura.bookmarks import Bookmark
-from aura.paths import normalize_path
+from aura.paths import atomic_write_text, normalize_path
 from aura.session import ChatSession
 
 
@@ -133,7 +131,6 @@ def export_book_notes(
 ) -> Path:
     """Render and atomically write reading notes Markdown to *output_path*."""
     target = Path(normalize_path(output_path))
-    target.parent.mkdir(parents=True, exist_ok=True)
     content = render_book_notes_markdown(
         title=title,
         book_path=book_path,
@@ -143,22 +140,5 @@ def export_book_notes(
         only_pinned_qa=only_pinned_qa,
         exported_at=exported_at,
     )
-    fd, tmp_name = tempfile.mkstemp(
-        dir=target.parent,
-        prefix=f".{target.name}.",
-        suffix=".tmp",
-    )
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, target)
-    except Exception:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+    atomic_write_text(target, content)
     return target

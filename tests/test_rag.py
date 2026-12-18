@@ -1,8 +1,11 @@
 """Tests for rag.py - index status and rebuild behavior."""
 
 import asyncio
+import inspect
 import os
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import threading
 from pathlib import Path
@@ -11,6 +14,7 @@ from types import SimpleNamespace
 import pytest
 from litellm.types.utils import Embedding
 
+import aura.embedding as embedding_mod
 from aura.config import EmbeddingConfig
 from aura.embedding import EmbeddingService
 from aura.rag import RAGService, RetrievedChunk
@@ -320,6 +324,235 @@ class TestRAGService:
             raw.close()
             assert "float[768]" in post_schema
 
+    def test_build_index_bounded_concurrency_monotonic_progress_and_order(self):
+        class _MultiPageEngine:
+            def __init__(self, pages: int):
+                self.page_count = pages
+
+            def get_page_markdown(self, page_num: int) -> str:
+                return f"Unique chunk body {page_num}"
+
+            def get_section_for_page(self, page_num: int) -> str:
+                return f"Sec {page_num}"
+
+        class _OutOfOrderEmbedder:
+            def __init__(self) -> None:
+                self.in_flight = 0
+                self.max_in_flight = 0
+                self.calls = 0
+
+            async def embed_texts(self, texts: list[str]) -> list[list[float]]:
+                self.calls += 1
+                self.in_flight += 1
+                self.max_in_flight = max(self.max_in_flight, self.in_flight)
+                # Delay earlier batches longer so later batches finish first
+                first_id = int(texts[0].split()[-1])
+                await asyncio.sleep(0.03 if first_id < 50 else 0.005)
+                self.in_flight -= 1
+                return [[float(int(t.split()[-1])), 1.0, 0.0] for t in texts]
+
+            async def embed_query(self, text: str) -> list[float]:
+                return [0.0, 1.0, 0.0]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            book_path = Path(tmpdir) / "book.pdf"
+            book_path.write_text("test")
+            engine = _MultiPageEngine(175)  # 4 batches (50, 50, 50, 25)
+
+            # Remote provider runs up to 3 batches concurrently with monotonic progress
+            remote_rag = RAGService(EmbeddingConfig(provider="openai", dimension=3))
+            remote_embedder = _OutOfOrderEmbedder()
+            remote_rag._embedder = remote_embedder
+            remote_rag._db_path = lambda _: Path(tmpdir) / "remote.db"
+            progress: list[tuple[int, int]] = []
+
+            count = asyncio.run(
+                remote_rag.build_index(
+                    engine,  # type: ignore[arg-type]
+                    str(book_path),
+                    on_progress=lambda done, total: progress.append((done, total)),
+                )
+            )
+            assert count == 175
+            assert 2 <= remote_embedder.max_in_flight <= 3
+            assert [done for done, _ in progress] == sorted(done for done, _ in progress)
+            assert progress[-1] == (175, 175)
+
+            # Verify exact chunk-to-embedding alignment despite out-of-order completion
+            store = remote_rag._get_store(str(book_path))
+            hits = store.search([174.0, 1.0, 0.0], top_k=1)
+            assert hits[0].text == "Unique chunk body 174"
+            remote_rag.close()
+
+            # Local Ollama stays strictly sequential (max_in_flight == 1)
+            ollama_rag = RAGService(EmbeddingConfig(provider="ollama", dimension=3))
+            ollama_embedder = _OutOfOrderEmbedder()
+            ollama_rag._embedder = ollama_embedder
+            ollama_rag._db_path = lambda _: Path(tmpdir) / "ollama.db"
+            assert asyncio.run(ollama_rag.build_index(engine, str(book_path))) == 175  # type: ignore[arg-type]
+            assert ollama_embedder.max_in_flight == 1
+            ollama_rag.close()
+
+    def test_build_index_429_falls_back_sequentially_without_reembedding_done(self):
+        class _MultiPageEngine:
+            page_count = 160  # 4 batches (50, 50, 50, 10)
+
+            def get_page_markdown(self, page_num: int) -> str:
+                return f"Doc chunk {page_num}"
+
+            def get_section_for_page(self, page_num: int) -> str:
+                return "Sec"
+
+        class _RateLimit429(Exception):
+            status_code = 429
+
+        class _Flaky429Embedder:
+            def __init__(self) -> None:
+                self.in_flight = 0
+                self.triggered_429 = False
+                self.max_in_flight_after_429 = 0
+                self.completed_first_ids: list[int] = []
+
+            async def embed_texts(self, texts: list[str]) -> list[list[float]]:
+                first_id = int(texts[0].split()[-1])
+                self.in_flight += 1
+                try:
+                    if self.triggered_429:
+                        self.max_in_flight_after_429 = max(
+                            self.max_in_flight_after_429, self.in_flight
+                        )
+                    if first_id == 0:
+                        await asyncio.sleep(0.002)
+                        self.completed_first_ids.append(first_id)
+                        return [[float(int(t.split()[-1])), 0.0, 1.0] for t in texts]
+                    if first_id == 50 and not self.triggered_429:
+                        await asyncio.sleep(0.01)
+                        self.triggered_429 = True
+                        raise _RateLimit429("429 Too Many Requests")
+                    await asyncio.sleep(0.03 if not self.triggered_429 else 0.002)
+                    self.completed_first_ids.append(first_id)
+                    return [[float(int(t.split()[-1])), 0.0, 1.0] for t in texts]
+                finally:
+                    self.in_flight -= 1
+
+            async def embed_query(self, text: str) -> list[float]:
+                return [0.0, 0.0, 1.0]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            book_path = Path(tmpdir) / "book.pdf"
+            book_path.write_text("test")
+            rag = RAGService(EmbeddingConfig(provider="openai", dimension=3))
+            embedder = _Flaky429Embedder()
+            rag._embedder = embedder
+            rag._db_path = lambda _: Path(tmpdir) / "index.db"
+            progress: list[int] = []
+
+            count = asyncio.run(
+                rag.build_index(
+                    _MultiPageEngine(),  # type: ignore[arg-type]
+                    str(book_path),
+                    on_progress=lambda done, _tot: progress.append(done),
+                )
+            )
+            assert count == 160
+            assert embedder.triggered_429 is True
+            assert embedder.max_in_flight_after_429 == 1
+            # Batch 0 completed before 429 and was not re-embedded
+            assert embedder.completed_first_ids.count(0) == 1
+            assert progress == sorted(progress)
+            assert progress[-1] == 160
+            rag.close()
+
+    def test_build_index_non_429_error_cancels_sibling_tasks(self):
+        class _MultiPageEngine:
+            page_count = 150  # 3 batches
+
+            def get_page_markdown(self, page_num: int) -> str:
+                return f"Item {page_num}"
+
+            def get_section_for_page(self, page_num: int) -> str:
+                return "Sec"
+
+        class _FailingEmbedder:
+            def __init__(self) -> None:
+                self.cancelled_count = 0
+
+            async def embed_texts(self, texts: list[str]) -> list[list[float]]:
+                first_id = int(texts[0].split()[-1])
+                if first_id == 0:
+                    await asyncio.sleep(0.005)
+                    raise RuntimeError("invalid api key")
+                try:
+                    await asyncio.sleep(5.0)
+                except asyncio.CancelledError:
+                    self.cancelled_count += 1
+                    raise
+                return [[1.0, 0.0, 0.0] for _ in texts]
+
+            async def embed_query(self, text: str) -> list[float]:
+                return [1.0, 0.0, 0.0]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            book_path = Path(tmpdir) / "book.pdf"
+            book_path.write_text("test")
+            rag = RAGService(EmbeddingConfig(provider="openai", dimension=3))
+            embedder = _FailingEmbedder()
+            rag._embedder = embedder
+            rag._db_path = lambda _: Path(tmpdir) / "index.db"
+
+            with pytest.raises(RuntimeError, match="invalid api key"):
+                asyncio.run(rag.build_index(_MultiPageEngine(), str(book_path)))  # type: ignore[arg-type]
+            assert embedder.cancelled_count == 2
+            rag.close()
+
+    def test_build_index_cancel_event_aborts_concurrent_batches(self):
+        class _MultiPageEngine:
+            page_count = 150  # 3 batches
+
+            def get_page_markdown(self, page_num: int) -> str:
+                return f"Cancel chunk {page_num}"
+
+            def get_section_for_page(self, page_num: int) -> str:
+                return "Sec"
+
+        cancel_event = threading.Event()
+
+        class _SlowEmbedder:
+            def __init__(self) -> None:
+                self.cancelled_count = 0
+
+            async def embed_texts(self, texts: list[str]) -> list[list[float]]:
+                first_id = int(texts[0].split()[-1])
+                if first_id == 0:
+                    await asyncio.sleep(0.005)
+                    cancel_event.set()
+                    return [[1.0, 0.0, 0.0] for _ in texts]
+                try:
+                    await asyncio.sleep(5.0)
+                except asyncio.CancelledError:
+                    self.cancelled_count += 1
+                    raise
+                return [[1.0, 0.0, 0.0] for _ in texts]
+
+            async def embed_query(self, text: str) -> list[float]:
+                return [1.0, 0.0, 0.0]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            book_path = Path(tmpdir) / "book.pdf"
+            book_path.write_text("test")
+            rag = RAGService(EmbeddingConfig(provider="openai", dimension=3))
+            embedder = _SlowEmbedder()
+            rag._embedder = embedder
+            rag._db_path = lambda _: Path(tmpdir) / "index.db"
+
+            count = asyncio.run(
+                rag.build_index(_MultiPageEngine(), str(book_path), cancel_event=cancel_event)  # type: ignore[arg-type]
+            )
+            assert count == 0
+            assert embedder.cancelled_count == 2
+            assert rag.has_index(str(book_path)) is False
+            rag.close()
+
 
 class TestEmbeddingService:
     def test_ollama_omits_dimensions_kwarg_while_openai_includes_it(self, monkeypatch):
@@ -415,3 +648,38 @@ class TestEmbeddingService:
 
         with pytest.raises(ValueError, match="no data"):
             asyncio.run(svc.embed_query("hello"))
+
+    def test_embedding_module_defers_litellm_import_and_is_coroutine_fn(self, monkeypatch):
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys, inspect, aura.embedding as e; "
+                "assert 'litellm' not in sys.modules; "
+                "assert inspect.iscoroutinefunction(e.aembedding)",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0
+        assert inspect.iscoroutinefunction(embedding_mod.aembedding)
+
+        load_calls = 0
+
+        async def _fake_real_aembedding(**kwargs):
+            return SimpleNamespace(data=[{"index": 0, "embedding": [0.5, 0.25]}])
+
+        def _fake_loader():
+            nonlocal load_calls
+            load_calls += 1
+            embedding_mod._litellm_aembedding = _fake_real_aembedding
+            return _fake_real_aembedding
+
+        monkeypatch.setattr(embedding_mod, "_litellm_aembedding", None)
+        monkeypatch.setattr(embedding_mod, "_load_litellm_aembedding", _fake_loader)
+
+        svc = EmbeddingService(EmbeddingConfig(provider="ollama", dimension=2))
+        assert asyncio.run(svc.embed_query("one")) == [0.5, 0.25]
+        assert asyncio.run(svc.embed_query("two")) == [0.5, 0.25]
+        assert load_calls == 1

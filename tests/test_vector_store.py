@@ -5,6 +5,9 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import numpy as np
+import pytest
+
 from aura.chunker import Chunk
 from aura.vector_store import SearchResult, VectorStore
 
@@ -333,4 +336,60 @@ class TestVectorStore:
             assert hits[0].page_num == 7
             assert "ALPHA_BETA_99" in hits[0].text
             assert hits[0].distance > 0
+            store.close()
+
+    def test_add_chunks_ndarray_atomic_metadata_and_rollback(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "atomic.db"
+            store = VectorStore(db_path, dimension=3)
+            chunks = [
+                Chunk(text="Alpha chunk", page_num=0, section="S1", chunk_index=0),
+                Chunk(text="Beta chunk", page_num=1, section="S2", chunk_index=1),
+            ]
+            arr = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float32)
+
+            # Length mismatch raises before touching the database
+            with pytest.raises(ValueError, match="length mismatch"):
+                store.add_chunks(chunks, arr[:1], metadata={"chunk_count": "2"})
+            assert store.is_indexed() is False
+            assert store.get_all_metadata() == {}
+
+            # Dimension mismatch inside vec_chunks rolls back chunks & metadata atomically
+            bad_arr = np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32)
+            with pytest.raises(sqlite3.OperationalError):
+                store.add_chunks(chunks, bad_arr, metadata={"chunk_count": "2"})
+            assert store.is_indexed() is False
+            assert store.get_all_metadata() == {}
+
+            # Valid float32 ndarray + metadata commits together in one transaction
+            store.add_chunks(chunks, arr, metadata={"chunk_count": "2", "embedding_model": "m"})
+            assert store.is_indexed() is True
+            assert store.get_all_metadata() == {"chunk_count": "2", "embedding_model": "m"}
+            assert store.search([1.0, 0.0, 0.0], top_k=1)[0].text == "Alpha chunk"
+            # Non-contiguous strided float32 view also works cleanly for vector search
+            strided_query = np.array([1.0, 99.0, 0.0, 99.0, 0.0, 99.0], dtype=np.float32)[::2]
+            assert not strided_query.flags["C_CONTIGUOUS"]
+            assert store.search(strided_query, top_k=1)[0].text == "Alpha chunk"  # type: ignore[arg-type]
+            store.close()
+
+    def test_search_hybrid_and_fts_skip_dangling_rowids(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "dangling.db"
+            store = VectorStore(db_path, dimension=3)
+            chunks = [
+                Chunk(text="Ghost keyword token", page_num=0, section="S1", chunk_index=0),
+                Chunk(text="Surviving keyword token", page_num=1, section="S2", chunk_index=1),
+            ]
+            store.add_chunks(chunks, [[1.0, 0.0, 0.0], [0.8, 0.2, 0.0]])
+
+            # Simulate a corrupted DB where rowid 0 was removed from chunks only
+            conn = store._get_conn()
+            conn.execute("DELETE FROM chunks WHERE id = 0")
+            conn.commit()
+
+            fts_hits = store.search_fts("keyword token", top_k=5)
+            assert [h.text for h in fts_hits] == ["Surviving keyword token"]
+
+            hybrid_hits = store.search_hybrid("keyword token", [1.0, 0.0, 0.0], top_k=5)
+            assert [h.text for h in hybrid_hits] == ["Surviving keyword token"]
             store.close()
