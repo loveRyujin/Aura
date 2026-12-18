@@ -6,15 +6,33 @@ import asyncio
 import base64
 import io
 import re
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
-from litellm import acompletion
-
 from aura.config import AIConfig
 from aura.session import ChatMessage, ChatSession
+
+_litellm_acompletion: Callable[..., Awaitable[Any]] | None = None
+
+
+def _load_litellm_acompletion() -> Callable[..., Awaitable[Any]]:
+    global _litellm_acompletion
+    if _litellm_acompletion is None:
+        from litellm import acompletion as litellm_acompletion
+
+        _litellm_acompletion = litellm_acompletion
+    return _litellm_acompletion
+
+
+async def acompletion(*args: Any, **kwargs: Any) -> Any:
+    """Lazy wrapper around ``litellm.acompletion`` to avoid importing LiteLLM at startup."""
+    fn = _litellm_acompletion
+    if fn is None:
+        fn = await asyncio.to_thread(_load_litellm_acompletion)
+    return await fn(*args, **kwargs)
+
 
 # ── Dynamic system prompt ────────────────────────────────────────
 
@@ -305,11 +323,13 @@ class AIService:
         self._compress_lock = asyncio.Lock()
         self._last_usage = TokenUsage()
         self._session_usage = TokenUsage()
+        self._stream_options_supported: bool = True
 
     # ── Session & config ─────────────────────────────────────────
 
     def update_config(self, config: AIConfig) -> None:
         self._config = config
+        self._stream_options_supported = True
 
     @property
     def model_name(self) -> str:
@@ -358,8 +378,7 @@ class AIService:
     def clear_all(self) -> None:
         self._metadata = PDFMetadata()
         self._session = None
-        self._last_usage = TokenUsage()
-        self._session_usage = TokenUsage()
+        self.reset_session_stats()
 
     # ── Streaming response ───────────────────────────────────────
 
@@ -398,21 +417,14 @@ class AIService:
                 ],
             }
 
-        kwargs: dict[str, Any] = {
-            "model": self._config.resolved_model,
-            "messages": api_messages,
-            "temperature": self._config.temperature,
-            "max_tokens": self._config.max_tokens,
-            "stream": True,
-        }
-        if self._config.provider != "ollama":
+        kwargs = self._completion_kwargs(
+            api_messages,
+            temperature=self._config.temperature,
+            max_tokens=self._config.max_tokens,
+            stream=True,
+        )
+        if self._stream_options_supported and self._config.provider != "ollama":
             kwargs["stream_options"] = {"include_usage": True}
-        api_key = self._config.resolved_api_key
-        if api_key:
-            kwargs["api_key"] = api_key
-        api_base = self._config.resolved_api_base
-        if api_base:
-            kwargs["api_base"] = api_base
 
         full_response: list[str] = []
         captured_usage: TokenUsage | None = None
@@ -421,6 +433,8 @@ class AIService:
                 response = await acompletion(**kwargs)
             except Exception as exc:
                 if "stream_options" in kwargs and _is_unsupported_param_error(exc):
+                    if isinstance(exc, TypeError) or "stream_options" in str(exc).lower():
+                        self._stream_options_supported = False
                     kwargs.pop("stream_options", None)
                     response = await acompletion(**kwargs)
                 else:
@@ -492,24 +506,17 @@ class AIService:
                 )
 
             try:
-                kwargs: dict = {
-                    "model": self._config.resolved_model,
-                    "messages": [
+                kwargs = self._completion_kwargs(
+                    [
                         {
                             "role": "user",
                             "content": _COMPRESS_PROMPT + conversation_text,
                         }
                     ],
-                    "temperature": 0.3,
-                    "max_tokens": 1024,
-                    "stream": False,
-                }
-                api_key = self._config.resolved_api_key
-                if api_key:
-                    kwargs["api_key"] = api_key
-                api_base = self._config.resolved_api_base
-                if api_base:
-                    kwargs["api_base"] = api_base
+                    temperature=0.3,
+                    max_tokens=1024,
+                    stream=False,
+                )
 
                 result = await acompletion(**kwargs)
                 summary = result.choices[0].message.content or ""
@@ -533,6 +540,29 @@ class AIService:
             return True
 
     # ── Internal ─────────────────────────────────────────────────
+
+    def _completion_kwargs(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        temperature: float,
+        max_tokens: int,
+        stream: bool,
+    ) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {
+            "model": self._config.resolved_model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "stream": stream,
+        }
+        api_key = self._config.resolved_api_key
+        if api_key:
+            kwargs["api_key"] = api_key
+        api_base = self._config.resolved_api_base
+        if api_base:
+            kwargs["api_base"] = api_base
+        return kwargs
 
     def _build_system_prompt(self) -> str:
         m = self._metadata

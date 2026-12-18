@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-import re
+from collections.abc import Sequence
+from contextlib import suppress
 
-from rich.markup import escape as escape_markup
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.content import Content
+from textual.css.query import NoMatches
 from textual.events import Key, MouseDown, MouseMove, MouseUp
 from textual.message import Message
 from textual.timer import Timer
@@ -18,22 +20,19 @@ from aura.ai_service import (
     SLASH_COMMANDS,
     ContextScope,
     TokenUsage,
-    expand_slash_command,
     extract_cited_pages,
     linkify_citations,
     parse_citation_href,
     parse_slash_command,
 )
+from aura.markup import escape_markup as _escape_markup
 from aura.rag import RetrievedChunk
-from aura.session import ChatSession
+from aura.session import ChatSession, SessionSummary
 
 MIN_WIDTH = 30
 MAX_WIDTH_RATIO = 0.7
-
-
-def _escape_markup(text: str) -> str:
-    """Escape Rich/Textual markup tags and unclosed opening brackets."""
-    return re.sub(r"(?<!\\)\[", r"\\[", escape_markup(text))
+_STREAM_CHUNK_FREEZE_CHARS = 1600
+_STREAM_SINGLE_LINE_MAX_CHARS = 8192
 
 
 # ── Chat bubble ──────────────────────────────────────────────────
@@ -61,6 +60,104 @@ class ChatBubble(Static):
         border-left: thick $error;
     }
     """
+
+
+class _StreamingBubble(Vertical):
+    """Incremental streaming AI bubble that freezes completed newline chunks."""
+
+    DEFAULT_CSS = """
+    _StreamingBubble {
+        width: 100%;
+        height: auto;
+        padding: 1 2;
+        margin: 0 0 1 0;
+        background: $surface;
+        border-left: thick $success;
+    }
+    _StreamingBubble Static {
+        width: 100%;
+        height: auto;
+        padding: 0;
+        margin: 0;
+    }
+    """
+
+    def __init__(self, model_name: str) -> None:
+        super().__init__(classes="ai-msg")
+        self._model_name = model_name
+        self._tail_chunks: list[str] = []
+        self._tail_len = 0
+        self._has_frozen = False
+        self._tail = Static(self._render_tail("", cursor=True))
+        self._blocks: list[Static] = [self._tail]
+
+    def compose(self) -> ComposeResult:
+        yield from self._blocks
+
+    def _render_tail(
+        self,
+        text: str,
+        *,
+        cursor: bool = False,
+        cancelled: bool = False,
+    ) -> Content:
+        parts: list[str | tuple[str, str]] = []
+        if not self._has_frozen:
+            parts.append((self._model_name, "bold green"))
+            parts.append("\n")
+        if text:
+            parts.append(text)
+        if cursor:
+            parts.append("▍")
+        if cancelled:
+            parts.append("\n")
+            parts.append(("[Cancelled]", "dim italic"))
+        return Content.assemble(*parts)
+
+    def append_text(self, delta: str) -> None:
+        if not delta:
+            return
+        self._tail_chunks.append(delta)
+        self._tail_len += len(delta)
+        self._flush()
+
+    def _flush(self) -> None:
+        combined = "".join(self._tail_chunks)
+        while len(combined) >= _STREAM_CHUNK_FREEZE_CHARS:
+            split_at = combined.rfind("\n")
+            if split_at != -1:
+                frozen = combined[:split_at]
+                combined = combined[split_at + 1 :]
+                self._freeze_and_advance(frozen)
+                continue
+            if len(combined) > _STREAM_SINGLE_LINE_MAX_CHARS:
+                ws = combined.rfind(" ", 0, _STREAM_SINGLE_LINE_MAX_CHARS)
+                cut = ws + 1 if ws > 0 else _STREAM_SINGLE_LINE_MAX_CHARS
+                frozen = combined[:cut]
+                combined = combined[cut:]
+                self._freeze_and_advance(frozen)
+                continue
+            break
+        self._tail_chunks = [combined] if combined else []
+        self._tail_len = len(combined)
+        self._tail.update(self._render_tail(combined, cursor=True))
+
+    def _freeze_and_advance(self, frozen: str) -> None:
+        self._tail.update(self._render_tail(frozen, cursor=False))
+        self._has_frozen = True
+        new_tail = Static()
+        self._tail = new_tail
+        self._blocks.append(new_tail)
+        if self.is_mounted:
+            self.mount(new_tail)
+
+    def mark_cancelled(self, pending_delta: str = "") -> None:
+        if pending_delta:
+            self._tail_chunks.append(pending_delta)
+        combined = "".join(self._tail_chunks)
+        self._tail_chunks = [combined] if combined else []
+        self._tail_len = len(combined)
+        self._tail.update(self._render_tail(combined, cursor=False, cancelled=True))
 
 
 class CitationSelected(Message):
@@ -181,15 +278,12 @@ class SourcePreviewItem(Static):
     """
 
     def __init__(self, chunk: RetrievedChunk) -> None:
-        super().__init__()
         self._chunk = chunk
-
-    def render(self) -> str:
-        snippet = " ".join(self._chunk.text.split())
+        snippet = " ".join(chunk.text.split())
         if len(snippet) > 90:
             snippet = snippet[:87] + "..."
-        sec = f" · {_escape_markup(self._chunk.section[:20])}" if self._chunk.section else ""
-        return f"[b]p.{self._chunk.page_num + 1}[/b]{sec}: {_escape_markup(snippet)}"
+        sec = f" · {_escape_markup(chunk.section[:20])}" if chunk.section else ""
+        super().__init__(f"[b]p.{chunk.page_num + 1}[/b]{sec}: {_escape_markup(snippet)}")
 
     def on_click(self) -> None:
         self.post_message(CitationSelected(self._chunk.page_num))
@@ -290,10 +384,8 @@ class CitationBar(Widget):
 
     def set_pinned(self, pinned: bool) -> None:
         self._pinned = pinned
-        try:
+        with suppress(NoMatches):
             self.query_one(PinChip).set_pinned(pinned)
-        except Exception:
-            pass
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="citation-row"):
@@ -303,18 +395,16 @@ class CitationBar(Widget):
                 yield _SourcesToggle(len(self._sources))
             if self._message_index is not None:
                 yield PinChip(self._message_index, pinned=self._pinned)
-        with Vertical(id="source-list"):
-            for chunk in self._sources:
-                yield SourcePreviewItem(chunk)
+        if self._sources:
+            with Vertical(id="source-list"):
+                for chunk in self._sources:
+                    yield SourcePreviewItem(chunk)
 
     def on__sources_toggle_toggled(self, event: _SourcesToggle.Toggled) -> None:
         event.stop()
         self._expanded = not self._expanded
         self.query_one("#source-list", Vertical).display = self._expanded
-        try:
-            self.query_one(_SourcesToggle).set_expanded(self._expanded)
-        except Exception:
-            pass
+        self.query_one(_SourcesToggle).set_expanded(self._expanded)
 
 
 class _ToolbarButton(Static):
@@ -478,9 +568,13 @@ class SessionItem(Static):
             super().__init__()
             self.session_id = session_id
 
-    def __init__(self, session: ChatSession, is_active: bool = False) -> None:
+    def __init__(self, session: ChatSession | SessionSummary, is_active: bool = False) -> None:
         super().__init__()
-        self._session = session
+        self._session_id = session.id
+        self._title = session.title
+        self._message_count = (
+            session.message_count if isinstance(session, SessionSummary) else len(session.messages)
+        )
         self._is_active = is_active
 
     def on_mount(self) -> None:
@@ -489,12 +583,11 @@ class SessionItem(Static):
 
     def render(self) -> str:
         marker = "▸ " if self._is_active else "  "
-        title = _escape_markup(self._session.title[:30])
-        n = len(self._session.messages)
-        return f"{marker}{title} ({n} msgs)"
+        title = _escape_markup(self._title[:30])
+        return f"{marker}{title} ({self._message_count} msgs)"
 
     def on_click(self) -> None:
-        self.post_message(self.Selected(self._session.id))
+        self.post_message(self.Selected(self._session_id))
 
 
 # ── Drag handle ──────────────────────────────────────────────────
@@ -718,8 +811,11 @@ class AISidebar(Widget):
         self._streaming = False
         self._ready_for_questions = False
         self._has_document = False
-        self._current_bubble: ChatBubble | None = None
+        self._empty_visible = True
+        self._current_bubble: _StreamingBubble | None = None
+        self._stream_scroll: VerticalScroll | None = None
         self._ai_tokens: list[str] = []
+        self._flushed_token_count = 0
         self._stream_flush_pending = False
         self._stream_flush_timer: Timer | None = None
         self._session_list_open = False
@@ -813,25 +909,20 @@ class AISidebar(Widget):
         if not text or self._streaming:
             return
         parsed = parse_slash_command(text)
-        if parsed and parsed.is_local:
-            input_widget.record_history(text)
-            input_widget.value = ""
-            self.query_one("#slash-hint", Label).display = False
-            if parsed.name == "model":
-                self.post_message(self.ModelSwitchRequested())
-            elif parsed.name == "theme":
-                self.post_message(self.ThemeSwitchRequested(parsed.expanded_prompt))
-            return
-        if not self._ready_for_questions:
+        if not (parsed and parsed.is_local) and not self._ready_for_questions:
             self.show_index_blocked_hint()
             return
         input_widget.record_history(text)
         input_widget.value = ""
         self.query_one("#slash-hint", Label).display = False
+        if parsed and parsed.is_local:
+            if parsed.name == "model":
+                self.post_message(self.ModelSwitchRequested())
+            elif parsed.name == "theme":
+                self.post_message(self.ThemeSwitchRequested(parsed.expanded_prompt))
+            return
 
-        expanded = expand_slash_command(text)
-        final_text = expanded if expanded else text
-
+        final_text = (parsed.expanded_prompt if parsed else "") or text
         self.post_message(self.ChatMessageSent(final_text, raw_text=text))
 
     def on_chat_input_submitted(self, event: ChatInput.Submitted) -> None:
@@ -886,11 +977,16 @@ class AISidebar(Widget):
             f"{title} ▾  [dim][Ctrl+N] new [Ctrl+R] rename [Ctrl+D] delete[/]"
         )
 
-    def refresh_session_list(self, sessions: list[ChatSession], active_id: str) -> None:
+    def refresh_session_list(
+        self,
+        sessions: Sequence[ChatSession | SessionSummary],
+        active_id: str,
+    ) -> None:
         container = self.query_one("#session-list", VerticalScroll)
         container.remove_children()
-        for s in sessions[:10]:
-            container.mount(SessionItem(s, is_active=(s.id == active_id)))
+        items = [SessionItem(s, is_active=(s.id == active_id)) for s in sessions[:10]]
+        if items:
+            container.mount_all(items)
 
     def toggle_session_list(self) -> None:
         container = self.query_one("#session-list", VerticalScroll)
@@ -900,35 +996,32 @@ class AISidebar(Widget):
     def close_session_list(self) -> None:
         """Collapse the session dropdown if currently open."""
         self._session_list_open = False
-        try:
+        with suppress(NoMatches):
             self.query_one("#session-list", VerticalScroll).display = False
-        except Exception:
-            pass
 
     def on_session_item_selected(self, event: SessionItem.Selected) -> None:
-        self._session_list_open = False
-        self.query_one("#session-list", VerticalScroll).display = False
+        self.close_session_list()
         self.post_message(self.SessionSwitched(event.session_id))
 
     def on_click(self, event) -> None:
-        try:
-            label = self.query_one("#session-bar", Label)
-            if label.region.contains_point(event.screen_offset):
-                self.toggle_session_list()
-        except Exception:
-            pass
+        label = self.query_one("#session-bar", Label)
+        if label.region.contains_point(event.screen_offset):
+            self.toggle_session_list()
 
     # ── Chat display ─────────────────────────────────────────────
 
-    def _hide_empty_and_prompts(self) -> None:
-        try:
-            empty = self.query_one("#chat-empty", Label)
-            if empty.display:
-                empty.display = False
-        except Exception:
-            pass
+    def _set_empty_state(self, visible: bool) -> None:
+        """Show or hide the initial empty-state label and quick prompts."""
+        if self._empty_visible == visible:
+            return
+        self._empty_visible = visible
+        self.query_one("#chat-empty", Label).display = visible
         for qp in self.query(QuickPrompt):
-            qp.display = False
+            qp.display = visible
+
+    @staticmethod
+    def _make_user_bubble(text: str) -> ChatBubble:
+        return ChatBubble(f"[bold cyan]You[/]\n{_escape_markup(text)}", classes="user-msg")
 
     def _cancel_stream_flush_timer(self) -> None:
         if self._stream_flush_timer is not None:
@@ -936,25 +1029,53 @@ class AISidebar(Widget):
             self._stream_flush_timer = None
         self._stream_flush_pending = False
 
-    def append_user_message(self, text: str) -> None:
-        self._hide_empty_and_prompts()
+    def _finish_streaming(self, *, remove_bubble: bool = True) -> str:
+        """Stop streaming timer/state, return accumulated text, and optionally remove bubble."""
+        self._streaming = False
+        self._cancel_stream_flush_timer()
+        text = "".join(self._ai_tokens)
+        self._ai_tokens.clear()
+        self._flushed_token_count = 0
+        self._stream_scroll = None
+        bubble = self._current_bubble
+        self._current_bubble = None
+        if remove_bubble and bubble is not None:
+            bubble.remove()
+        return text
+
+    def _clear_chat_widgets(self) -> VerticalScroll:
+        """Remove all chat message widgets and reset citation/pin state."""
         scroll = self.query_one("#chat-scroll", VerticalScroll)
-        bubble = ChatBubble(classes="user-msg")
-        bubble.update(f"[bold cyan]You[/]\n{_escape_markup(text)}")
-        scroll.mount(bubble)
+        to_remove = [
+            child
+            for child in scroll.children
+            if isinstance(child, (ChatBubble, _StreamingBubble, AiMarkdownBubble, CitationBar))
+        ]
+        if to_remove:
+            scroll.remove_children(to_remove)
+        self._last_cited_pages = []
+        self._citation_cycle_idx = -1
+        self._last_assistant_idx = None
+        return scroll
+
+    def append_user_message(self, text: str) -> None:
+        self._set_empty_state(False)
+        scroll = self.query_one("#chat-scroll", VerticalScroll)
+        scroll.mount(self._make_user_bubble(text))
         scroll.scroll_end(animate=False)
 
     def begin_ai_response(self, model_name: str = "AI") -> None:
         self._cancel_stream_flush_timer()
         self._streaming = True
         self._model_name = model_name
-        self._hide_empty_and_prompts()
+        self._set_empty_state(False)
         self._ai_tokens.clear()
+        self._flushed_token_count = 0
         scroll = self.query_one("#chat-scroll", VerticalScroll)
-        bubble = ChatBubble(classes="ai-msg")
-        bubble.update(f"[bold green]{_escape_markup(model_name)}[/]\n▍")
+        bubble = _StreamingBubble(model_name)
         scroll.mount(bubble)
         self._current_bubble = bubble
+        self._stream_scroll = scroll
         scroll.scroll_end(animate=False)
         self.query_one("#status-line", Label).update("Thinking... [dim]Esc to cancel[/]")
 
@@ -969,10 +1090,11 @@ class AISidebar(Widget):
         self._stream_flush_timer = None
         if not self._streaming or not self._current_bubble:
             return
-        text = _escape_markup("".join(self._ai_tokens))
-        model = _escape_markup(self._model_name)
-        self._current_bubble.update(f"[bold green]{model}[/]\n{text}▍")
-        self.query_one("#chat-scroll", VerticalScroll).scroll_end(animate=False)
+        pending = "".join(self._ai_tokens[self._flushed_token_count :])
+        self._flushed_token_count = len(self._ai_tokens)
+        self._current_bubble.append_text(pending)
+        scroll = self._stream_scroll or self.query_one("#chat-scroll", VerticalScroll)
+        scroll.scroll_end(animate=False)
 
     def end_ai_response(
         self,
@@ -981,13 +1103,8 @@ class AISidebar(Widget):
         message_index: int | None = None,
         pinned: bool = False,
     ) -> None:
-        self._streaming = False
-        self._cancel_stream_flush_timer()
-        text = "".join(self._ai_tokens)
+        text = self._finish_streaming(remove_bubble=True)
         scroll = self.query_one("#chat-scroll", VerticalScroll)
-        if self._current_bubble:
-            self._current_bubble.remove()
-            self._current_bubble = None
         cited_pages = extract_cited_pages(text)
         linked_text = linkify_citations(text)
         md_bubble = AiMarkdownBubble(linked_text)
@@ -1017,83 +1134,44 @@ class AISidebar(Widget):
         self._citation_cycle_idx = -1
 
         scroll.scroll_end(animate=False)
-        self._ai_tokens.clear()
         self._render_status_line()
 
     def end_ai_response_cancelled(self) -> None:
         """Finalize a partial response after cancellation."""
-        self._streaming = False
-        self._cancel_stream_flush_timer()
-        text = _escape_markup("".join(self._ai_tokens))
-        model = _escape_markup(self._model_name)
-        if self._current_bubble:
-            self._current_bubble.update(
-                f"[bold green]{model}[/]\n{text}\n[dim italic]\\[Cancelled][/]"
-            )
-        self._current_bubble = None
-        self._ai_tokens.clear()
+        pending = "".join(self._ai_tokens[self._flushed_token_count :])
+        bubble = self._current_bubble
+        self._finish_streaming(remove_bubble=False)
+        if bubble is not None:
+            bubble.mark_cancelled(pending)
         self._render_status_line()
 
     def show_error(self, error: str) -> None:
-        self._streaming = False
-        self._cancel_stream_flush_timer()
-        self._hide_empty_and_prompts()
-        if self._current_bubble:
-            self._current_bubble.remove()
-            self._current_bubble = None
-        self._ai_tokens.clear()
+        self._finish_streaming(remove_bubble=True)
+        self._set_empty_state(False)
         scroll = self.query_one("#chat-scroll", VerticalScroll)
-        bubble = ChatBubble(classes="error-msg")
-        bubble.update(f"[bold red]Error[/]\n{_escape_markup(error)}")
+        bubble = ChatBubble(f"[bold red]Error[/]\n{_escape_markup(error)}", classes="error-msg")
         scroll.mount(bubble)
         scroll.scroll_end(animate=False)
         self._render_status_line()
 
-    def _show_empty_state(self) -> None:
-        """Re-show the initial empty-state label and quick prompts."""
-        try:
-            self.query_one("#chat-empty", Label).display = True
-        except Exception:
-            pass
-        for qp in self.query(QuickPrompt):
-            qp.display = True
-
     def reset_streaming_state(self) -> None:
         """Stop timers and clear any active streaming state cleanly."""
-        self._streaming = False
-        self._cancel_stream_flush_timer()
-        self._ai_tokens.clear()
-        if self._current_bubble is not None:
-            try:
-                self._current_bubble.remove()
-            except Exception:
-                pass
-            self._current_bubble = None
+        self._finish_streaming(remove_bubble=True)
         self._render_status_line()
 
     def rebuild_chat(self, session: ChatSession) -> None:
         """Rebuild bubbles from a loaded session's history."""
         self.reset_streaming_state()
-        scroll = self.query_one("#chat-scroll", VerticalScroll)
-
-        for child in list(scroll.children):
-            if isinstance(child, (ChatBubble, AiMarkdownBubble, CitationBar)):
-                child.remove()
-
-        self._last_cited_pages = []
-        self._citation_cycle_idx = -1
-        self._last_assistant_idx = None
+        scroll = self._clear_chat_widgets()
 
         if not session.messages:
-            self._show_empty_state()
+            self._set_empty_state(True)
             return
 
-        self._hide_empty_and_prompts()
+        self._set_empty_state(False)
         for idx, msg in enumerate(session.messages):
             if msg.role == "user":
-                bubble = ChatBubble(classes="user-msg")
-                bubble.update(f"[bold cyan]You[/]\n{_escape_markup(msg.content)}")
-                scroll.mount(bubble)
+                scroll.mount(self._make_user_bubble(msg.content))
             elif msg.role == "assistant":
                 cited = extract_cited_pages(msg.content)
                 md_bubble = AiMarkdownBubble(linkify_citations(msg.content))
@@ -1120,14 +1198,8 @@ class AISidebar(Widget):
     def action_clear_chat(self) -> None:
         if self._streaming:
             return
-        scroll = self.query_one("#chat-scroll", VerticalScroll)
-        for child in list(scroll.children):
-            if isinstance(child, (ChatBubble, AiMarkdownBubble, CitationBar)):
-                child.remove()
-        self._last_cited_pages = []
-        self._citation_cycle_idx = -1
-        self._last_assistant_idx = None
-        self._show_empty_state()
+        self._clear_chat_widgets()
+        self._set_empty_state(True)
         self.post_message(self.ChatMessageSent("__clear__"))
 
     def action_new_session(self) -> None:
@@ -1145,10 +1217,8 @@ class AISidebar(Widget):
 
     def set_context_scope(self, scope: ContextScope) -> None:
         self._context_scope = scope
-        try:
+        with suppress(NoMatches):
             self.query_one("#scope-btn", _ToolbarButton).update(f"Scope: {scope.label} [^S]")
-        except Exception:
-            pass
         self._render_status_line()
         self.post_message(self.ContextScopeChanged(scope))
 
@@ -1160,12 +1230,10 @@ class AISidebar(Widget):
         short = self._model_name
         if len(short) > 16:
             short = short[:14] + ".."
-        try:
+        with suppress(NoMatches):
             self.query_one("#model-btn", _ToolbarButton).update(
                 f"Model: {_escape_markup(short)} [^T]"
             )
-        except Exception:
-            pass
 
     def action_switch_model(self) -> None:
         if self._streaming:
@@ -1192,10 +1260,8 @@ class AISidebar(Widget):
             self.call_later(self._focus_input)
 
     def _focus_input(self) -> None:
-        try:
+        with suppress(NoMatches):
             self.query_one("#ai-input", ChatInput).focus()
-        except Exception:
-            pass
 
     # ── RAG status ────────────────────────────────────────────────
 
@@ -1244,27 +1310,25 @@ class AISidebar(Widget):
     def _render_status_line(self) -> None:
         if self._streaming:
             return
-        try:
+        with suppress(NoMatches):
             status_label = self.query_one("#status-line", Label)
-        except Exception:
-            return
-        usage_str = self._ctx_usage.format_compact() if self._ctx_usage else ""
-        if not self._has_context_info:
-            status_label.update(usage_str)
-            return
-        page_str = (
-            f"p.{self._ctx_page + 1}-{self._ctx_page_end + 1}"
-            if self._ctx_page_end is not None and self._ctx_page_end > self._ctx_page
-            else f"p.{self._ctx_page + 1}"
-        )
-        parts = [page_str, self._context_scope.label]
-        if self._ctx_section:
-            parts.append(_escape_markup(self._ctx_section[:16]))
-        if self._ctx_compressed:
-            parts.append("compressed")
-        if usage_str:
-            parts.append(usage_str)
-        status_label.update(" | ".join(parts))
+            usage_str = self._ctx_usage.format_compact() if self._ctx_usage else ""
+            if not self._has_context_info:
+                status_label.update(usage_str)
+                return
+            page_str = (
+                f"p.{self._ctx_page + 1}-{self._ctx_page_end + 1}"
+                if self._ctx_page_end is not None and self._ctx_page_end > self._ctx_page
+                else f"p.{self._ctx_page + 1}"
+            )
+            parts = [page_str, self._context_scope.label]
+            if self._ctx_section:
+                parts.append(_escape_markup(self._ctx_section[:16]))
+            if self._ctx_compressed:
+                parts.append("compressed")
+            if usage_str:
+                parts.append(usage_str)
+            status_label.update(" | ".join(parts))
 
     def update_context_info(
         self,

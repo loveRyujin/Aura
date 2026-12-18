@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
+import subprocess
+import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from PIL import Image
 from textual.app import App, ComposeResult
 from textual.content import Content
-from textual.widgets import Label
+from textual.widgets import Label, Static
 
+import aura.ai_service as ai_service_mod
 from aura.ai_service import (
     SLASH_COMMANDS,
     AIService,
@@ -25,8 +29,9 @@ from aura.ai_service import (
     parse_slash_command,
 )
 from aura.config import AIConfig
+from aura.markup import escape_markup
 from aura.rag import RetrievedChunk
-from aura.session import ChatMessage, ChatSession, SessionManager
+from aura.session import ChatMessage, ChatSession, SessionManager, SessionSummary
 from aura.widgets.ai_sidebar import (
     AiMarkdownBubble,
     AISidebar,
@@ -36,6 +41,7 @@ from aura.widgets.ai_sidebar import (
     CitationChip,
     SessionItem,
     SourcePreviewItem,
+    _StreamingBubble,
 )
 
 
@@ -972,3 +978,177 @@ class TestPhase3AISidebar:
         assert session.messages[0].pinned is False
         assert mgr.toggle_message_pin(session, 1) is True
         assert session.messages[1].pinned is True
+
+
+class TestAuditAIOptimizations:
+    """Focused tests for A1, A2, A4, A5, A8, A9, and A12 audit changes."""
+
+    def test_lazy_litellm_import_keeps_litellm_out_of_startup(self):
+        assert inspect.iscoroutinefunction(ai_service_mod.acompletion)
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys, aura.app; assert 'litellm' not in sys.modules",
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+
+    def test_stream_options_latch_reset_and_generic_error_guard(self):
+        svc = AIService(AIConfig(provider="openai", model="gpt-4o-mini", api_key="sk-test"))
+        seen_calls: list[dict] = []
+
+        async def _reject_stream_options(**kwargs):
+            seen_calls.append(dict(kwargs))
+            if "stream_options" in kwargs:
+                raise TypeError("unexpected keyword argument 'stream_options'")
+            return _fake_stream_chunks(["ok"])
+
+        async def _run_latch():
+            with patch("aura.ai_service.acompletion", side_effect=_reject_stream_options):
+                _ = [tok async for tok in svc.stream_response("turn 1")]
+                assert len(seen_calls) == 2
+                assert "stream_options" in seen_calls[0]
+                assert "stream_options" not in seen_calls[1]
+
+                # Turn 2 skips stream_options immediately (1 call, no failed retry)
+                _ = [tok async for tok in svc.stream_response("turn 2")]
+                assert len(seen_calls) == 3
+                assert "stream_options" not in seen_calls[2]
+
+                # update_config resets the latch so the new config tries stream_options again
+                svc.update_config(AIConfig(provider="openai", model="gpt-4o", api_key="sk-test"))
+                _ = [tok async for tok in svc.stream_response("turn 3")]
+                assert len(seen_calls) == 5
+                assert "stream_options" in seen_calls[3]
+                assert "stream_options" not in seen_calls[4]
+
+        asyncio.run(_run_latch())
+
+        # Generic "unsupported" error retries once WITHOUT latching False
+        svc2 = AIService(AIConfig(provider="openai", model="gpt-4o-mini", api_key="sk-test"))
+        calls2: list[dict] = []
+
+        async def _generic_unsupported(**kwargs):
+            calls2.append(dict(kwargs))
+            if "stream_options" in kwargs:
+                raise RuntimeError("unsupported feature for this route")
+            return _fake_stream_chunks(["ok"])
+
+        async def _run_generic():
+            with patch("aura.ai_service.acompletion", side_effect=_generic_unsupported):
+                _ = [tok async for tok in svc2.stream_response("q1")]
+                assert svc2._stream_options_supported is True
+                _ = [tok async for tok in svc2.stream_response("q2")]
+                assert len(calls2) == 4
+                assert "stream_options" in calls2[2]
+
+        asyncio.run(_run_generic())
+
+    def test_clear_all_resets_rounds_since_compress_and_usage(self):
+        svc = AIService(AIConfig())
+        session = _make_session(num_rounds=2)
+        svc.bind_session(session)
+        svc._rounds_since_compress = 5
+        svc._last_usage = TokenUsage(10, 20, 30)
+        svc._session_usage = TokenUsage(100, 200, 300)
+
+        svc.clear_all()
+        assert svc._session is None
+        assert svc._rounds_since_compress == 0
+        assert svc.last_usage.total_tokens == 0
+        assert svc.session_usage.total_tokens == 0
+
+    def test_streaming_bubble_freeze_extreme_line_and_cancelled_cleanup(self):
+        async def _run():
+            app = _SidebarTestApp()
+            async with app.run_test(size=(120, 40)) as pilot:
+                sidebar = app.query_one(AISidebar)
+
+                # Multi-line stream >1600 chars freezes on newline boundaries
+                sidebar.begin_ai_response("model/[v1]")
+                line = "Paragraph text with [brackets] and trailing \\\n"
+                sidebar.append_ai_token(line * 45)  # ~2070 chars
+                await asyncio.sleep(0.06)
+                await pilot.pause()
+
+                stream_bubbles = list(sidebar.query(_StreamingBubble))
+                assert len(stream_bubbles) == 1
+                assert len(list(stream_bubbles[0].query(Static))) >= 2
+
+                # Cancel with un-flushed tail appends [Cancelled] and keeps bubble until cleared
+                sidebar.append_ai_token("final pending [tag]")
+                sidebar.end_ai_response_cancelled()
+                await pilot.pause()
+                assert sidebar._streaming is False
+                assert len(list(sidebar.query(_StreamingBubble))) == 1
+                tail_text = str(stream_bubbles[0]._tail.content)
+                assert "final pending [tag]" in tail_text
+                assert "[Cancelled]" in tail_text
+
+                # action_clear_chat must remove cancelled _StreamingBubble (no leak)
+                sidebar.action_clear_chat()
+                await pilot.pause()
+                assert list(sidebar.query(_StreamingBubble)) == []
+
+                # rebuild_chat must also remove cancelled _StreamingBubble (no leak)
+                sidebar.begin_ai_response("model")
+                sidebar.append_ai_token("partial")
+                sidebar.end_ai_response_cancelled()
+                await pilot.pause()
+                assert len(list(sidebar.query(_StreamingBubble))) == 1
+
+                sidebar.rebuild_chat(_make_session(num_rounds=1))
+                await pilot.pause()
+                assert list(sidebar.query(_StreamingBubble)) == []
+
+                # Extreme unbroken single line (>8 KB) falls back to splitting without hanging
+                sidebar.begin_ai_response("model")
+                sidebar.append_ai_token(("word " * 2000).strip())  # ~10 KB, no '\n'
+                await asyncio.sleep(0.06)
+                await pilot.pause()
+                sb_extreme = sidebar.query_one(_StreamingBubble)
+                assert len(list(sb_extreme.query(Static))) >= 2
+                sidebar.end_ai_response()
+                await pilot.pause()
+                assert list(sidebar.query(_StreamingBubble)) == []
+
+        asyncio.run(_run())
+
+    def test_session_summary_item_and_citation_bar_empty_sources(self):
+        assert "\\[bold]" in escape_markup("[bold]hi[/]")
+
+        summary = SessionSummary(
+            id="sum-1",
+            title="[bold]Study[/]",
+            book_path="/tmp/book.pdf",
+            message_count=7,
+            updated_at="2026-01-01T00:00:00+00:00",
+        )
+        item = SessionItem(summary, is_active=True)
+        rendered = item.render()
+        assert "\\[bold]Study" in rendered
+        assert "(7 msgs)" in rendered
+
+        async def _run():
+            app = _SidebarTestApp()
+            async with app.run_test() as pilot:
+                sidebar = app.query_one(AISidebar)
+                sidebar.refresh_session_list([summary], active_id="sum-1")
+                await pilot.pause()
+                items = list(sidebar.query(SessionItem))
+                assert len(items) == 1
+
+                # CitationBar without sources omits empty #source-list container
+                sidebar.begin_ai_response("m")
+                sidebar.append_ai_token("See [p.2].")
+                sidebar.end_ai_response(sources=[], message_index=1)
+                await pilot.pause()
+                bar = sidebar.query_one(CitationBar)
+                assert list(bar.query("#source-list")) == []
+
+        asyncio.run(_run())

@@ -4,14 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
-import tempfile
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from aura.paths import atomic_write_json as _atomic_write_json
 from aura.paths import normalize_path as _normalize_path
 
 if TYPE_CHECKING:
@@ -19,28 +18,7 @@ if TYPE_CHECKING:
 
     from aura.storage import AuraDatabase
 
-
-def _atomic_write_json(target: Path, data: object) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(data, ensure_ascii=False, indent=2)
-    fd, tmp_name = tempfile.mkstemp(
-        dir=target.parent,
-        prefix=f".{target.name}.",
-        suffix=".tmp",
-    )
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, target)
-    except Exception:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+_SESSION_COLUMNS = "id, title, book_path, compressed_summary, current_page, created_at, updated_at"
 
 
 @dataclass
@@ -48,6 +26,17 @@ class ChatMessage:
     role: str
     content: str
     pinned: bool = False
+
+
+@dataclass
+class SessionSummary:
+    """Lightweight session metadata for pickers without loading message bodies."""
+
+    id: str
+    title: str
+    book_path: str
+    message_count: int
+    updated_at: str = ""
 
 
 @dataclass
@@ -148,18 +137,67 @@ class SessionManager:
             for r in rows
         ]
 
-    def _row_to_session(self, conn: sqlite3.Connection, row: sqlite3.Row) -> ChatSession:
+    def _row_to_session(
+        self,
+        conn: sqlite3.Connection,
+        row: sqlite3.Row,
+        *,
+        messages: list[ChatMessage] | None = None,
+    ) -> ChatSession:
         sid = str(row["id"])
         return ChatSession(
             id=sid,
             title=str(row["title"]),
             book_path=str(row["book_path"]),
-            messages=self._load_messages_sql(conn, sid),
+            messages=(messages if messages is not None else self._load_messages_sql(conn, sid)),
             compressed_summary=str(row["compressed_summary"]),
             current_page=int(row["current_page"]),
             created_at=str(row["created_at"]),
             updated_at=str(row["updated_at"]),
         )
+
+    def _write_session_sql(self, conn: sqlite3.Connection, session: ChatSession) -> None:
+        """Upsert *session* and rewrite its ``session_messages`` inside an open transaction."""
+        conn.execute(
+            "INSERT INTO sessions "
+            "(id, title, book_path, compressed_summary, current_page, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET "
+            "title = excluded.title, "
+            "book_path = excluded.book_path, "
+            "compressed_summary = excluded.compressed_summary, "
+            "current_page = excluded.current_page, "
+            "updated_at = excluded.updated_at",
+            (
+                session.id,
+                session.title,
+                session.book_path,
+                session.compressed_summary,
+                session.current_page,
+                session.created_at,
+                session.updated_at,
+            ),
+        )
+        conn.execute(
+            "DELETE FROM session_messages WHERE session_id = ?",
+            (session.id,),
+        )
+        if session.messages:
+            conn.executemany(
+                "INSERT INTO session_messages "
+                "(session_id, position, role, content, pinned) "
+                "VALUES (?, ?, ?, ?, ?)",
+                [
+                    (
+                        session.id,
+                        idx,
+                        msg.role,
+                        msg.content,
+                        1 if msg.pinned else 0,
+                    )
+                    for idx, msg in enumerate(session.messages)
+                ],
+            )
 
     def list_sessions(self, book_path: str | None = None) -> list[ChatSession]:
         target = _normalize_path(book_path) if book_path is not None else None
@@ -168,18 +206,51 @@ class SessionManager:
                 conn = self._db.connection()
                 if target is None:
                     rows = conn.execute(
-                        "SELECT id, title, book_path, compressed_summary, current_page, "
-                        "created_at, updated_at FROM sessions "
+                        f"SELECT {_SESSION_COLUMNS} FROM sessions "
                         "ORDER BY updated_at DESC, rowid DESC"
+                    ).fetchall()
+                    if not rows:
+                        return []
+                    msg_rows = conn.execute(
+                        "SELECT m.session_id, m.role, m.content, m.pinned "
+                        "FROM session_messages m "
+                        "JOIN sessions s ON s.id = m.session_id "
+                        "ORDER BY m.session_id, m.position ASC, m.id ASC"
                     ).fetchall()
                 else:
                     rows = conn.execute(
-                        "SELECT id, title, book_path, compressed_summary, current_page, "
-                        "created_at, updated_at FROM sessions WHERE book_path = ? "
+                        f"SELECT {_SESSION_COLUMNS} FROM sessions WHERE book_path = ? "
                         "ORDER BY updated_at DESC, rowid DESC",
                         (target,),
                     ).fetchall()
-                return [self._row_to_session(conn, row) for row in rows]
+                    if not rows:
+                        return []
+                    msg_rows = conn.execute(
+                        "SELECT m.session_id, m.role, m.content, m.pinned "
+                        "FROM session_messages m "
+                        "JOIN sessions s ON s.id = m.session_id "
+                        "WHERE s.book_path = ? "
+                        "ORDER BY m.session_id, m.position ASC, m.id ASC",
+                        (target,),
+                    ).fetchall()
+                messages_by_sid: dict[str, list[ChatMessage]] = {}
+                for r in msg_rows:
+                    sid = str(r["session_id"])
+                    messages_by_sid.setdefault(sid, []).append(
+                        ChatMessage(
+                            role=str(r["role"]),
+                            content=str(r["content"]),
+                            pinned=bool(r["pinned"]),
+                        )
+                    )
+                return [
+                    self._row_to_session(
+                        conn,
+                        row,
+                        messages=messages_by_sid.get(str(row["id"]), []),
+                    )
+                    for row in rows
+                ]
 
         sessions: list[ChatSession] = []
         for fp in sorted(self._base_dir.glob("*.json"), reverse=True):
@@ -192,13 +263,65 @@ class SessionManager:
         sessions.sort(key=lambda s: s.updated_at, reverse=True)
         return sessions
 
+    def list_session_summaries(
+        self,
+        book_path: str | None = None,
+        *,
+        limit: int | None = None,
+    ) -> list[SessionSummary]:
+        """Return lightweight session metadata + message counts without loading message bodies."""
+        if limit is not None and limit <= 0:
+            return []
+        target = _normalize_path(book_path) if book_path is not None else None
+        if self._db is not None:
+            with self._db.lock:
+                conn = self._db.connection()
+                sql = (
+                    "SELECT s.id, s.title, s.book_path, s.updated_at, "
+                    "(SELECT COUNT(*) FROM session_messages m WHERE m.session_id = s.id) "
+                    "AS msg_count "
+                    "FROM sessions s"
+                )
+                params: list[object] = []
+                if target is not None:
+                    sql += " WHERE s.book_path = ?"
+                    params.append(target)
+                sql += " ORDER BY s.updated_at DESC, s.rowid DESC"
+                if limit is not None:
+                    sql += " LIMIT ?"
+                    params.append(limit)
+                rows = conn.execute(sql, params).fetchall()
+                return [
+                    SessionSummary(
+                        id=str(r["id"]),
+                        title=str(r["title"]),
+                        book_path=str(r["book_path"]),
+                        message_count=int(r["msg_count"]),
+                        updated_at=str(r["updated_at"]),
+                    )
+                    for r in rows
+                ]
+
+        sessions = self.list_sessions(book_path)
+        if limit is not None:
+            sessions = sessions[:limit]
+        return [
+            SessionSummary(
+                id=s.id,
+                title=s.title,
+                book_path=s.book_path,
+                message_count=len(s.messages),
+                updated_at=s.updated_at,
+            )
+            for s in sessions
+        ]
+
     def get_session(self, session_id: str) -> ChatSession | None:
         if self._db is not None:
             with self._db.lock:
                 conn = self._db.connection()
                 row = conn.execute(
-                    "SELECT id, title, book_path, compressed_summary, current_page, "
-                    "created_at, updated_at FROM sessions WHERE id = ?",
+                    f"SELECT {_SESSION_COLUMNS} FROM sessions WHERE id = ?",
                     (session_id,),
                 ).fetchone()
                 return self._row_to_session(conn, row) if row is not None else None
@@ -226,6 +349,37 @@ class SessionManager:
         cleaned = title.strip()
         if not cleaned:
             return None
+        new_title = cleaned[:40]
+
+        if self._db is not None:
+            if self._active and self._active.id == session_id:
+                session = self._active
+                session.title = new_title
+                session.book_path = _normalize_path(session.book_path)
+                session.touch()
+                with self._db.lock:
+                    conn = self._db.connection()
+                    cur = conn.execute(
+                        "UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?",
+                        (session.title, session.updated_at, session.id),
+                    )
+                    if cur.rowcount == 0:
+                        self._write_session_sql(conn, session)
+                    conn.commit()
+                return session
+
+            now = datetime.now(UTC).isoformat()
+            with self._db.lock:
+                conn = self._db.connection()
+                cur = conn.execute(
+                    "UPDATE sessions SET title = ?, updated_at = ? WHERE id = ?",
+                    (new_title, now, session_id),
+                )
+                if cur.rowcount == 0:
+                    return None
+                conn.commit()
+            return self.get_session(session_id)
+
         if self._active and self._active.id == session_id:
             session = self._active
         else:
@@ -234,9 +388,43 @@ class SessionManager:
                 return None
             session = loaded
 
-        session.title = cleaned[:40]
+        session.title = new_title
         self.save_session(session)
         return session
+
+    def update_session_progress(
+        self,
+        session: ChatSession | None = None,
+        *,
+        commit: bool = True,
+    ) -> None:
+        """Persist only ``current_page`` and ``updated_at`` without rewriting messages.
+
+        When *commit* is False (SQLite mode only), callers may batch this update
+        with other tables inside a single ``with self._db.lock:`` transaction.
+        """
+        session = session or self._active
+        if not session:
+            return
+        session.book_path = _normalize_path(session.book_path)
+        session.touch()
+
+        if self._db is not None:
+            with self._db.lock:
+                conn = self._db.connection()
+                cur = conn.execute(
+                    "UPDATE sessions SET current_page = ?, updated_at = ? WHERE id = ?",
+                    (session.current_page, session.updated_at, session.id),
+                )
+                if cur.rowcount == 0:
+                    self._write_session_sql(conn, session)
+                if commit:
+                    conn.commit()
+            return
+
+        h = _book_hash(session.book_path) if session.book_path else "global"
+        fp = self._base_dir / f"{h}_{session.id}.json"
+        _atomic_write_json(fp, asdict(session))
 
     def save_session(self, session: ChatSession | None = None) -> None:
         session = session or self._active
@@ -248,46 +436,7 @@ class SessionManager:
         if self._db is not None:
             with self._db.lock:
                 conn = self._db.connection()
-                conn.execute(
-                    "INSERT INTO sessions "
-                    "(id, title, book_path, compressed_summary, current_page, created_at, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?) "
-                    "ON CONFLICT(id) DO UPDATE SET "
-                    "title = excluded.title, "
-                    "book_path = excluded.book_path, "
-                    "compressed_summary = excluded.compressed_summary, "
-                    "current_page = excluded.current_page, "
-                    "updated_at = excluded.updated_at",
-                    (
-                        session.id,
-                        session.title,
-                        session.book_path,
-                        session.compressed_summary,
-                        session.current_page,
-                        session.created_at,
-                        session.updated_at,
-                    ),
-                )
-                conn.execute(
-                    "DELETE FROM session_messages WHERE session_id = ?",
-                    (session.id,),
-                )
-                if session.messages:
-                    conn.executemany(
-                        "INSERT INTO session_messages "
-                        "(session_id, position, role, content, pinned) "
-                        "VALUES (?, ?, ?, ?, ?)",
-                        [
-                            (
-                                session.id,
-                                idx,
-                                msg.role,
-                                msg.content,
-                                1 if msg.pinned else 0,
-                            )
-                            for idx, msg in enumerate(session.messages)
-                        ],
-                    )
+                self._write_session_sql(conn, session)
                 conn.commit()
             return
 
@@ -303,16 +452,50 @@ class SessionManager:
         if msg.role != "assistant":
             return None
         msg.pinned = not msg.pinned
+
+        if self._db is not None:
+            session.book_path = _normalize_path(session.book_path)
+            session.touch()
+            with self._db.lock:
+                conn = self._db.connection()
+                cur = conn.execute(
+                    "UPDATE session_messages SET pinned = ? WHERE session_id = ? AND position = ?",
+                    (1 if msg.pinned else 0, session.id, message_index),
+                )
+                if cur.rowcount != 1:
+                    self._write_session_sql(conn, session)
+                else:
+                    sess_cur = conn.execute(
+                        "UPDATE sessions SET updated_at = ? WHERE id = ?",
+                        (session.updated_at, session.id),
+                    )
+                    if sess_cur.rowcount == 0:
+                        self._write_session_sql(conn, session)
+                conn.commit()
+            return msg.pinned
+
         self.save_session(session)
         return msg.pinned
 
     def load_or_create_for_book(self, book_path: str, *, set_active: bool = True) -> ChatSession:
         """Resume the most recent session for *book_path*, or create one."""
         normalized_path = _normalize_path(book_path)
-        existing = self.list_sessions(normalized_path)
-        if existing:
-            session = existing[0]
+        session: ChatSession | None = None
+        if self._db is not None:
+            with self._db.lock:
+                conn = self._db.connection()
+                row = conn.execute(
+                    f"SELECT {_SESSION_COLUMNS} FROM sessions WHERE book_path = ? "
+                    "ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+                    (normalized_path,),
+                ).fetchone()
+                if row is not None:
+                    session = self._row_to_session(conn, row)
         else:
+            existing = self.list_sessions(normalized_path)
+            if existing:
+                session = existing[0]
+        if session is None:
             session = self.create_session(normalized_path)
         if set_active:
             self._active = session
