@@ -1051,3 +1051,478 @@ class TestSpreadPrefetchPreencode:
                     engine.close()
 
         asyncio.run(_run())
+
+
+class TestAuditOptimizationGuardrails:
+    def test_v1_batch_dynamic_removal_uses_single_remove_children(self, tmp_path: Path) -> None:
+        pages = [f"Batch page {i}" for i in range(8)]
+        pdf_file = _create_pdf(tmp_path / "v1_batch.pdf", pages)
+
+        async def _run() -> None:
+            app = _ViewerApp()
+            async with app.run_test(size=(80, 24)) as pilot:
+                viewer = app.query_one(PDFViewer)
+                engine = PDFEngine(pdf_file)
+                try:
+                    viewer.load_pdf(engine)
+                    await app.workers.wait_for_complete()
+                    viewer.scroll_mode = ScrollMode.CONTINUOUS
+                    await app.workers.wait_for_complete()
+                    await pilot.pause()
+
+                    scroll = viewer.query_one("#pdf-scroll")
+                    assert len(viewer._loaded_pages) == 6
+                    assert len(viewer._page_widgets) == 6
+
+                    with patch.object(
+                        scroll, "remove_children", wraps=scroll.remove_children
+                    ) as spy_remove:
+                        # Empty list must early-return without touching DOM.
+                        viewer._remove_dynamic_widgets([])
+                        assert spy_remove.call_count == 0
+
+                        viewer._clear_dynamic_pages()
+                        assert spy_remove.call_count == 1
+                        batch_arg = spy_remove.call_args.args[0]
+                        assert len(batch_arg) == 12
+                        assert len(viewer._pending_removals) == 1
+                        assert len(viewer._pending_removals[0][1]) == 12
+                        assert viewer._page_widgets == {}
+
+                    await pilot.pause(0.05)
+                    assert not viewer.query("#sep-0")
+                    assert not viewer.query("#page-0")
+                finally:
+                    engine.close()
+
+        asyncio.run(_run())
+
+    def test_v2_stale_continuous_fetch_aborts_mid_batch(self, tmp_path: Path) -> None:
+        pages = [f"Stale abort page {i}" for i in range(8)]
+        pdf_file = _create_pdf(tmp_path / "v2_stale.pdf", pages)
+
+        async def _run() -> None:
+            app = _ViewerApp()
+            async with app.run_test(size=(80, 24)):
+                viewer = app.query_one(PDFViewer)
+                engine = PDFEngine(pdf_file)
+                try:
+                    viewer.load_pdf(engine)
+                    await app.workers.wait_for_complete()
+                    viewer.scroll_mode = ScrollMode.CONTINUOUS
+                    await app.workers.wait_for_complete()
+                    viewer._clear_dynamic_pages()
+                    with engine._cache_lock:
+                        engine._cache.clear()
+
+                    extracted: list[int] = []
+                    real_get = engine.get_page_markdown
+
+                    def _spy_get(page_num: int) -> str:
+                        extracted.append(page_num)
+                        if page_num == 0:
+                            # Simulate jump / mode switch invalidating the batch mid-fetch.
+                            viewer._scroll_load_seq += 1
+                        return real_get(page_num)
+
+                    stale_seq = viewer._scroll_load_seq
+                    viewer._loading_pages.update(range(6))
+                    with patch.object(engine, "get_page_markdown", side_effect=_spy_get):
+                        await viewer._load_dynamic_pages_async(engine, list(range(6)), stale_seq)
+
+                    assert extracted == [0]
+                    assert viewer._loaded_pages == set()
+                    assert viewer._page_widgets == {}
+                finally:
+                    engine.close()
+
+        asyncio.run(_run())
+
+    def test_v3_prefetch_serialization_dedup_and_completion_hooks(self, tmp_path: Path) -> None:
+        pages = [f"Prefetch page {i}" for i in range(10)]
+        pdf_file = _create_pdf(tmp_path / "v3_prefetch.pdf", pages)
+
+        async def _run() -> None:
+            app = _ViewerApp()
+            async with app.run_test(size=(80, 24)):
+                viewer = app.query_one(PDFViewer)
+                engine = PDFEngine(pdf_file)
+                try:
+                    viewer.load_pdf(engine)
+                    await app.workers.wait_for_complete()
+
+                    # _prefetch_one schedules an exclusive worker in the pdf-prefetch group.
+                    with patch.object(app, "run_worker", wraps=app.run_worker) as spy_worker:
+                        viewer._prefetch_one(5)
+                        assert spy_worker.call_count == 1
+                        kwargs = spy_worker.call_args.kwargs
+                        assert kwargs["exclusive"] is True
+                        assert kwargs["group"] == "pdf-prefetch"
+                    await app.workers.wait_for_complete()
+
+                    # In continuous mode, _prefetch_adjacent skips _loaded_pages & _loading_pages.
+                    viewer.scroll_mode = ScrollMode.CONTINUOUS
+                    await app.workers.wait_for_complete()
+                    viewer._stop_timers()
+                    with engine._cache_lock:
+                        engine._cache.clear()
+                    viewer._loaded_pages = {0}
+                    viewer._loading_pages = {1, 2}
+                    scheduled_pages: list[int] = []
+
+                    def _capture_timer(_delay: float, callback, **_kwargs):
+                        callback()
+                        return None
+
+                    with (
+                        patch.object(viewer, "set_timer", side_effect=_capture_timer),
+                        patch.object(
+                            viewer,
+                            "_prefetch_one",
+                            side_effect=lambda p, *_a: scheduled_pages.append(p),
+                        ),
+                    ):
+                        viewer._prefetch_adjacent()
+                    assert scheduled_pages == [3]
+
+                    # Already-loaded continuous _scroll_to_loaded_page triggers _prefetch_adjacent.
+                    viewer._loading_pages.clear()
+                    with patch.object(viewer, "_prefetch_adjacent") as spy_prefetch:
+                        viewer._scroll_to_loaded_page(0)
+                        spy_prefetch.assert_called_once()
+                finally:
+                    engine.close()
+
+        asyncio.run(_run())
+
+    def test_v3_in_flight_prefetch_serializes_without_cancel_and_stops_timer_on_nav(
+        self, tmp_path: Path
+    ) -> None:
+        pages = [f"Serial prefetch page {i}" for i in range(8)]
+        pdf_file = _create_pdf(tmp_path / "v3_serial.pdf", pages)
+
+        async def _run() -> None:
+            app = _ViewerApp()
+            async with app.run_test(size=(80, 24)) as pilot:
+                viewer = app.query_one(PDFViewer)
+                engine = PDFEngine(pdf_file)
+                try:
+                    viewer.load_pdf(engine)
+                    await app.workers.wait_for_complete()
+                    viewer._stop_timers()
+                    with engine._cache_lock:
+                        engine._cache.clear()
+                    engine.get_page_markdown(0)
+
+                    # _schedule_render and _rebuild must stop any pending _prefetch_timer.
+                    viewer._prefetch_adjacent()
+                    assert viewer._prefetch_timer is not None
+                    viewer._schedule_render()
+                    assert viewer._prefetch_timer is None
+
+                    viewer._prefetch_adjacent()
+                    old_timer = viewer._prefetch_timer
+                    assert old_timer is not None
+                    # Clear page 0 so _rebuild() schedules async render and leaves prefetch stopped.
+                    with engine._cache_lock:
+                        engine._cache.clear()
+                    viewer._rebuild()
+                    assert old_timer._task is None
+                    assert viewer._prefetch_timer is None
+                    await app.workers.wait_for_complete()
+                    viewer._stop_timers()
+
+                    # Concurrent _prefetch_adjacent/_prefetch_one while in-flight must not
+                    # cancel the active worker and must chain cleanly once it finishes.
+                    started = asyncio.Event()
+                    release = asyncio.Event()
+                    real_to_thread = asyncio.to_thread
+
+                    async def _gated_to_thread(fn, *args, **kwargs):
+                        started.set()
+                        await release.wait()
+                        return await real_to_thread(fn, *args, **kwargs)
+
+                    with (
+                        patch(
+                            "aura.widgets.pdf_viewer.asyncio.to_thread",
+                            side_effect=_gated_to_thread,
+                        ),
+                        patch.object(app, "run_worker", wraps=app.run_worker) as spy_worker,
+                    ):
+                        viewer._prefetch_one(4)
+                        await asyncio.wait_for(started.wait(), timeout=5.0)
+                        assert viewer._prefetch_in_flight is True
+                        assert spy_worker.call_count == 1
+
+                        # Simulate concurrent prefetch requests while page 4 is in flight.
+                        viewer.current_page = 0
+                        viewer._prefetch_adjacent()
+                        viewer._prefetch_one(1)
+                        assert viewer._prefetch_pending is True
+                        assert spy_worker.call_count == 1
+
+                        # Release page 4 -> finishes without WorkerCancelled and arms next timer.
+                        release.set()
+                        await app.workers.wait_for_complete()
+                        assert viewer._prefetch_in_flight is False
+                        assert viewer._prefetch_pending is False
+                        assert engine.is_page_cached(4)
+                        assert viewer._prefetch_timer is not None
+
+                    # Let the chained timer warm page 1 cleanly.
+                    await pilot.pause(0.08)
+                    await app.workers.wait_for_complete()
+                    assert engine.is_page_cached(1)
+                finally:
+                    engine.close()
+
+        asyncio.run(_run())
+
+    def test_v4_search_highlight_noop_short_circuit_and_normalization(self, tmp_path: Path) -> None:
+        pages = [f"Search aura page {i}" for i in range(4)]
+        pdf_file = _create_pdf(tmp_path / "v4_search.pdf", pages)
+
+        async def _run() -> None:
+            app = _ViewerApp()
+            async with app.run_test(size=(80, 24)) as pilot:
+                viewer = app.query_one(PDFViewer)
+                engine = PDFEngine(pdf_file)
+                try:
+                    viewer.load_pdf(engine)
+                    await app.workers.wait_for_complete()
+                    viewer.scroll_mode = ScrollMode.CONTINUOUS
+                    await app.workers.wait_for_complete()
+                    await pilot.pause()
+
+                    viewer.set_search_status("[1/2]")
+                    with (
+                        patch.object(viewer, "_clear_dynamic_pages") as spy_clear,
+                        patch.object(viewer, "_schedule_render") as spy_render,
+                    ):
+                        # Clearing when already empty clears badge only without rebuild.
+                        viewer.clear_search_highlight()
+                        assert viewer.query_one(PageIndicator).search_status == ""
+                        spy_clear.assert_not_called()
+                        spy_render.assert_not_called()
+
+                        # Empty query with flags normalizes to ("", False, False) -> no-op.
+                        viewer.set_search_highlight("", case_sensitive=True, regex=True)
+                        spy_clear.assert_not_called()
+                        spy_render.assert_not_called()
+
+                        # First real query rebuilds once; identical repeat is a no-op.
+                        viewer.set_search_highlight("aura")
+                        assert spy_clear.call_count == 1
+                        assert spy_render.call_count == 1
+
+                        viewer.set_search_highlight("aura")
+                        assert spy_clear.call_count == 1
+                        assert spy_render.call_count == 1
+
+                        # Changing flags triggers refresh.
+                        viewer.set_search_highlight("aura", case_sensitive=True)
+                        assert spy_clear.call_count == 2
+                        assert spy_render.call_count == 2
+
+                        # Clearing an active highlight delegates and clears.
+                        viewer.clear_search_highlight()
+                        assert viewer._search_query == ""
+                        assert viewer._search_case_sensitive is False
+                        assert viewer._search_regex is False
+                        assert spy_clear.call_count == 3
+                        assert spy_render.call_count == 3
+                finally:
+                    engine.close()
+
+        asyncio.run(_run())
+
+    def test_v5_cached_paginated_text_fast_path_skips_placeholder_and_thread(
+        self, tmp_path: Path
+    ) -> None:
+        pages = [f"Fast path page {i}" for i in range(4)]
+        pdf_file = _create_pdf(tmp_path / "v5_cached.pdf", pages)
+
+        async def _run() -> None:
+            app = _ViewerApp()
+            async with app.run_test(size=(140, 30)) as pilot:
+                viewer = app.query_one(PDFViewer)
+                engine = PDFEngine(pdf_file)
+                try:
+                    # Pre-warm pages 0, 1, 2; leave page 3 uncached.
+                    for p in (0, 1, 2):
+                        engine.get_page_markdown(p)
+
+                    viewer.load_pdf(engine)
+                    await app.workers.wait_for_complete()
+                    await pilot.pause()
+
+                    updates: list[str] = []
+                    orig_update = Markdown.update
+
+                    def _spy_update(self: Markdown, markdown: str):
+                        updates.append(markdown)
+                        return orig_update(self, markdown)
+
+                    # Cached single-page flip: no placeholder, no to_thread, bumps seq, triggers prefetch.
+                    viewer.current_page = 1
+                    seq_before = viewer._text_render_seq
+                    with (
+                        patch.object(Markdown, "update", _spy_update),
+                        patch("aura.widgets.pdf_viewer.asyncio.to_thread") as spy_thread,
+                        patch.object(viewer, "_prefetch_adjacent") as spy_prefetch,
+                    ):
+                        viewer._show_paginated_page()
+                        assert viewer._text_render_seq == seq_before + 1
+                        assert "Loading page..." not in updates
+                        assert any("Fast path page 1" in u for u in updates)
+                        spy_thread.assert_not_called()
+                        spy_prefetch.assert_called_once()
+
+                    # Cached spread flip (1, 2): also avoids placeholder and thread hop.
+                    updates.clear()
+                    viewer.page_layout = PageLayout.SPREAD
+                    await app.workers.wait_for_complete()
+                    updates.clear()
+                    seq_before = viewer._text_render_seq
+                    with (
+                        patch.object(Markdown, "update", _spy_update),
+                        patch("aura.widgets.pdf_viewer.asyncio.to_thread") as spy_thread,
+                        patch.object(viewer, "_prefetch_adjacent") as spy_prefetch,
+                    ):
+                        viewer._show_paginated_page()
+                        assert viewer._text_render_seq == seq_before + 1
+                        assert "Loading page..." not in updates
+                        assert any("Fast path page 1" in u for u in updates)
+                        assert any("Fast path page 2" in u for u in updates)
+                        spy_thread.assert_not_called()
+                        spy_prefetch.assert_called_once()
+
+                    # Uncached page 3 still uses placeholder + async worker path.
+                    viewer.page_layout = PageLayout.SINGLE
+                    await app.workers.wait_for_complete()
+                    with engine._cache_lock:
+                        engine._cache.pop(3, None)
+                    updates.clear()
+                    viewer.current_page = 3
+                    with patch.object(Markdown, "update", _spy_update):
+                        viewer._show_paginated_page()
+                        assert updates[0] == "Loading page..."
+                        await app.workers.wait_for_complete()
+                        assert any("Fast path page 3" in u for u in updates)
+                finally:
+                    engine.close()
+
+        asyncio.run(_run())
+
+    def test_v6_scroll_timer_pause_resume_and_page_widgets_rollback(self, tmp_path: Path) -> None:
+        pages = [f"Timer page {i}" for i in range(6)]
+        pdf_file = _create_pdf(tmp_path / "v6_timer.pdf", pages)
+
+        async def _run() -> None:
+            app = _ViewerApp()
+            async with app.run_test(size=(140, 30)) as pilot:
+                viewer = app.query_one(PDFViewer)
+                timer = viewer._scroll_timer
+                assert timer is not None
+                # Welcome screen: paused.
+                assert not timer._active.is_set()
+
+                engine = PDFEngine(pdf_file)
+                try:
+                    # Paginated TEXT: remains paused.
+                    viewer.load_pdf(engine)
+                    await app.workers.wait_for_complete()
+                    assert not timer._active.is_set()
+
+                    # Continuous TEXT: resumed.
+                    viewer.scroll_mode = ScrollMode.CONTINUOUS
+                    await app.workers.wait_for_complete()
+                    assert timer._active.is_set()
+                    assert set(viewer._page_widgets.keys()) == viewer._loaded_pages
+
+                    # Spread layout (effective_scroll_mode == PAGINATED): paused.
+                    viewer.page_layout = PageLayout.SPREAD
+                    await app.workers.wait_for_complete()
+                    assert not timer._active.is_set()
+
+                    # Back to single continuous: resumed.
+                    viewer.page_layout = PageLayout.SINGLE
+                    await app.workers.wait_for_complete()
+                    assert timer._active.is_set()
+
+                    # IMAGE mode: paused.
+                    with patch.object(engine, "_render_with_pdf2image", return_value=None):
+                        viewer.view_mode = ViewMode.IMAGE
+                        await app.workers.wait_for_complete()
+                        assert not timer._active.is_set()
+
+                    # Back to continuous TEXT, then show_loading pauses timer.
+                    viewer.view_mode = ViewMode.TEXT
+                    await app.workers.wait_for_complete()
+                    assert timer._active.is_set()
+
+                    viewer.show_loading("Opening...")
+                    assert not timer._active.is_set()
+                    assert viewer._page_widgets == {}
+
+                    # restore_state with active engine re-enters continuous -> resumed.
+                    viewer.restore_state()
+                    await app.workers.wait_for_complete()
+                    assert timer._active.is_set()
+
+                    # Stale mount rollback removes rolled-back pages from _page_widgets too.
+                    scroll = viewer.query_one("#pdf-scroll")
+                    viewer._clear_dynamic_pages()
+                    await pilot.pause(0.05)
+                    seq = viewer._scroll_load_seq
+                    orig_mount_all = scroll.mount_all
+
+                    async def _stale_mount(widgets, *args, **kwargs):
+                        res = await orig_mount_all(widgets, *args, **kwargs)
+                        viewer._scroll_load_seq += 1
+                        return res
+
+                    with patch.object(scroll, "mount_all", side_effect=_stale_mount):
+                        await viewer._mount_dynamic_pages_async(
+                            engine, [(0, "P0"), (1, "P1")], engine.page_count, seq
+                        )
+                    assert viewer._loaded_pages == set()
+                    assert viewer._page_widgets == {}
+
+                    # Ownership guard: stale rollback must not clobber a newer load's widgets.
+                    await pilot.pause(0.05)
+                    seq2 = viewer._scroll_load_seq
+                    newer_pair = (Static("new-sep"), Markdown("new-md"))
+
+                    async def _stale_mount_replaced(widgets, *args, **kwargs):
+                        res = await orig_mount_all(widgets, *args, **kwargs)
+                        viewer._scroll_load_seq += 1
+                        viewer._loaded_pages.add(0)
+                        viewer._page_widgets[0] = newer_pair
+                        return res
+
+                    with patch.object(scroll, "mount_all", side_effect=_stale_mount_replaced):
+                        await viewer._mount_dynamic_pages_async(
+                            engine, [(0, "stale-P0")], engine.page_count, seq2
+                        )
+                    assert 0 in viewer._loaded_pages
+                    assert viewer._page_widgets[0] is newer_pair
+
+                    # restore_state with no engine keeps timer paused.
+                    viewer._engine = None
+                    viewer.restore_state()
+                    assert not timer._active.is_set()
+                finally:
+                    engine.close()
+
+        asyncio.run(_run())
+
+    def test_v7_regex_anchor_preservation_and_non_regex_fast_path(self) -> None:
+        # Regex ^ anchor can match start of an unprotected slice after inline code.
+        assert highlight_markdown("`code`bar", "^bar", regex=True) == "`code`**`bar`**"
+        # Non-regex miss returns original string object via fast-path.
+        doc = "# Heading\n\nSome plain body without target."
+        assert highlight_markdown(doc, "absent-term") is doc
+        # Invalid regex safely returns original markdown.
+        assert highlight_markdown(doc, "[unclosed", regex=True) == doc
