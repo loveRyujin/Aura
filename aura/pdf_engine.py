@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -12,8 +13,29 @@ from typing import Any
 
 import pymupdf
 import pymupdf4llm
+from PIL import Image as PILImage
 
 SUPPORTED_EXTENSIONS: frozenset[str] = frozenset({".pdf", ".epub", ".mobi", ".xps", ".cbz"})
+_DEFAULT_IMAGE_CACHE_BYTES = 128 * 1024 * 1024
+_DEFAULT_MAX_SPREAD_CACHE = 6
+# Exact flags used by pymupdf.Page.search_for() (value 83).
+_SEARCH_FOR_FLAGS = (
+    pymupdf.TEXT_DEHYPHENATE
+    | pymupdf.TEXT_PRESERVE_WHITESPACE
+    | pymupdf.TEXT_PRESERVE_LIGATURES
+    | pymupdf.TEXT_MEDIABOX_CLIP
+)
+
+
+def _image_nbytes(image: Any) -> int:
+    """Estimate uncompressed pixel memory for a PIL-like image."""
+    width = getattr(image, "width", 0)
+    height = getattr(image, "height", 0)
+    if width <= 0 or height <= 0:
+        return 0
+    getbands = getattr(image, "getbands", None)
+    bands = len(getbands()) if callable(getbands) else 3
+    return int(width) * int(height) * max(1, bands)
 
 
 def is_supported_document(path: Path | str) -> bool:
@@ -43,18 +65,24 @@ class PDFEngine:
         path: Path | str,
         max_text_cache: int = 128,
         max_image_cache: int = 24,
+        max_image_cache_bytes: int = _DEFAULT_IMAGE_CACHE_BYTES,
+        max_spread_cache: int = _DEFAULT_MAX_SPREAD_CACHE,
     ) -> None:
         self._path = Path(os.path.abspath(os.path.expanduser(str(path))))
         self._doc_lock = threading.RLock()
-        self._lock = self._doc_lock
         self._cache_lock = threading.Lock()
         self._closed = False
         self._max_text_cache = max(0, max_text_cache)
         self._max_image_cache = max(0, max_image_cache)
+        self._max_image_cache_bytes = max(0, max_image_cache_bytes)
+        self._max_spread_cache = 0 if self._max_image_cache == 0 else max(0, max_spread_cache)
         self._cache: OrderedDict[int, str] = OrderedDict()
         self._image_cache: OrderedDict[tuple[int, int], Any] = OrderedDict()
+        self._spread_cache: OrderedDict[tuple[int, int, int, int], Any] = OrderedDict()
+        self._image_cache_bytes: int = 0
         self._aspect_cache: dict[int, float] = {}
         self._toc_cache: tuple[TOCEntry, ...] | None = None
+        self._pdftocairo_available: bool | None = None
         self._doc = pymupdf.open(str(self._path))
         self._page_count: int = len(self._doc)
         if self._page_count <= 0:
@@ -79,6 +107,41 @@ class PDFEngine:
     def page_count(self) -> int:
         return self._page_count
 
+    def _ensure_open(self) -> None:
+        if self._closed or self._doc.is_closed:
+            raise ValueError("document closed")
+
+    @staticmethod
+    def _lru_put(cache: OrderedDict[Any, Any], key: Any, value: Any, max_size: int) -> list[Any]:
+        """Insert *key*/*value* as MRU and return any overwritten or evicted values."""
+        evicted: list[Any] = []
+        if key in cache:
+            evicted.append(cache[key])
+        cache[key] = value
+        cache.move_to_end(key)
+        while len(cache) > max_size:
+            _, old = cache.popitem(last=False)
+            evicted.append(old)
+        return evicted
+
+    def _evict_image_bytes(self, *, keep_spread_floor: int = 0) -> None:
+        """Enforce combined byte cap across _image_cache and _spread_cache.
+
+        Must be called with ``self._cache_lock`` held. Keeps at least 2 entries
+        in ``_image_cache`` so two spread halves never evict each other.
+        """
+        if self._max_image_cache_bytes <= 0:
+            return
+        while self._image_cache_bytes > self._max_image_cache_bytes and len(self._image_cache) > 2:
+            _, old = self._image_cache.popitem(last=False)
+            self._image_cache_bytes = max(0, self._image_cache_bytes - _image_nbytes(old))
+        while (
+            self._image_cache_bytes > self._max_image_cache_bytes
+            and len(self._spread_cache) > keep_spread_floor
+        ):
+            _, old = self._spread_cache.popitem(last=False)
+            self._image_cache_bytes = max(0, self._image_cache_bytes - _image_nbytes(old))
+
     def is_page_cached(self, page_num: int) -> bool:
         with self._cache_lock:
             return page_num in self._cache
@@ -95,9 +158,13 @@ class PDFEngine:
         gutter_px: int = 12,
     ) -> bool:
         half_width = max(200, (total_width - gutter_px) // 2)
-        return self.is_image_cached(left_page, half_width) and self.is_image_cached(
-            right_page, half_width
-        )
+        with self._cache_lock:
+            if (left_page, right_page, total_width, gutter_px) in self._spread_cache:
+                return True
+            return (left_page, half_width) in self._image_cache and (
+                right_page,
+                half_width,
+            ) in self._image_cache
 
     def get_page_aspect_ratio(self, page_num: int) -> float:
         """Return width / height aspect ratio for *page_num* (cached)."""
@@ -106,8 +173,7 @@ class PDFEngine:
                 return self._aspect_cache[page_num]
 
         with self._doc_lock:
-            if self._closed or self._doc.is_closed:
-                raise ValueError("document closed")
+            self._ensure_open()
             if not (0 <= page_num < self._page_count):
                 raise ValueError(f"Page index {page_num} out of range")
             with self._cache_lock:
@@ -121,12 +187,12 @@ class PDFEngine:
                 self._aspect_cache[page_num] = ratio
         return ratio
 
-    def _extract_markdown_pages(self, pages: list[int]) -> str:
-        """Extract Markdown for *pages*, falling back to plain text on error."""
+    def _extract_page_markdown(self, page_num: int) -> str:
+        """Extract Markdown for *page_num*, falling back to plain text on error."""
         try:
-            return pymupdf4llm.to_markdown(self._doc, pages=pages, use_ocr=False)
+            return pymupdf4llm.to_markdown(self._doc, pages=[page_num], use_ocr=False)
         except Exception:
-            return "\n\n".join(self._doc[p].get_text("text") for p in pages)
+            return self._doc[page_num].get_text("text")
 
     def get_page_markdown(self, page_num: int) -> str:
         """Return Markdown text for a single page (0-indexed)."""
@@ -136,41 +202,26 @@ class PDFEngine:
                 return self._cache[page_num]
 
         with self._doc_lock:
-            if self._closed or self._doc.is_closed:
-                raise ValueError("document closed")
+            self._ensure_open()
             with self._cache_lock:
                 if page_num in self._cache:
                     self._cache.move_to_end(page_num)
                     return self._cache[page_num]
-            md = self._extract_markdown_pages([page_num])
+            md = self._extract_page_markdown(page_num)
 
         with self._cache_lock:
             if not self._closed and self._max_text_cache > 0:
-                self._cache[page_num] = md
-                self._cache.move_to_end(page_num)
-                while len(self._cache) > self._max_text_cache:
-                    self._cache.popitem(last=False)
+                self._lru_put(self._cache, page_num, md, self._max_text_cache)
         return md
 
     def get_toc(self) -> list[TOCEntry]:
         """Extract the document's table of contents."""
         toc_cache = self._toc_cache
-        if toc_cache is not None:
-            return list(toc_cache)
-        with self._doc_lock:
-            if self._closed or self._doc.is_closed:
-                return []
-            if self._toc_cache is None:
-                raw_toc = self._doc.get_toc()
-                self._toc_cache = tuple(
-                    TOCEntry(level=level, title=title, page=page - 1)
-                    for level, title, page in raw_toc
-                )
-            return list(self._toc_cache)
+        return list(toc_cache) if toc_cache is not None else []
 
     def get_toc_outline(self, max_depth: int = 2) -> str:
         """Return a compact text outline of the TOC (for system prompt)."""
-        entries = self.get_toc()
+        entries = self._toc_cache or ()
         lines: list[str] = []
         for e in entries:
             if e.level <= max_depth:
@@ -180,7 +231,7 @@ class PDFEngine:
 
     def get_section_for_page(self, page_num: int) -> str:
         """Return the chapter/section title that contains *page_num*."""
-        entries = self.get_toc()
+        entries = self._toc_cache or ()
         current_section = ""
         for e in entries:
             if e.page < 0:
@@ -200,7 +251,7 @@ class PDFEngine:
         total = self._page_count
         if total <= 0 or max_pages <= 0 or page_num < 0 or page_num >= total:
             return (0, 0)
-        entries = self.get_toc()
+        entries = self._toc_cache or ()
 
         sec_start = 0
         sec_end = total
@@ -226,35 +277,31 @@ class PDFEngine:
 
     def get_page_text(self, page_num: int) -> str:
         """Return plain text for a page (for AI context, fallback)."""
-        with self._lock:
+        with self._doc_lock:
+            self._ensure_open()
             return self._doc[page_num].get_text()
 
     def get_full_text(self, max_pages: int | None = None) -> str:
         """Return Markdown text for the entire document (or first N pages)."""
-        with self._doc_lock:
-            if self._closed or self._doc.is_closed:
-                raise ValueError("document closed")
-            total = (
-                min(max(0, max_pages), len(self._doc)) if max_pages is not None else len(self._doc)
-            )
-            if total == 0:
-                return ""
-            return self._extract_markdown_pages(list(range(total)))
+        end = self._page_count if max_pages is None else max(0, max_pages)
+        return self.get_page_range_text(0, end)
 
     def get_page_range_text(self, start: int, end: int) -> str:
         """Return Markdown for a range of pages [start, end) (0-indexed)."""
-        with self._doc_lock:
-            if self._closed or self._doc.is_closed:
+        with self._cache_lock:
+            if self._closed:
                 raise ValueError("document closed")
-            start = max(0, start)
-            end = min(end, len(self._doc))
-            if start >= end:
-                return ""
-            return self._extract_markdown_pages(list(range(start, end)))
+        start = max(0, start)
+        end = min(end, self._page_count)
+        if start >= end:
+            return ""
+        parts = [self.get_page_markdown(p) for p in range(start, end)]
+        return "\n\n".join(md.rstrip("\n") for md in parts)
 
     def render_page_pixmap(self, page_num: int, width: int) -> pymupdf.Pixmap:
         """Rasterize a page to a Pixmap scaled to fit the given width in pixels."""
-        with self._lock:
+        with self._doc_lock:
+            self._ensure_open()
             page = self._doc[page_num]
             page_rect = page.rect
             zoom = width / page_rect.width if page_rect.width > 0 else 1.0
@@ -277,20 +324,30 @@ class PDFEngine:
             else None
         )
         if image is None:
-            from PIL import Image as PILImage
-
             with self._doc_lock:
-                if self._closed or self._doc.is_closed:
-                    raise ValueError("document closed")
+                self._ensure_open()
+                with self._cache_lock:
+                    cached = self._image_cache.get(cache_key)
+                    if cached is not None:
+                        self._image_cache.move_to_end(cache_key)
+                        return cached
                 pix = self.render_page_pixmap(page_num, width)
-                image = PILImage.frombytes("RGB", (pix.width, pix.height), bytes(pix.samples))
+            image = PILImage.frombytes("RGB", (pix.width, pix.height), pix.samples_mv)
 
         with self._cache_lock:
             if not self._closed and self._max_image_cache > 0:
-                self._image_cache[cache_key] = image
-                self._image_cache.move_to_end(cache_key)
-                while len(self._image_cache) > self._max_image_cache:
-                    self._image_cache.popitem(last=False)
+                existing = self._image_cache.get(cache_key)
+                if existing is not None:
+                    self._image_cache.move_to_end(cache_key)
+                    return existing
+                evicted = self._lru_put(self._image_cache, cache_key, image, self._max_image_cache)
+                self._image_cache_bytes = max(
+                    0,
+                    self._image_cache_bytes
+                    + _image_nbytes(image)
+                    - sum(_image_nbytes(e) for e in evicted),
+                )
+                self._evict_image_bytes(keep_spread_floor=0)
         return image
 
     def render_spread_image(
@@ -301,8 +358,14 @@ class PDFEngine:
         gutter_px: int = 12,
     ) -> Any:
         """Compose two adjacent pages side by side with a book spine gutter."""
-        from PIL import Image as PILImage
-        from PIL import ImageDraw
+        spread_key = (left_page, right_page, total_width, gutter_px)
+        with self._cache_lock:
+            if self._closed:
+                raise ValueError("document closed")
+            cached = self._spread_cache.get(spread_key)
+            if cached is not None:
+                self._spread_cache.move_to_end(spread_key)
+                return cached
 
         half_width = max(200, (total_width - gutter_px) // 2)
         left_img = self.render_page_image(left_page, half_width)
@@ -320,12 +383,32 @@ class PDFEngine:
         )
         if gutter_px >= 4 and canvas_h > 0:
             x0 = left_rgb.width + (gutter_px - 2) // 2
-            draw = ImageDraw.Draw(canvas)
-            draw.rectangle([x0, 0, x0 + 1, canvas_h - 1], fill=(18, 20, 24))
+            canvas.paste((18, 20, 24), (x0, 0, x0 + 2, canvas_h))
+
+        with self._cache_lock:
+            if not self._closed and self._max_spread_cache > 0:
+                existing = self._spread_cache.get(spread_key)
+                if existing is not None:
+                    self._spread_cache.move_to_end(spread_key)
+                    return existing
+                evicted = self._lru_put(
+                    self._spread_cache, spread_key, canvas, self._max_spread_cache
+                )
+                self._image_cache_bytes = max(
+                    0,
+                    self._image_cache_bytes
+                    + _image_nbytes(canvas)
+                    - sum(_image_nbytes(e) for e in evicted),
+                )
+                self._evict_image_bytes(keep_spread_floor=1)
         return canvas
 
     def _render_with_pdf2image(self, page_num: int, width: int) -> Any | None:
         """Try Poppler-backed rendering via pdf2image for a single page."""
+        if self._pdftocairo_available is None:
+            self._pdftocairo_available = shutil.which("pdftocairo") is not None
+        if not self._pdftocairo_available:
+            return None
         try:
             from pdf2image import convert_from_path
 
@@ -352,6 +435,9 @@ class PDFEngine:
         regex: bool = False,
     ) -> list[tuple[int, str]]:
         """Search all pages for query, return list of (page_num, snippet)."""
+        with self._cache_lock:
+            if self._closed:
+                raise ValueError("document closed")
         if not query:
             return []
 
@@ -363,31 +449,51 @@ class PDFEngine:
             except re.error as exc:
                 raise ValueError(f"Invalid regex: {exc}") from exc
 
-        results: list[tuple[int, str]] = []
-        with self._doc_lock:
-            for i in range(len(self._doc)):
-                page = self._doc[i]
+        query_lower = query.lower()
+        use_cs_prefilter = case_sensitive and ("\n" not in query)
+
+        def _scan_doc(doc: pymupdf.Document) -> list[tuple[int, str]]:
+            results: list[tuple[int, str]] = []
+            for i in range(len(doc)):
+                page = doc[i]
                 if pattern is not None:
                     text = page.get_text()
                     match = pattern.search(text)
                     if match:
                         results.append((i, _snippet_for_span(text, match.start(), match.end())))
                 elif case_sensitive:
-                    text = page.get_text()
+                    if use_cs_prefilter:
+                        tp = page.get_textpage(flags=pymupdf.TEXTFLAGS_TEXT)
+                        if not tp.search(query, hit_max=1, quads=0):
+                            continue
+                        text = tp.extractText()
+                    else:
+                        text = page.get_text()
                     idx = text.find(query)
                     if idx != -1:
                         results.append((i, _snippet_for_span(text, idx, idx + len(query))))
                 else:
-                    hits = page.search_for(query)
-                    if hits:
+                    tp = page.get_textpage(flags=_SEARCH_FOR_FLAGS)
+                    if tp.search(query, hit_max=1, quads=0):
                         text = page.get_text()
-                        idx = text.lower().find(query.lower())
+                        idx = text.lower().find(query_lower)
                         if idx == -1:
                             snippet = text[:80].replace("\n", " ")
                             results.append((i, f"...{snippet}..."))
                         else:
                             results.append((i, _snippet_for_span(text, idx, idx + len(query))))
-        return results
+            return results
+
+        try:
+            standalone_doc = pymupdf.open(str(self._path))
+        except Exception:
+            with self._doc_lock:
+                self._ensure_open()
+                return _scan_doc(self._doc)
+        try:
+            return _scan_doc(standalone_doc)
+        finally:
+            standalone_doc.close()
 
     def close(self) -> None:
         with self._doc_lock:
@@ -397,6 +503,8 @@ class PDFEngine:
                 self._closed = True
                 self._cache.clear()
                 self._image_cache.clear()
+                self._spread_cache.clear()
+                self._image_cache_bytes = 0
                 self._aspect_cache.clear()
                 self._toc_cache = None
             if not self._doc.is_closed:

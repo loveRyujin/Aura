@@ -560,3 +560,93 @@ class TestTGPResourceSafety:
             ids = [tgp_image_mod._next_terminal_image_id() for _ in range(3)]
         assert ids == [2**32 - 1, 1, 2]
         assert all(1 <= i <= 0xFFFFFFFF for i in ids)
+
+    def test_r8_png_cache_uses_single_weakref_without_finalize_registry(self) -> None:
+        import weakref
+
+        assert isinstance(tgp_image_mod._PNG_SUPPORTED_MODES, frozenset)
+        registry_before = len(weakref.finalize._registry)
+        img = PILImage.new("RGB", (32, 32), (10, 20, 30))
+        img_id = id(img)
+
+        encoded = encode_pil_png_base64(img)
+        assert encoded
+        assert img_id in tgp_image_mod._PNG_B64_CACHE
+        assert len(weakref.finalize._registry) == registry_before
+
+        del img
+        gc.collect()
+        assert img_id not in tgp_image_mod._PNG_B64_CACHE
+
+    def test_r7_stable_image_reuses_and_releases_without_custom_setter(self) -> None:
+        import weakref
+
+        StableHalf = make_optimized_image_class(HalfcellImage)
+
+        class _StableApp(App):
+            def compose(self) -> ComposeResult:
+                yield StableHalf(id="img")
+
+        async def _run() -> None:
+            pil1 = PILImage.new("RGB", (80, 100), (10, 20, 30))
+            pil2 = PILImage.new("RGB", (80, 100), (40, 50, 60))
+            pil2_ref = weakref.ref(pil2)
+
+            app = _StableApp()
+            async with app.run_test(size=(60, 20)) as pilot:
+                widget = app.query_one("#img", StableHalf)
+                widget.styles.width = 20
+                widget.styles.height = 10
+                widget.image = pil1
+                await pilot.pause()
+                r1 = widget.render()
+                assert r1 is not None
+                # Same size & image reuses cached renderable
+                assert widget.render() is r1
+
+                # Size change rebuilds renderable
+                widget.styles.width = 30
+                await pilot.pause()
+                r2 = widget.render()
+                assert r2 is not r1
+
+                # Image swap invalidates via BaseImageWidget.image.setter
+                widget.image = pil2
+                await pilot.pause()
+                r3 = widget.render()
+                assert r3 is not r2
+
+                # Clearing image releases references cleanly
+                widget.image = None
+                assert widget.render() == ""
+                del r3, pil2
+                gc.collect()
+                assert pil2_ref() is None
+
+        asyncio.run(_run())
+
+    def test_r7_fast_tgp_render_delegates_oserror_to_on_error(self) -> None:
+        from textual.widgets import Static
+
+        FastTGP = make_optimized_image_class(TGPImage)
+        seen_errors: list[Exception] = []
+
+        def _on_error(exc: Exception) -> Static:
+            seen_errors.append(exc)
+            return Static("error")
+
+        class _ErrApp(App):
+            def compose(self) -> ComposeResult:
+                yield FastTGP(id="img", on_error=_on_error)
+
+        async def _run() -> None:
+            app = _ErrApp()
+            async with app.run_test(size=(60, 20)):
+                widget = app.query_one("#img", FastTGP)
+                widget._image = PILImage.new("RGB", (20, 20), (1, 2, 3))
+                with patch.object(FastTGP, "_Renderable", side_effect=OSError("boom")):
+                    assert widget.render() == ""
+                assert len(seen_errors) == 1
+                assert str(seen_errors[0]) == "boom"
+
+        asyncio.run(_run())

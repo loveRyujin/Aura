@@ -12,6 +12,7 @@ import sys
 import threading
 import weakref
 from base64 import b64encode
+from functools import partial
 from typing import IO, TYPE_CHECKING, Any, cast
 
 import textual_image.renderable.tgp as tgp_mod
@@ -39,9 +40,9 @@ _TGP_CHUNK_SIZE = 4096
 _PLACEHOLDER_CHAR = chr(tgp_mod._PLACEHOLDER)
 _DIACRITIC_CHARS = tuple(chr(cp) for cp in tgp_mod._NUMBER_TO_DIACRITIC)
 
-_PNG_SUPPORTED_MODES = ("RGB", "RGBA", "L", "LA", "P", "1")
-# Reentrant: the weakref.finalize eviction callback can fire from a GC pass
-# triggered by an allocation while this same thread already holds the lock.
+_PNG_SUPPORTED_MODES: frozenset[str] = frozenset({"RGB", "RGBA", "L", "LA", "P", "1"})
+# Reentrant: the weakref eviction callback can fire from a GC pass triggered
+# by an allocation while this same thread already holds the lock.
 _PNG_B64_LOCK = threading.RLock()
 _PNG_B64_CACHE: dict[int, tuple[weakref.ref[PILImage.Image], str]] = {}
 
@@ -96,8 +97,8 @@ def _evict_png_cache(img_id: int, ref: weakref.ref[PILImage.Image]) -> None:
 def encode_pil_png_base64(image: PILImage.Image) -> str:
     """Encode *image* as base64 PNG once and cache weakly by object identity.
 
-    Uses ``id(image)`` + ``weakref.ref`` + ``weakref.finalize`` because
-    ``PIL.Image.Image`` defines ``__eq__`` and is unhashable.
+    Uses ``id(image)`` + ``weakref.ref`` callback because ``PIL.Image.Image``
+    defines ``__eq__`` and is unhashable.
     """
     img_id = id(image)
     with _PNG_B64_LOCK:
@@ -108,15 +109,14 @@ def encode_pil_png_base64(image: PILImage.Image) -> str:
     source = image if image.mode in _PNG_SUPPORTED_MODES else image.convert("RGB")
     buf = io.BytesIO()
     source.save(buf, format="PNG", compress_level=1)
-    encoded = b64encode(buf.getvalue()).decode("ascii")
+    encoded = b64encode(buf.getbuffer()).decode("ascii")
 
-    ref = weakref.ref(image)
     with _PNG_B64_LOCK:
         existing = _PNG_B64_CACHE.get(img_id)
         if existing is not None and existing[0]() is image:
             return existing[1]
+        ref = weakref.ref(image, partial(_evict_png_cache, img_id))
         _PNG_B64_CACHE[img_id] = (ref, encoded)
-        weakref.finalize(image, _evict_png_cache, img_id, ref)
     return encoded
 
 
@@ -303,9 +303,9 @@ def make_optimized_image_class(
 ) -> type[_BaseImageWidget]:
     """Wrap *base_cls* with GPU-native TGP zooming or renderable-reuse stabilization."""
     base: Any = base_cls
-    image_prop = cast(property, base.image)
 
     if is_tgp_image_class(base_cls):
+        image_prop = cast(property, base.image)
 
         class _FastTGPImage(base, Renderable=FastTGPRenderable):  # type: ignore[call-arg]
             is_fast_tgp: bool = True
@@ -335,15 +335,7 @@ def make_optimized_image_class(
                     self._renderable.set_size(styled_w, styled_h)
                     return self._renderable
                 _cleanup_widget_renderable(self, suppress=False)
-                try:
-                    self._renderable = FastTGPRenderable(self._image, styled_w, styled_h)
-                except OSError as exc:
-                    if self.on_error is not None:
-                        self._error_widget = self.on_error(exc)
-                        self.refresh(recompose=True)
-                        return ""
-                    raise
-                return self._renderable
+                return super().render()
 
             def on_unmount(self) -> None:
                 _cleanup_widget_renderable(self)
@@ -354,38 +346,19 @@ def make_optimized_image_class(
     class _StableImage(base, Renderable=base._Renderable):  # type: ignore[call-arg]
         is_fast_tgp: bool = False
         _cached_render_key: tuple[Any, ...] | None = None
-        _cached_image_obj: Any = None
-
-        @property
-        def image(self) -> Any:
-            return image_prop.fget(self) if image_prop.fget else self._image
-
-        @image.setter
-        def image(self, value: Any) -> None:
-            self._cached_render_key = None
-            self._cached_image_obj = None
-            if image_prop.fset is not None:
-                image_prop.fset(self, value)
 
         def render(self) -> Any:
             if not self._image:
                 self._cached_render_key = None
-                self._cached_image_obj = None
                 return ""
             key = self._get_styled_size()
-            if (
-                self._renderable is not None
-                and self._cached_image_obj is self._image
-                and self._cached_render_key == key
-            ):
+            if self._renderable is not None and self._cached_render_key == key:
                 return self._renderable
-            self._cached_image_obj = self._image
             self._cached_render_key = key
             return super().render()
 
         def on_unmount(self) -> None:
             self._cached_render_key = None
-            self._cached_image_obj = None
             _cleanup_widget_renderable(self)
 
     _StableImage.__name__ = f"Stable{base_cls.__name__}"
