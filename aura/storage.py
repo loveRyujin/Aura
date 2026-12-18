@@ -64,6 +64,7 @@ class AuraDatabase:
                 try:
                     conn.row_factory = sqlite3.Row
                     conn.execute("PRAGMA journal_mode=WAL")
+                    conn.execute("PRAGMA synchronous=NORMAL")
                     conn.execute("PRAGMA foreign_keys=ON")
                     self._ensure_schema(conn)
                     if self._auto_migrate and self._legacy_dir is not None:
@@ -128,10 +129,6 @@ class AuraDatabase:
         )
         conn.commit()
 
-    def _get_meta(self, conn: sqlite3.Connection, key: str) -> str | None:
-        row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
-        return str(row["value"]) if row else None
-
     def _set_meta(self, conn: sqlite3.Connection, key: str, value: str) -> None:
         conn.execute(
             "INSERT INTO meta (key, value) VALUES (?, ?) "
@@ -139,32 +136,38 @@ class AuraDatabase:
             (key, value),
         )
 
-    def _maybe_migrate_legacy(
-        self, conn: sqlite3.Connection, legacy_dir: Path
-    ) -> dict[str, int]:
+    def _maybe_migrate_legacy(self, conn: sqlite3.Connection, legacy_dir: Path) -> dict[str, int]:
         counts = {"bookmarks": 0, "sessions": 0, "recent": 0}
         if not legacy_dir.exists():
             return counts
 
-        if self._get_meta(conn, "migrated_bookmarks") != "1":
-            counts["bookmarks"] = self._import_legacy_bookmarks(
-                conn, legacy_dir / "bookmarks.json"
-            )
+        migrated = {
+            str(row["key"])
+            for row in conn.execute(
+                "SELECT key FROM meta WHERE key IN "
+                "('migrated_bookmarks', 'migrated_sessions', 'migrated_recent') "
+                "AND value = '1'"
+            ).fetchall()
+        }
+        changed = False
+
+        if "migrated_bookmarks" not in migrated:
+            counts["bookmarks"] = self._import_legacy_bookmarks(conn, legacy_dir / "bookmarks.json")
             self._set_meta(conn, "migrated_bookmarks", "1")
+            changed = True
 
-        if self._get_meta(conn, "migrated_sessions") != "1":
-            counts["sessions"] = self._import_legacy_sessions(
-                conn, legacy_dir / "sessions"
-            )
+        if "migrated_sessions" not in migrated:
+            counts["sessions"] = self._import_legacy_sessions(conn, legacy_dir / "sessions")
             self._set_meta(conn, "migrated_sessions", "1")
+            changed = True
 
-        if self._get_meta(conn, "migrated_recent") != "1":
-            counts["recent"] = self._import_legacy_recent(
-                conn, legacy_dir / "recent_files.json"
-            )
+        if "migrated_recent" not in migrated:
+            counts["recent"] = self._import_legacy_recent(conn, legacy_dir / "recent_files.json")
             self._set_meta(conn, "migrated_recent", "1")
+            changed = True
 
-        conn.commit()
+        if changed:
+            conn.commit()
         return counts
 
     def migrate_legacy_json(self, legacy_dir: Path | None = None) -> dict[str, int]:
@@ -183,9 +186,7 @@ class AuraDatabase:
         except Exception:
             return None
 
-    def _import_legacy_bookmarks(
-        self, conn: sqlite3.Connection, json_path: Path
-    ) -> int:
+    def _import_legacy_bookmarks(self, conn: sqlite3.Connection, json_path: Path) -> int:
         data = self._read_json(json_path)
         if not isinstance(data, list):
             return 0
@@ -213,9 +214,7 @@ class AuraDatabase:
                 imported += 1
         return imported
 
-    def _import_legacy_sessions(
-        self, conn: sqlite3.Connection, sessions_dir: Path
-    ) -> int:
+    def _import_legacy_sessions(self, conn: sqlite3.Connection, sessions_dir: Path) -> int:
         if not sessions_dir.is_dir():
             return 0
         imported = 0
@@ -257,9 +256,7 @@ class AuraDatabase:
                         )
         return imported
 
-    def _import_legacy_recent(
-        self, conn: sqlite3.Connection, json_path: Path
-    ) -> int:
+    def _import_legacy_recent(self, conn: sqlite3.Connection, json_path: Path) -> int:
         data = self._read_json(json_path)
         if not isinstance(data, list):
             return 0

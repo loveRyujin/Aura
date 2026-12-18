@@ -3,17 +3,14 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
-import re
 import sys
 import threading
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Sequence
 from functools import partial
 from pathlib import Path
-from typing import Any, ClassVar, cast
+from typing import Any, cast
 
 from rich.color import Color
-from rich.markup import escape as escape_markup
 from rich.segment import Segment, Segments
 from rich.style import Style
 from textual.app import App, ComposeResult
@@ -32,12 +29,13 @@ from aura.ai_service import (
 )
 from aura.bookmarks import Bookmark, BookmarkManager
 from aura.config import EMBEDDING_PROVIDER_DEFAULTS, AppConfig
-from aura.exporter import default_export_path, export_book_notes, extract_qa_pairs
+from aura.exporter import default_export_path, export_book_notes
+from aura.markup import escape_markup as _escape_markup
 from aura.paths import normalize_path
 from aura.pdf_engine import PDFEngine
 from aura.rag import RAGService, RetrievedChunk
 from aura.recent_files import RecentFileManager
-from aura.session import ChatSession, SessionManager
+from aura.session import ChatSession, SessionManager, SessionSummary
 from aura.storage import AuraDatabase
 from aura.widgets.ai_sidebar import AISidebar
 from aura.widgets.file_dialog import FileDialog
@@ -70,19 +68,12 @@ def _normalize_path(path: Path | str) -> Path:
     return Path(normalize_path(path))
 
 
-def _escape_markup(text: str) -> str:
-    return re.sub(r"(?<!\\)\[", r"\\[", escape_markup(text))
-
-
 _DEFAULT_SCROLLBAR_BACK = Color.parse("#555555")
 _DEFAULT_SCROLLBAR_BAR = Color.parse("bright_magenta")
 
 
 class _CleanScrollBarRender(ScrollBarRender):
     """Slim half-cell scrollbar renderer free of East-Asian-Ambiguous glyphs."""
-
-    VERTICAL_BARS: ClassVar[list[str]] = [" "] * 8
-    HORIZONTAL_BARS: ClassVar[list[str]] = [" "] * 8
 
     @classmethod
     def render_bar(
@@ -101,9 +92,7 @@ class _CleanScrollBarRender(ScrollBarRender):
         blank = " " * width_thickness
 
         if window_size and int_size and virtual_size and int_size != virtual_size:
-            thumb_len = max(
-                1, min(int_size, round(int_size * (window_size / virtual_size)))
-            )
+            thumb_len = max(1, min(int_size, round(int_size * (window_size / virtual_size))))
             max_pos = virtual_size - window_size
             pos_ratio = min(1.0, max(0.0, position / max_pos)) if max_pos > 0 else 0.0
             start_idx = min(
@@ -112,9 +101,7 @@ class _CleanScrollBarRender(ScrollBarRender):
             )
             end_idx = start_idx + thumb_len
 
-            upper_seg = Segment(
-                blank, Style(bgcolor=back_color, meta={"@mouse.down": "scroll_up"})
-            )
+            upper_seg = Segment(blank, Style(bgcolor=back_color, meta={"@mouse.down": "scroll_up"}))
             lower_seg = Segment(
                 blank, Style(bgcolor=back_color, meta={"@mouse.down": "scroll_down"})
             )
@@ -252,9 +239,7 @@ class AuraApp(App):
                 if theme_kwargs:
                     primary = str(theme_kwargs.pop("primary", "#0178D4"))
                     dark = colors.get("dark", "true").lower() != "false"
-                    custom_theme = Theme(
-                        name="custom", primary=primary, dark=dark, **theme_kwargs
-                    )
+                    custom_theme = Theme(name="custom", primary=primary, dark=dark, **theme_kwargs)
                     custom_theme.to_color_system()
                     self.register_theme(custom_theme)
                     if target_theme == "textual-dark":
@@ -316,12 +301,9 @@ class AuraApp(App):
         if self._g_timer is not None:
             self._g_timer.stop()
             self._g_timer = None
-        if self._rag_cancel_event is not None:
-            self._rag_cancel_event.set()
-            self._rag_cancel_event = None
+        self._cancel_rag_worker()
         for worker in (
             self._ai_worker,
-            self._rag_worker,
             self._open_worker,
             self._search_worker,
         ):
@@ -387,9 +369,7 @@ class AuraApp(App):
         def _load_book_state():
             engine = PDFEngine(normalized)
             try:
-                session = self._session_mgr.load_or_create_for_book(
-                    book_path, set_active=False
-                )
+                session = self._session_mgr.load_or_create_for_book(book_path, set_active=False)
                 start_page = min(
                     max(0, session.current_page),
                     max(0, engine.page_count - 1),
@@ -439,15 +419,7 @@ class AuraApp(App):
             engine.close()
             return
 
-        if self._rag_cancel_event is not None:
-            self._rag_cancel_event.set()
-            self._rag_cancel_event = None
-        if self._rag_worker and self._rag_worker.is_running:
-            self._rag_worker.cancel()
-        self._rag_worker = None
-        self._rag_indexing = False
-        self._rag_failed = False
-        self._pending_chat_rebuild = False
+        self._cancel_rag_worker(reset_failed=True)
 
         viewer = self.query_one(PDFViewer)
         viewer.load_pdf(engine, initial_page=start_page)
@@ -464,15 +436,10 @@ class AuraApp(App):
             page_count=engine.page_count,
             toc_outline=toc_outline,
         )
-        self._session_mgr.set_active(session)
-        self._ai_service.bind_session(session)
 
         sidebar = self.query_one(AISidebar)
         sidebar.set_has_document(True)
-        sidebar.close_session_list()
-        sidebar.update_session_bar(session)
-        sidebar.rebuild_chat(session)
-        self._refresh_session_list()
+        self._activate_session(session, sync_context=False)
         self._sync_viewer_header()
 
         if rag_status.ready:
@@ -480,16 +447,8 @@ class AuraApp(App):
             chunk_text = f" ({rag_status.chunk_count} chunks)" if rag_status.chunk_count else ""
             sidebar.update_rag_status(f"{_INDEX_READY_MSG}{chunk_text}", ready=True)
         else:
-            self._rag_indexing = True
             start_msg = _INDEX_STALE_MSG if rag_status.stale else _INDEX_BUILDING_MSG
-            sidebar.update_rag_status(start_msg, ready=False)
-            cancel_event = threading.Event()
-            self._rag_cancel_event = cancel_event
-            self._rag_worker = self.run_worker(
-                partial(self._build_rag_index, engine, book_path, cancel_event),
-                exclusive=True,
-                group="rag-index",
-            )
+            self._start_rag_worker(engine, book_path, start_msg)
 
     def _update_ai_location(self) -> None:
         viewer = self.query_one(PDFViewer)
@@ -504,9 +463,7 @@ class AuraApp(App):
         self._pending_progress = (book_path, page)
         if self._progress_timer is not None:
             self._progress_timer.stop()
-        self._progress_timer = self.set_timer(
-            _PROGRESS_SAVE_DELAY, self._flush_progress_save
-        )
+        self._progress_timer = self.set_timer(_PROGRESS_SAVE_DELAY, self._flush_progress_save)
 
     def _flush_progress_save(self) -> None:
         if self._progress_timer is not None:
@@ -518,11 +475,31 @@ class AuraApp(App):
         self._pending_progress = None
 
         session = self._session_mgr.active_session
-        if session and session.book_path == book_path:
+        save_session = session is not None and session.book_path == book_path
+        if save_session and session is not None:
             session.current_page = page
-            self._session_mgr.save_session(session)
-        if book_path:
-            self._recent_files.update_progress(book_path, page)
+
+        if (
+            getattr(self._session_mgr, "_db", None) is self._db
+            and getattr(self._recent_files, "_db", None) is self._db
+        ):
+            if save_session or book_path:
+                with self._db.lock:
+                    conn = self._db.connection()
+                    try:
+                        if save_session:
+                            self._session_mgr.update_session_progress(session, commit=False)
+                        if book_path:
+                            self._recent_files.update_progress(book_path, page, commit=False)
+                        conn.commit()
+                    except BaseException:
+                        conn.rollback()
+                        raise
+        else:
+            if save_session:
+                self._session_mgr.update_session_progress(session)
+            if book_path:
+                self._recent_files.update_progress(book_path, page)
 
     def _update_sidebar_context(self) -> None:
         viewer = self.query_one(PDFViewer)
@@ -547,9 +524,7 @@ class AuraApp(App):
         visible = viewer.get_visible_pages()
         page = visible[0] if visible else viewer.current_page
         label = viewer.get_visible_page_label() or f"p.{page + 1}"
-        self.sub_title = (
-            f"{viewer.engine.filename}  {label}/{viewer.engine.page_count}"
-        )
+        self.sub_title = f"{viewer.engine.filename}  {label}/{viewer.engine.page_count}"
         self._update_ai_location()
         self._update_bookmark_indicator()
         self._update_sidebar_context()
@@ -584,9 +559,7 @@ class AuraApp(App):
 
         def _on_progress(done: int, total: int) -> None:
             if self._active_book_path == book_path:
-                sidebar.update_rag_status(
-                    f"Building index: {done}/{total}", ready=False
-                )
+                sidebar.update_rag_status(f"Building index: {done}/{total}", ready=False)
 
         try:
             count = await self._rag_service.build_index(
@@ -597,9 +570,7 @@ class AuraApp(App):
             )
             if cancel_event is not None and cancel_event.is_set():
                 return
-            status = await asyncio.to_thread(
-                self._rag_service.get_index_status, book_path
-            )
+            status = await asyncio.to_thread(self._rag_service.get_index_status, book_path)
             if cancel_event is not None and cancel_event.is_set():
                 return
             if self._active_book_path == book_path:
@@ -635,9 +606,7 @@ class AuraApp(App):
             ):
                 self._rag_indexing = False
 
-    def on_aisidebar_chat_message_sent(
-        self, event: AISidebar.ChatMessageSent
-    ) -> None:
+    def on_aisidebar_chat_message_sent(self, event: AISidebar.ChatMessageSent) -> None:
         if event.text == "__clear__":
             self._pending_chat_rebuild = False
             session = self._session_mgr.active_session
@@ -689,9 +658,7 @@ class AuraApp(App):
                             f"--- Page {p + 1} ---\n{md}"
                             for p, md in ((visible[0], left_md), (visible[1], right_md))
                         )
-                        label = (
-                            f"Current spread content (p.{visible[0] + 1}-p.{visible[1] + 1})"
-                        )
+                        label = f"Current spread content (p.{visible[0] + 1}-p.{visible[1] + 1})"
                         return joined, label
                     md = await asyncio.to_thread(engine.get_page_markdown, current_page)
                     return md, ""
@@ -703,41 +670,23 @@ class AuraApp(App):
                             engine.render_spread_image, visible[0], visible[1], 1400
                         )
                     else:
-                        img = await asyncio.to_thread(
-                            engine.render_page_image, current_page, 1200
-                        )
-                    image_data_url = await asyncio.to_thread(
-                        encode_pil_image_data_url, img
-                    )
+                        img = await asyncio.to_thread(engine.render_page_image, current_page, 1200)
+                    image_data_url = await asyncio.to_thread(encode_pil_image_data_url, img)
                 elif scope == ContextScope.CHAPTER:
-                    start, end = engine.get_section_page_range(
-                        current_page, max_pages=10
-                    )
-                    page_context = await asyncio.to_thread(
-                        engine.get_page_range_text, start, end
-                    )
+                    start, end = engine.get_section_page_range(current_page, max_pages=10)
+                    page_context = await asyncio.to_thread(engine.get_page_range_text, start, end)
                     if page_context:
-                        page_context_label = (
-                            f"Current chapter content (p.{start + 1}-p.{end})"
-                        )
+                        page_context_label = f"Current chapter content (p.{start + 1}-p.{end})"
                 elif (cmd and cmd.needs_page_context) or scope == ContextScope.PAGE:
-                    page_context, page_context_label = (
-                        await _fetch_visible_page_context()
-                    )
+                    page_context, page_context_label = await _fetch_visible_page_context()
                 elif await self._rag_service.has_index_async(book_path):
                     try:
-                        retrieved_chunks = await self._rag_service.retrieve(
-                            text, book_path
-                        )
+                        retrieved_chunks = await self._rag_service.retrieve(text, book_path)
                         rag_context = RAGService.format_context(retrieved_chunks)
                     except Exception:
-                        page_context, page_context_label = (
-                            await _fetch_visible_page_context()
-                        )
+                        page_context, page_context_label = await _fetch_visible_page_context()
                 else:
-                    page_context, page_context_label = (
-                        await _fetch_visible_page_context()
-                    )
+                    page_context, page_context_label = await _fetch_visible_page_context()
         except Exception as exc:
             sidebar.show_error(str(exc))
             return
@@ -756,9 +705,7 @@ class AuraApp(App):
         )
         await self._consume_stream(stream, sources=retrieved_chunks)
 
-    async def _consume_stream(
-        self, stream, *, sources: list[RetrievedChunk] | None = None
-    ) -> None:
+    async def _consume_stream(self, stream, *, sources: list[RetrievedChunk] | None = None) -> None:
         sidebar = self.query_one(AISidebar)
         starting_session = self._session_mgr.active_session
         sidebar.begin_ai_response(self._ai_service.model_name)
@@ -771,11 +718,7 @@ class AuraApp(App):
                     sidebar.end_ai_response_cancelled()
                 session = self._session_mgr.active_session
                 if session is not None and session is starting_session:
-                    self._session_mgr.save_session(session)
-                    if self._pending_chat_rebuild and not sidebar._streaming:
-                        self._pending_chat_rebuild = False
-                        sidebar.rebuild_chat(session)
-                    self._update_sidebar_context()
+                    self._finalize_stream_session(sidebar, session)
             raise
         except Exception as exc:
             sidebar.show_error(str(exc))
@@ -783,11 +726,7 @@ class AuraApp(App):
             session = self._session_mgr.active_session
             msg_idx: int | None = None
             msg_pinned = False
-            if (
-                session
-                and session.messages
-                and session.messages[-1].role == "assistant"
-            ):
+            if session and session.messages and session.messages[-1].role == "assistant":
                 msg_idx = len(session.messages) - 1
                 msg_pinned = session.messages[-1].pinned
             sidebar.end_ai_response(
@@ -796,20 +735,25 @@ class AuraApp(App):
                 pinned=msg_pinned,
             )
 
-        session = self._session_mgr.active_session
-        if session:
-            self._session_mgr.save_session(session)
-            if self._pending_chat_rebuild and not sidebar._streaming:
-                self._pending_chat_rebuild = False
-                sidebar.rebuild_chat(session)
-
-        self._update_sidebar_context()
+        self._finalize_stream_session(sidebar, self._session_mgr.active_session)
 
         self._start_worker(
             self._maybe_compress_session,
             exclusive=False,
             group="ai-compress",
         )
+
+    def _finalize_stream_session(
+        self,
+        sidebar: AISidebar,
+        session: ChatSession | None,
+    ) -> None:
+        if session is not None:
+            self._session_mgr.save_session(session)
+            if self._pending_chat_rebuild and not sidebar._streaming:
+                self._pending_chat_rebuild = False
+                sidebar.rebuild_chat(session)
+        self._update_sidebar_context()
 
     def _start_worker(
         self,
@@ -827,11 +771,7 @@ class AuraApp(App):
     async def _maybe_compress_session(self) -> None:
         session = self._session_mgr.active_session
         compressed = await self._ai_service.maybe_compress()
-        if (
-            compressed
-            and session is not None
-            and session is self._session_mgr.active_session
-        ):
+        if compressed and session is not None and session is self._session_mgr.active_session:
             self._session_mgr.save_session(session)
             sidebar = self.query_one(AISidebar)
             if not sidebar._streaming:
@@ -841,9 +781,7 @@ class AuraApp(App):
                 self._pending_chat_rebuild = True
             self._update_sidebar_context()
 
-    def on_aisidebar_citation_clicked(
-        self, event: AISidebar.CitationClicked
-    ) -> None:
+    def on_aisidebar_citation_clicked(self, event: AISidebar.CitationClicked) -> None:
         viewer = self.query_one(PDFViewer)
         if not viewer.engine:
             return
@@ -855,17 +793,13 @@ class AuraApp(App):
                 severity="warning",
             )
 
-    def on_aisidebar_model_switch_requested(
-        self, event: AISidebar.ModelSwitchRequested
-    ) -> None:
+    def on_aisidebar_model_switch_requested(self, event: AISidebar.ModelSwitchRequested) -> None:
         self.push_screen(
             ModelConfigScreen(self.config.ai, is_first_run=False),
             callback=self._on_model_configured,
         )
 
-    def on_aisidebar_theme_switch_requested(
-        self, event: AISidebar.ThemeSwitchRequested
-    ) -> None:
+    def on_aisidebar_theme_switch_requested(self, event: AISidebar.ThemeSwitchRequested) -> None:
         name = event.theme_name.strip()
         themes = sorted(self.available_themes.keys())
         if not name or name == "list":
@@ -881,9 +815,7 @@ class AuraApp(App):
         self.config.ui.theme = name
         self.notify(f"Switched theme to {name}.", severity="information")
 
-    def on_aisidebar_message_pin_toggled(
-        self, event: AISidebar.MessagePinToggled
-    ) -> None:
+    def on_aisidebar_message_pin_toggled(self, event: AISidebar.MessagePinToggled) -> None:
         session = self._session_mgr.active_session
         if not session:
             return
@@ -919,9 +851,7 @@ class AuraApp(App):
                 emb_defaults.get("model", self.config.embedding.model)
             )
             self.config.embedding.api_base = str(emb_defaults.get("api_base", ""))
-            self.config.embedding.dimension = (
-                int(raw_dim) if raw_dim is not None else default_dim
-            )
+            self.config.embedding.dimension = int(raw_dim) if raw_dim is not None else default_dim
             embedding_changed = True
 
         if self.config.embedding.provider == result.provider:
@@ -933,13 +863,7 @@ class AuraApp(App):
                 embedding_changed = True
 
         if embedding_changed:
-            if self._rag_cancel_event is not None:
-                self._rag_cancel_event.set()
-                self._rag_cancel_event = None
-            if self._rag_worker and self._rag_worker.is_running:
-                self._rag_worker.cancel()
-            self._rag_worker = None
-            self._rag_indexing = False
+            self._cancel_rag_worker()
             self._rag_service.close()
             self._rag_service = RAGService(self.config.embedding)
 
@@ -969,8 +893,7 @@ class AuraApp(App):
                 self.notify(f"Failed to save config: {exc}", severity="error")
                 return
             self.notify(
-                f"Model switched to {self.config.ai.resolved_model} "
-                f"(saved to {saved_path.name}).",
+                f"Model switched to {self.config.ai.resolved_model} (saved to {saved_path.name}).",
                 severity="information",
             )
         else:
@@ -979,30 +902,20 @@ class AuraApp(App):
                 severity="information",
             )
 
-    async def _ensure_rag_index_after_config(
-        self, engine: PDFEngine, book_path: str
-    ) -> None:
-        if (
-            not self.is_running
-            or self._active_book_path != book_path
-            or self.query_one(PDFViewer).engine is not engine
-        ):
-            return
-        if await self._rag_service.has_index_async(book_path):
-            self._rag_failed = False
-            return
-        if (
-            not self.is_running
-            or self._active_book_path != book_path
-            or self.query_one(PDFViewer).engine is not engine
-        ):
-            return
+    def _cancel_rag_worker(self, *, reset_failed: bool = False) -> None:
+        if self._rag_cancel_event is not None:
+            self._rag_cancel_event.set()
+            self._rag_cancel_event = None
         if self._rag_worker and self._rag_worker.is_running:
-            return
-        self._rag_failed = False
+            self._rag_worker.cancel()
+        self._rag_worker = None
+        self._rag_indexing = False
+        if reset_failed:
+            self._rag_failed = False
+
+    def _start_rag_worker(self, engine: PDFEngine, book_path: str, status_msg: str) -> None:
         self._rag_indexing = True
-        sidebar = self.query_one(AISidebar)
-        sidebar.update_rag_status(_INDEX_BUILDING_MSG, ready=False)
+        self.query_one(AISidebar).update_rag_status(status_msg, ready=False)
         cancel_event = threading.Event()
         self._rag_cancel_event = cancel_event
         self._rag_worker = self.run_worker(
@@ -1011,11 +924,29 @@ class AuraApp(App):
             group="rag-index",
         )
 
+    def _is_active_book(self, engine: PDFEngine, book_path: str) -> bool:
+        return (
+            self.is_running
+            and self._active_book_path == book_path
+            and self.query_one(PDFViewer).engine is engine
+        )
+
+    async def _ensure_rag_index_after_config(self, engine: PDFEngine, book_path: str) -> None:
+        if not self._is_active_book(engine, book_path):
+            return
+        if await self._rag_service.has_index_async(book_path):
+            self._rag_failed = False
+            return
+        if not self._is_active_book(engine, book_path):
+            return
+        if self._rag_worker and self._rag_worker.is_running:
+            return
+        self._rag_failed = False
+        self._start_rag_worker(engine, book_path, _INDEX_BUILDING_MSG)
+
     # ── Cancel ───────────────────────────────────────────────────
 
-    def on_aisidebar_cancel_requested(
-        self, event: AISidebar.CancelRequested
-    ) -> None:
+    def on_aisidebar_cancel_requested(self, event: AISidebar.CancelRequested) -> None:
         if self._ai_worker and self._ai_worker.is_running:
             self._ai_worker.cancel()
             sidebar = self.query_one(AISidebar)
@@ -1023,9 +954,7 @@ class AuraApp(App):
 
     # ── Session management ───────────────────────────────────────
 
-    def on_aisidebar_new_session_requested(
-        self, event: AISidebar.NewSessionRequested
-    ) -> None:
+    def on_aisidebar_new_session_requested(self, event: AISidebar.NewSessionRequested) -> None:
         self._flush_progress_save()
         self._cancel_ai_stream_if_running()
         viewer = self.query_one(PDFViewer)
@@ -1034,9 +963,7 @@ class AuraApp(App):
         session = self._session_mgr.create_session(book_path)
         self._activate_session(session)
 
-    def on_aisidebar_session_switched(
-        self, event: AISidebar.SessionSwitched
-    ) -> None:
+    def on_aisidebar_session_switched(self, event: AISidebar.SessionSwitched) -> None:
         self._flush_progress_save()
         self._cancel_ai_stream_if_running()
         self._session_mgr.save_session()
@@ -1101,23 +1028,44 @@ class AuraApp(App):
         book_path = session.book_path
         self._session_mgr.delete_session(deleted_id)
 
-        fallback = self._next_session_after_delete(book_path, deleted_id)
+        remaining = [
+            s
+            for s in self._session_mgr.list_session_summaries(book_path, limit=10)
+            if s.id != deleted_id
+        ]
+        fallback: ChatSession | None = None
+        if remaining:
+            fallback = self._session_mgr.get_session(remaining[0].id)
         if fallback is None:
             fallback = self._session_mgr.create_session(book_path)
+            prefetched: Sequence[ChatSession | SessionSummary] | None = [fallback]
+        else:
+            prefetched = remaining
 
-        self._activate_session(fallback)
+        viewer = self.query_one(PDFViewer)
+        if not viewer.engine or str(viewer.engine.path) != book_path:
+            prefetched = None
+
+        self._activate_session(fallback, session_summaries=prefetched)
         self.notify(
             f"Deleted session '{_escape_markup(deleted_title)}'.",
             severity="information",
         )
 
-    def _refresh_session_list(self) -> None:
-        viewer = self.query_one(PDFViewer)
-        book_path = str(viewer.engine.path) if viewer.engine else None
-        sessions = self._session_mgr.list_sessions(book_path)
+    def _refresh_session_list(
+        self,
+        sessions: Sequence[ChatSession | SessionSummary] | None = None,
+    ) -> None:
+        sidebar = self.query_one(AISidebar)
+        if sidebar.has_class("hidden"):
+            return
+        if sessions is None:
+            viewer = self.query_one(PDFViewer)
+            book_path = str(viewer.engine.path) if viewer.engine else None
+            sessions = self._session_mgr.list_session_summaries(book_path, limit=10)
         active = self._session_mgr.active_session
         active_id = active.id if active else ""
-        self.query_one(AISidebar).refresh_session_list(sessions, active_id)
+        sidebar.refresh_session_list(sessions, active_id)
 
     def _update_bookmark_indicator(self) -> None:
         viewer = self.query_one(PDFViewer)
@@ -1134,7 +1082,13 @@ class AuraApp(App):
             return f"{section} (p.{page + 1})"
         return f"{engine.filename} (p.{page + 1})"
 
-    def _activate_session(self, session) -> None:
+    def _activate_session(
+        self,
+        session: ChatSession,
+        *,
+        sync_context: bool = True,
+        session_summaries: Sequence[ChatSession | SessionSummary] | None = None,
+    ) -> None:
         self._pending_chat_rebuild = False
         self._session_mgr.set_active(session)
         self._ai_service.bind_session(session)
@@ -1142,17 +1096,9 @@ class AuraApp(App):
         sidebar.close_session_list()
         sidebar.update_session_bar(session)
         sidebar.rebuild_chat(session)
-        self._update_sidebar_context()
-        self._refresh_session_list()
-
-    def _next_session_after_delete(
-        self, book_path: str, deleted_id: str
-    ):
-        sessions = self._session_mgr.list_sessions(book_path)
-        for candidate in sessions:
-            if candidate.id != deleted_id:
-                return candidate
-        return None
+        if sync_context:
+            self._update_sidebar_context()
+        self._refresh_session_list(session_summaries)
 
     # ── Actions ──────────────────────────────────────────────────
 
@@ -1188,26 +1134,18 @@ class AuraApp(App):
         )
         self.push_screen(dialog, callback=self._on_search_result)
 
-    def _on_search_result(self, result: SearchSelection | int | None) -> None:
+    def _on_search_result(self, result: SearchSelection | None) -> None:
         if self._search_worker and self._search_worker.is_running:
             self._search_worker.cancel()
         self._search_worker = None
         if result is None:
             return
         viewer = self.query_one(PDFViewer)
-        if isinstance(result, int):
-            viewer.go_to_page(result, record_history=True)
-            return
 
         self._search_query = result.query
         self._search_case_sensitive = result.case_sensitive
         self._search_regex = result.regex
-        unique_pages: list[int] = []
-        seen: set[int] = set()
-        for page, _snippet in result.results:
-            if page not in seen:
-                seen.add(page)
-                unique_pages.append(page)
+        unique_pages = list(dict.fromkeys(page for page, _snippet in result.results))
         self._search_matches = unique_pages
 
         if result.page in unique_pages:
@@ -1222,14 +1160,10 @@ class AuraApp(App):
             refresh=False,
         )
         if self._search_matches and self._search_match_idx >= 0:
-            viewer.set_search_status(
-                f"[{self._search_match_idx + 1}/{len(self._search_matches)}]"
-            )
+            viewer.set_search_status(f"[{self._search_match_idx + 1}/{len(self._search_matches)}]")
         viewer.go_to_page(result.page, record_history=True)
 
-    def on_search_dialog_search_requested(
-        self, event: SearchDialog.SearchRequested
-    ) -> None:
+    def on_search_dialog_search_requested(self, event: SearchDialog.SearchRequested) -> None:
         viewer = self.query_one(PDFViewer)
         engine = viewer.engine
         if not engine:
@@ -1240,20 +1174,16 @@ class AuraApp(App):
         )
         if dialog is None:
             return
-        request_id = getattr(event, "request_id", None)
-
-        async def _run() -> None:
-            await self._run_search(
+        self._search_worker = self._start_worker(
+            partial(
+                self._run_search,
                 engine,
                 event.query,
                 case_sensitive=event.case_sensitive,
                 regex=event.regex,
                 dialog=dialog,
-                request_id=request_id,
-            )
-
-        self._search_worker = self._start_worker(
-            _run,
+                request_id=event.request_id,
+            ),
             exclusive=True,
             group="pdf-search",
         )
@@ -1292,21 +1222,9 @@ class AuraApp(App):
         if target is None or target not in self.screen_stack:
             return
         if error_msg:
-            if (
-                request_id is not None
-                and "request_id" in inspect.signature(target.show_error).parameters
-            ):
-                cast(Any, target).show_error(error_msg, request_id=request_id)
-            else:
-                target.show_error(error_msg)
+            target.show_error(error_msg, request_id=request_id)
         else:
-            if (
-                request_id is not None
-                and "request_id" in inspect.signature(target.show_results).parameters
-            ):
-                cast(Any, target).show_results(results, request_id=request_id)
-            else:
-                target.show_results(results)
+            target.show_results(results, request_id=request_id)
 
     def action_go_to_page(self) -> None:
         viewer = self.query_one(PDFViewer)
@@ -1334,9 +1252,7 @@ class AuraApp(App):
         self._g_pending = True
         if self._g_timer is not None:
             self._g_timer.stop()
-        self._g_timer = self.set_timer(
-            _G_CHORD_TIMEOUT, self._trigger_go_to_page_dialog
-        )
+        self._g_timer = self.set_timer(_G_CHORD_TIMEOUT, self._trigger_go_to_page_dialog)
 
     def _trigger_go_to_page_dialog(self) -> None:
         self._g_timer = None
@@ -1355,12 +1271,8 @@ class AuraApp(App):
             return
         viewer = self.query_one(PDFViewer)
         if self._search_matches:
-            self._search_match_idx = (self._search_match_idx + 1) % len(
-                self._search_matches
-            )
-            viewer.set_search_status(
-                f"[{self._search_match_idx + 1}/{len(self._search_matches)}]"
-            )
+            self._search_match_idx = (self._search_match_idx + 1) % len(self._search_matches)
+            viewer.set_search_status(f"[{self._search_match_idx + 1}/{len(self._search_matches)}]")
             viewer.go_to_page(
                 self._search_matches[self._search_match_idx],
                 record_history=True,
@@ -1372,12 +1284,8 @@ class AuraApp(App):
         if self._reader_action_blocked() or not self._search_matches:
             return
         viewer = self.query_one(PDFViewer)
-        self._search_match_idx = (self._search_match_idx - 1) % len(
-            self._search_matches
-        )
-        viewer.set_search_status(
-            f"[{self._search_match_idx + 1}/{len(self._search_matches)}]"
-        )
+        self._search_match_idx = (self._search_match_idx - 1) % len(self._search_matches)
+        viewer.set_search_status(f"[{self._search_match_idx + 1}/{len(self._search_matches)}]")
         viewer.go_to_page(
             self._search_matches[self._search_match_idx],
             record_history=True,
@@ -1453,11 +1361,11 @@ class AuraApp(App):
 
     def action_open_file(self) -> None:
         viewer = self.query_one(PDFViewer)
+        recent = self._recent_files.list_recent()
         if viewer.engine:
             start_dir = viewer.engine.path.parent
         else:
-            start_dir = self._recent_files.most_recent_dir() or Path.home()
-        recent = self._recent_files.list_recent()
+            start_dir = Path(recent[0].path).parent if recent else Path.home()
         self.push_screen(
             FileDialog(start_dir=start_dir, recent_files=recent),
             callback=self._on_file_selected,
@@ -1492,9 +1400,7 @@ class AuraApp(App):
         page = viewer.current_page
         bookmark = self._bookmarks.get_bookmark(book_path, page)
         initial_title = (
-            bookmark.title
-            if bookmark
-            else self._default_bookmark_title(viewer.engine, page)
+            bookmark.title if bookmark else self._default_bookmark_title(viewer.engine, page)
         )
         initial_note = bookmark.note if bookmark else ""
         initial_excerpt = bookmark.excerpt if bookmark else ""
@@ -1527,8 +1433,14 @@ class AuraApp(App):
         book_path = str(viewer.engine.path)
         bookmarks = self._bookmarks.list_bookmarks(book_path)
         sessions = self._session_mgr.list_sessions(book_path)
-        pinned_qa = len(extract_qa_pairs(sessions, only_pinned=True))
-        total_qa = len(extract_qa_pairs(sessions, only_pinned=False))
+        pinned_qa = 0
+        total_qa = 0
+        for session in sessions:
+            for msg in session.messages:
+                if msg.role == "assistant" and msg.content.strip():
+                    total_qa += 1
+                    if msg.pinned:
+                        pinned_qa += 1
         default_out = str(default_export_path(book_path))
         title = viewer.engine.path.stem
         self.push_screen(
@@ -1605,9 +1517,7 @@ class AuraApp(App):
                         ),
                     )
             return
-        page = result
-        if page is not None:
-            self.query_one(PDFViewer).go_to_page(page, record_history=True)
+        self.query_one(PDFViewer).go_to_page(result, record_history=True)
 
     def _on_bookmark_edited(
         self,
@@ -1667,10 +1577,7 @@ class AuraApp(App):
             return
         viewer = self.query_one(PDFViewer)
         viewer.toggle_layout()
-        if (
-            viewer.page_layout == PageLayout.SPREAD
-            and viewer.effective_layout == PageLayout.SINGLE
-        ):
+        if viewer.page_layout == PageLayout.SPREAD and viewer.effective_layout == PageLayout.SINGLE:
             self.notify(
                 f"Spread layout enabled (requires ≥{viewer._spread_min_width} columns; "
                 "using single page until widened).",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -10,13 +11,23 @@ from unittest.mock import MagicMock, patch
 import pytest
 from rich.text import Text
 from textual.app import App, ComposeResult
-from textual.widgets import Checkbox, Input, Label, ListView, Tree
+from textual.widgets import Button, Checkbox, Input, Label, ListView, Tree
 
+import aura.widgets as widgets_pkg
 from aura.__main__ import _clear_cache_dir, main
 from aura.pdf_engine import TOCEntry
 from aura.recent_files import RecentFile
 from aura.widgets.file_dialog import FileDialog, RecentFileItem, _escape_markup
-from aura.widgets.search_dialog import SearchDialog, SearchResult
+from aura.widgets.modals import (
+    BookmarksScreen,
+    ConfirmDeleteScreen,
+    EditBookmarkScreen,
+    ExportNotesScreen,
+    GoToPageScreen,
+    ModelConfigScreen,
+    RenameSessionScreen,
+)
+from aura.widgets.search_dialog import SearchDialog, SearchResult, SearchSelection
 from aura.widgets.toc_panel import TOCPanel
 
 
@@ -30,9 +41,7 @@ class _DialogHostApp(App):
         super().__init__()
         self.search_requests: list[SearchDialog.SearchRequested] = []
 
-    def on_search_dialog_search_requested(
-        self, event: SearchDialog.SearchRequested
-    ) -> None:
+    def on_search_dialog_search_requested(self, event: SearchDialog.SearchRequested) -> None:
         self.search_requests.append(event)
 
 
@@ -103,9 +112,7 @@ class TestFileDialogMarkupEscaping:
         escaped = _escape_markup("doc [unclosed [")
         assert escaped.count(r"\[") == 2
 
-    def test_recent_file_item_with_unclosed_bracket_renders_safely(
-        self, tmp_path: Path
-    ) -> None:
+    def test_recent_file_item_with_unclosed_bracket_renders_safely(self, tmp_path: Path) -> None:
         recent = [
             RecentFile(
                 path=str(tmp_path / "draft [unclosed [1.pdf"),
@@ -200,7 +207,9 @@ class TestSearchDialogRequestTracking:
                 search_input.value = "alpha"
                 await pilot.press("enter")
                 await pilot.pause()
-                dialog.show_results([(1, "alpha match")], request_id=app.search_requests[-1].request_id)
+                dialog.show_results(
+                    [(1, "alpha match")], request_id=app.search_requests[-1].request_id
+                )
                 await pilot.pause()
                 assert lv.display is True
                 assert len(lv.children) == 1
@@ -218,7 +227,9 @@ class TestSearchDialogRequestTracking:
                 assert app.search_requests[-1].case_sensitive is True
 
                 # Populate results again, then clear input -> stale results must disappear.
-                dialog.show_results([(2, "alpha case")], request_id=app.search_requests[-1].request_id)
+                dialog.show_results(
+                    [(2, "alpha case")], request_id=app.search_requests[-1].request_id
+                )
                 await pilot.pause()
                 assert lv.display is True
 
@@ -345,3 +356,200 @@ class TestMainCLI:
         mock_load.assert_called_once_with(valid_cfg)
         mock_app.assert_called_once_with(file_path=valid_pdf, config="LOADED_CFG")
         mock_app.return_value.run.assert_called_once_with()
+
+
+class TestLazyImportsAndWidgetsInit:
+    def test_widgets_init_lazy_exports_and_all(self) -> None:
+        expected = {
+            "AISidebar",
+            "BookmarksScreen",
+            "ConfirmDeleteScreen",
+            "EditBookmarkScreen",
+            "ExportNotesScreen",
+            "FileDialog",
+            "GoToPageScreen",
+            "ModelConfigScreen",
+            "PDFViewer",
+            "RenameSessionScreen",
+            "SearchDialog",
+            "TOCPanel",
+        }
+        assert expected.issubset(set(widgets_pkg.__all__))
+        assert expected.issubset(set(dir(widgets_pkg)))
+        assert widgets_pkg.ExportNotesScreen is ExportNotesScreen
+        assert widgets_pkg.ModelConfigScreen is ModelConfigScreen
+        with pytest.raises(AttributeError):
+            _ = widgets_pkg.DoesNotExistWidget
+
+    def test_import_isolation_no_litellm_or_textual_image(self) -> None:
+        file_dialog_check = (
+            "import sys; "
+            "import aura.widgets.file_dialog; "
+            "from aura.widgets import ExportNotesScreen, ModelConfigScreen; "
+            "assert 'textual_image' not in sys.modules; "
+            "assert 'litellm' not in sys.modules; "
+            "assert ExportNotesScreen.__name__ == 'ExportNotesScreen'; "
+            "assert ModelConfigScreen.__name__ == 'ModelConfigScreen'"
+        )
+        subprocess.run(
+            [sys.executable, "-c", file_dialog_check],
+            check=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+        app_check = "import sys; import aura.app; assert 'litellm' not in sys.modules"
+        subprocess.run(
+            [sys.executable, "-c", app_check],
+            check=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+
+class TestSearchResultDirectRender:
+    def test_height_one_direct_render_batch_extend_and_empty_clear(self) -> None:
+        async def _run() -> None:
+            app = _DialogHostApp()
+            dismissed: list[SearchSelection | None] = []
+            async with app.run_test(size=(80, 24)) as pilot:
+                dialog = SearchDialog(initial_query="alpha")
+                app.push_screen(dialog, callback=dismissed.append)
+                await pilot.pause()
+
+                lv = dialog.query_one("#search-results", ListView)
+                with patch.object(lv, "clear", wraps=lv.clear) as spy_clear:
+                    dialog._clear_results()
+                    spy_clear.assert_not_called()
+
+                long_snippet = (
+                    "prefix [unclosed [b]alpha[/b] " + ("word " * 50) + "trailing alpha end"
+                )
+                results = [(0, long_snippet), (4, "second alpha hit")]
+                dialog.show_results(results)
+                await pilot.pause()
+
+                items = list(dialog.query(SearchResult))
+                assert len(items) == 2
+                # Direct render(): no nested Label widgets and single-line height
+                assert len(list(items[0].query(Label))) == 0
+                assert items[0].region.height == 1
+                assert items[1].region.height == 1
+
+                rendered = items[0].render()
+                assert isinstance(rendered, Text)
+                assert rendered.plain.startswith("p.1  prefix [unclosed [b]alpha[/b] ")
+                assert any(span.style == "reverse bold" for span in rendered.spans)
+
+                # Selecting item dismisses SearchSelection cleanly
+                lv.focus()
+                lv.index = 1
+                lv.action_select_cursor()
+                await pilot.pause()
+                assert len(dismissed) == 1
+                assert isinstance(dismissed[0], SearchSelection)
+                assert dismissed[0].page == 4
+                assert dismissed[0].query == "alpha"
+                assert dismissed[0].results == results
+
+        asyncio.run(_run())
+
+
+class TestModalsBaseContracts:
+    def test_modals_preserve_ids_escape_and_confirm_delete_contract(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from aura.config import AIConfig
+
+        weird_cfg = tmp_path / "dir [unclosed" / "aura.toml"
+        monkeypatch.setattr("aura.widgets.modals.get_config_file", lambda: weird_cfg)
+
+        async def _run() -> None:
+            app = _DialogHostApp()
+            async with app.run_test(size=(100, 32)) as pilot:
+                # ConfirmDeleteScreen: Escape dismisses False (not None) and uses $error border
+                delete_results: list[bool] = []
+                del_screen = ConfirmDeleteScreen("Session [1]")
+                app.push_screen(del_screen, callback=delete_results.append)
+                await pilot.pause()
+                del_border = del_screen.query_one("#delete-container").styles.border
+                await pilot.press("escape")
+                await pilot.pause()
+                assert delete_results == [False]
+
+                # ConfirmDeleteScreen: Y dismisses True
+                app.push_screen(ConfirmDeleteScreen("Session 2"), callback=delete_results.append)
+                await pilot.pause()
+                await pilot.press("y")
+                await pilot.pause()
+                assert delete_results == [False, True]
+
+                # RenameSessionScreen uses primary border (distinct from ConfirmDeleteScreen)
+                rename_results: list[str | None] = []
+                rename_screen = RenameSessionScreen("Old Title")
+                app.push_screen(rename_screen, callback=rename_results.append)
+                await pilot.pause()
+                assert rename_screen.query_one("#rename-container").styles.border != del_border
+                assert rename_screen.query_one("#rename-input", Input).value == "Old Title"
+                await pilot.press("escape")
+                await pilot.pause()
+                assert rename_results == [None]
+
+                # GoToPageScreen, BookmarksScreen, EditBookmarkScreen, ExportNotesScreen, ModelConfigScreen
+                for screen, required_ids in (
+                    (GoToPageScreen(10), ("#goto-container", "#goto-input")),
+                    (BookmarksScreen([]), ("#bookmarks-container", "#bookmarks-title")),
+                    (
+                        EditBookmarkScreen("T"),
+                        (
+                            "#bookmark-edit-container",
+                            "#bookmark-title-input",
+                            "#bookmark-note-input",
+                            "#bookmark-excerpt-input",
+                            "#bookmark-save",
+                            "#bookmark-cancel",
+                        ),
+                    ),
+                    (
+                        ExportNotesScreen("/tmp/out.md", 1, 1, 2),
+                        (
+                            "#export-container",
+                            "#export-path",
+                            "#export-bookmarks",
+                            "#export-pinned-only",
+                            "#export-confirm",
+                            "#export-cancel",
+                        ),
+                    ),
+                    (
+                        ModelConfigScreen(AIConfig(), is_first_run=True),
+                        (
+                            "#model-cfg-container",
+                            "#cfg-title",
+                            "#cfg-hint",
+                            "#cfg-provider",
+                            "#cfg-model",
+                            "#cfg-api-key",
+                            "#cfg-api-base",
+                            "#cfg-save",
+                            "#cfg-apply",
+                            "#cfg-cancel",
+                        ),
+                    ),
+                ):
+                    results: list[object] = []
+                    app.push_screen(screen, callback=results.append)
+                    await pilot.pause()
+                    for selector in required_ids:
+                        assert screen.query_one(selector) is not None
+                    if isinstance(screen, ModelConfigScreen):
+                        assert isinstance(screen.query_one("#cfg-apply", Button), Button)
+                    await pilot.press("escape")
+                    await pilot.pause()
+                    assert results == [None]
+
+        asyncio.run(_run())

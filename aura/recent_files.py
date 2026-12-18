@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import json
-import os
-import tempfile
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
+from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from aura.paths import atomic_write_json as _atomic_write_json
 from aura.paths import normalize_path as _normalize_path
 
 if TYPE_CHECKING:
@@ -17,29 +17,6 @@ if TYPE_CHECKING:
 
 _DEFAULT_PATH = Path.home() / ".config" / "aura" / "recent_files.json"
 _MAX_RECENT = 20
-
-
-def _atomic_write_json(target: Path, data: object) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(data, ensure_ascii=False, indent=2)
-    fd, tmp_name = tempfile.mkstemp(
-        dir=target.parent,
-        prefix=f".{target.name}.",
-        suffix=".tmp",
-    )
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, target)
-    except Exception:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
 
 
 @dataclass
@@ -97,13 +74,11 @@ class RecentFileManager:
                 )
                 for r in rows
             ]
-            existing = [item for item in records if Path(item.path).exists()]
-            return existing[:limit]
+        else:
+            records = self._load_all()
+            records.sort(key=lambda item: item.last_opened, reverse=True)
 
-        records = self._load_all()
-        records.sort(key=lambda item: item.last_opened, reverse=True)
-        existing = [item for item in records if Path(item.path).exists()]
-        return existing[:limit]
+        return list(islice((item for item in records if Path(item.path).exists()), max(0, limit)))
 
     def record_open(self, path: str, current_page: int = 0) -> None:
         target = _normalize_path(path)
@@ -153,7 +128,13 @@ class RecentFileManager:
 
         self._save_all(records)
 
-    def update_progress(self, path: str, current_page: int) -> None:
+    def update_progress(
+        self,
+        path: str,
+        current_page: int,
+        *,
+        commit: bool = True,
+    ) -> None:
         target = _normalize_path(path)
         if self._db is not None:
             with self._db.lock:
@@ -162,7 +143,8 @@ class RecentFileManager:
                     "UPDATE recent_files SET current_page = ? WHERE path = ?",
                     (current_page, target),
                 )
-                conn.commit()
+                if commit:
+                    conn.commit()
             return
 
         records = self._load_all()

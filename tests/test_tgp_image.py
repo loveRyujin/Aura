@@ -100,7 +100,9 @@ class TestFastTGPImage:
             orig_save = PILImage.Image.save
             with (
                 patch.object(tgp_image_mod, "_write_tgp_sequences", side_effect=_capture),
-                patch.object(PILImage.Image, "save", autospec=True, side_effect=orig_save) as spy_save,
+                patch.object(
+                    PILImage.Image, "save", autospec=True, side_effect=orig_save
+                ) as spy_save,
             ):
                 app = _TGPApp()
                 async with app.run_test(size=(120, 30)) as pilot:
@@ -237,9 +239,7 @@ class TestFastTGPImage:
                     assert viewer._zoom_debounce_seconds() == pytest.approx(0.016)
                     engine = PDFEngine(pdf_file)
                     try:
-                        with patch.object(
-                            engine, "_render_with_pdf2image", return_value=None
-                        ):
+                        with patch.object(engine, "_render_with_pdf2image", return_value=None):
                             viewer.load_pdf(engine)
                             await app.workers.wait_for_complete()
 
@@ -266,11 +266,7 @@ class TestFastTGPImage:
                             for _ in range(4):
                                 viewer.zoom_out()
                                 await pilot.pause(0.04)
-                            all_cmds = [
-                                _parse_tgp_cmd(s)
-                                for batch in batches
-                                for s in batch
-                            ]
+                            all_cmds = [_parse_tgp_cmd(s) for batch in batches for s in batch]
                             assert all_cmds
                             assert all(p.get("a") != "t" for p, _ in all_cmds)
                             assert all(p.get("d") != "I" for p, _ in all_cmds)
@@ -392,9 +388,7 @@ class TestFastTGPImage:
                     viewer = app.query_one(PDFViewer)
                     engine = PDFEngine(pdf_file)
                     try:
-                        with patch.object(
-                            engine, "_render_with_pdf2image", return_value=None
-                        ):
+                        with patch.object(engine, "_render_with_pdf2image", return_value=None):
                             viewer.load_pdf(engine)
                             await app.workers.wait_for_complete()
                             scroll = viewer.query_one("#pdf-scroll")
@@ -414,9 +408,7 @@ class TestFastTGPImage:
                                 target_state = (img.region.x, img.region.width, img.region.height)
                                 assert target_state != prev_state
                                 changed = [
-                                    (x, w, h)
-                                    for _, x, w, h, _ in frames
-                                    if (x, w, h) != prev_state
+                                    (x, w, h) for _, x, w, h, _ in frames if (x, w, h) != prev_state
                                 ]
                                 # Every frame showing the zoom update must already match the settled (x, w, h)
                                 assert all(state == target_state for state in changed)
@@ -463,9 +455,7 @@ class TestFastTGPImage:
             texts = [seg.text for seg in rendered.segments if seg.text != "\n"]
             assert texts
             assert all(
-                unicodedata.east_asian_width(ch) in ("N", "Na")
-                for text in texts
-                for ch in text
+                unicodedata.east_asian_width(ch) in ("N", "Na") for text in texts for ch in text
             )
             if vertical:
                 assert any("▐" in seg.text for seg in rendered.segments)
@@ -499,9 +489,7 @@ class TestFastTGPImage:
         async def _run() -> None:
             with patch(
                 "aura.rag.RAGService.get_index_status",
-                return_value=SimpleNamespace(
-                    exists=True, ready=True, stale=False, chunk_count=1
-                ),
+                return_value=SimpleNamespace(exists=True, ready=True, stale=False, chunk_count=1),
             ):
                 app = AuraApp(file_path=pdf_file, config=AppConfig())
                 async with app.run_test(size=(120, 25)) as pilot:
@@ -528,9 +516,7 @@ class TestFastTGPImage:
                     assert app.screen.show_vertical_scrollbar is False
 
                     # ScrollTo tracks instantaneously without 0.1s easing animation fighting
-                    with patch.object(
-                        scroll, "scroll_to", wraps=scroll.scroll_to
-                    ) as spy_scroll_to:
+                    with patch.object(scroll, "scroll_to", wraps=scroll.scroll_to) as spy_scroll_to:
                         scroll.post_message(ScrollTo(y=12, animate=True))
                         await pilot.pause()
                         assert scroll.scroll_y == pytest.approx(12.0)
@@ -538,5 +524,129 @@ class TestFastTGPImage:
                         _, kwargs = spy_scroll_to.call_args
                         assert kwargs.get("animate") is False
                         assert kwargs.get("immediate") is True
+
+        asyncio.run(_run())
+
+
+class TestTGPResourceSafety:
+    def test_png_cache_finalizer_reentry_does_not_deadlock(self) -> None:
+        import threading
+
+        done = threading.Event()
+
+        def _worker() -> None:
+            img = PILImage.new("RGB", (16, 16), (1, 2, 3))
+            encode_pil_png_base64(img)
+            img_id = id(img)
+            # A GC pass triggered while this thread holds the cache lock runs
+            # the weakref.finalize eviction callback, which re-acquires it.
+            with tgp_image_mod._PNG_B64_LOCK:
+                del img
+                gc.collect()
+            assert img_id not in tgp_image_mod._PNG_B64_CACHE
+            done.set()
+
+        t = threading.Thread(target=_worker, daemon=True)
+        t.start()
+        t.join(timeout=5)
+        assert done.is_set(), "PNG cache finalizer deadlocked on non-reentrant lock"
+
+    def test_terminal_image_ids_wrap_into_32bit_range(self) -> None:
+        import itertools
+
+        import textual_image.renderable.tgp as tgp_mod
+
+        with patch.object(tgp_mod.Image, "_image_id_counter", itertools.count(2**32 - 1)):
+            ids = [tgp_image_mod._next_terminal_image_id() for _ in range(3)]
+        assert ids == [2**32 - 1, 1, 2]
+        assert all(1 <= i <= 0xFFFFFFFF for i in ids)
+
+    def test_r8_png_cache_uses_single_weakref_without_finalize_registry(self) -> None:
+        import weakref
+
+        assert isinstance(tgp_image_mod._PNG_SUPPORTED_MODES, frozenset)
+        registry_before = len(weakref.finalize._registry)
+        img = PILImage.new("RGB", (32, 32), (10, 20, 30))
+        img_id = id(img)
+
+        encoded = encode_pil_png_base64(img)
+        assert encoded
+        assert img_id in tgp_image_mod._PNG_B64_CACHE
+        assert len(weakref.finalize._registry) == registry_before
+
+        del img
+        gc.collect()
+        assert img_id not in tgp_image_mod._PNG_B64_CACHE
+
+    def test_r7_stable_image_reuses_and_releases_without_custom_setter(self) -> None:
+        import weakref
+
+        StableHalf = make_optimized_image_class(HalfcellImage)
+
+        class _StableApp(App):
+            def compose(self) -> ComposeResult:
+                yield StableHalf(id="img")
+
+        async def _run() -> None:
+            pil1 = PILImage.new("RGB", (80, 100), (10, 20, 30))
+            pil2 = PILImage.new("RGB", (80, 100), (40, 50, 60))
+            pil2_ref = weakref.ref(pil2)
+
+            app = _StableApp()
+            async with app.run_test(size=(60, 20)) as pilot:
+                widget = app.query_one("#img", StableHalf)
+                widget.styles.width = 20
+                widget.styles.height = 10
+                widget.image = pil1
+                await pilot.pause()
+                r1 = widget.render()
+                assert r1 is not None
+                # Same size & image reuses cached renderable
+                assert widget.render() is r1
+
+                # Size change rebuilds renderable
+                widget.styles.width = 30
+                await pilot.pause()
+                r2 = widget.render()
+                assert r2 is not r1
+
+                # Image swap invalidates via BaseImageWidget.image.setter
+                widget.image = pil2
+                await pilot.pause()
+                r3 = widget.render()
+                assert r3 is not r2
+
+                # Clearing image releases references cleanly
+                widget.image = None
+                assert widget.render() == ""
+                del r3, pil2
+                gc.collect()
+                assert pil2_ref() is None
+
+        asyncio.run(_run())
+
+    def test_r7_fast_tgp_render_delegates_oserror_to_on_error(self) -> None:
+        from textual.widgets import Static
+
+        FastTGP = make_optimized_image_class(TGPImage)
+        seen_errors: list[Exception] = []
+
+        def _on_error(exc: Exception) -> Static:
+            seen_errors.append(exc)
+            return Static("error")
+
+        class _ErrApp(App):
+            def compose(self) -> ComposeResult:
+                yield FastTGP(id="img", on_error=_on_error)
+
+        async def _run() -> None:
+            app = _ErrApp()
+            async with app.run_test(size=(60, 20)):
+                widget = app.query_one("#img", FastTGP)
+                widget._image = PILImage.new("RGB", (20, 20), (1, 2, 3))
+                with patch.object(FastTGP, "_Renderable", side_effect=OSError("boom")):
+                    assert widget.render() == ""
+                assert len(seen_errors) == 1
+                assert str(seen_errors[0]) == "boom"
 
         asyncio.run(_run())

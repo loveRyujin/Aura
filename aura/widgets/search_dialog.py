@@ -5,47 +5,55 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from rich.markup import escape as escape_markup
+from rich.text import Text
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical
 from textual.message import Message
 from textual.screen import ModalScreen
 from textual.widgets import Checkbox, Input, Label, ListItem, ListView
 
-
-def _escape_markup(text: str) -> str:
-    return re.sub(r"(?<!\\)\[", r"\\[", escape_markup(text))
+from aura.markup import escape_markup as _escape_markup
 
 
-def _format_snippet(
-    snippet: str,
+def _compile_search_pattern(
     query: str,
     *,
     case_sensitive: bool = False,
     regex: bool = False,
-) -> str:
+) -> re.Pattern[str] | None:
     if not query:
-        return _escape_markup(snippet)
-
+        return None
     flags = 0 if case_sensitive else re.IGNORECASE
     try:
-        pattern = re.compile(query if regex else re.escape(query), flags)
+        return re.compile(query if regex else re.escape(query), flags)
     except re.error:
-        return _escape_markup(snippet)
+        return None
 
-    parts: list[str] = []
+
+def _format_snippet_text(
+    page: int,
+    snippet: str,
+    pattern: re.Pattern[str] | None,
+) -> Text:
+    text = Text(no_wrap=True, overflow="crop")
+    text.append(f"p.{page + 1}", style="bold")
+    text.append("  ")
+    if pattern is None:
+        text.append(snippet)
+        return text
+
     pos = 0
     for match in pattern.finditer(snippet):
         if match.start() == match.end():
             continue
         if match.start() > pos:
-            parts.append(_escape_markup(snippet[pos : match.start()]))
-        parts.append(f"[reverse bold]{_escape_markup(match.group(0))}[/]")
+            text.append(snippet[pos : match.start()])
+        text.append(match.group(0), style="reverse bold")
         pos = match.end()
 
     if pos < len(snippet):
-        parts.append(_escape_markup(snippet[pos:]))
-    return "".join(parts) if parts else _escape_markup(snippet)
+        text.append(snippet[pos:])
+    return text
 
 
 @dataclass
@@ -57,7 +65,6 @@ class SearchSelection:
     case_sensitive: bool
     regex: bool
     results: list[tuple[int, str]]
-    selected_index: int
 
 
 class SearchResult(ListItem):
@@ -71,6 +78,7 @@ class SearchResult(ListItem):
         query: str = "",
         case_sensitive: bool = False,
         regex: bool = False,
+        pattern: re.Pattern[str] | None = None,
     ) -> None:
         super().__init__()
         self.page = page
@@ -78,19 +86,23 @@ class SearchResult(ListItem):
         self._query = query
         self._case_sensitive = case_sensitive
         self._regex = regex
-
-    def compose(self) -> ComposeResult:
-        formatted = _format_snippet(
-            self.snippet,
-            self._query,
-            case_sensitive=self._case_sensitive,
-            regex=self._regex,
+        compiled = (
+            pattern
+            if pattern is not None
+            else _compile_search_pattern(
+                query,
+                case_sensitive=case_sensitive,
+                regex=regex,
+            )
         )
-        yield Label(f"[b]p.{self.page + 1}[/b]  {formatted}")
+        self._rendered = _format_snippet_text(page, snippet, compiled)
+
+    def render(self) -> Text:
+        return self._rendered
 
 
-class SearchDialog(ModalScreen[SearchSelection | int | None]):
-    """Modal search dialog that returns a SearchSelection or page number."""
+class SearchDialog(ModalScreen[SearchSelection | None]):
+    """Modal search dialog that returns a SearchSelection."""
 
     DEFAULT_CSS = """
     SearchDialog {
@@ -127,6 +139,10 @@ class SearchDialog(ModalScreen[SearchSelection | int | None]):
 
     SearchDialog ListView {
         height: 1fr;
+    }
+
+    SearchDialog #search-results > SearchResult {
+        height: 1;
     }
 
     SearchDialog #no-results {
@@ -202,7 +218,8 @@ class SearchDialog(ModalScreen[SearchSelection | int | None]):
 
     def _clear_results(self) -> None:
         lv = self.query_one("#search-results", ListView)
-        lv.clear()
+        if lv.children:
+            lv.clear()
         lv.display = False
         self._last_results = []
         self.query_one("#no-results", Label).display = False
@@ -259,7 +276,8 @@ class SearchDialog(ModalScreen[SearchSelection | int | None]):
             return
         lv = self.query_one("#search-results", ListView)
         no_results = self.query_one("#no-results", Label)
-        lv.clear()
+        if lv.children:
+            lv.clear()
         self._last_results = list(results)
 
         if not results:
@@ -270,16 +288,22 @@ class SearchDialog(ModalScreen[SearchSelection | int | None]):
 
         no_results.display = False
         lv.display = True
-        for page, snippet in results:
-            lv.append(
-                SearchResult(
-                    page,
-                    snippet,
-                    query=self._last_query,
-                    case_sensitive=self._case_sensitive,
-                    regex=self._regex,
-                )
+        pattern = _compile_search_pattern(
+            self._last_query,
+            case_sensitive=self._case_sensitive,
+            regex=self._regex,
+        )
+        lv.extend(
+            SearchResult(
+                page,
+                snippet,
+                query=self._last_query,
+                case_sensitive=self._case_sensitive,
+                regex=self._regex,
+                pattern=pattern,
             )
+            for page, snippet in results
+        )
 
     def show_error(
         self,
@@ -297,8 +321,6 @@ class SearchDialog(ModalScreen[SearchSelection | int | None]):
     def on_list_view_selected(self, event: ListView.Selected) -> None:
         item = event.item
         if isinstance(item, SearchResult):
-            lv = self.query_one("#search-results", ListView)
-            idx = lv.index if lv.index is not None else 0
             self.dismiss(
                 SearchSelection(
                     page=item.page,
@@ -306,7 +328,6 @@ class SearchDialog(ModalScreen[SearchSelection | int | None]):
                     case_sensitive=self._case_sensitive,
                     regex=self._regex,
                     results=list(self._last_results),
-                    selected_index=idx,
                 )
             )
 

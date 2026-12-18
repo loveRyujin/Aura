@@ -6,7 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from aura.session import ChatSession, SessionManager, _book_hash
+from aura.session import ChatMessage, ChatSession, SessionManager, SessionSummary, _book_hash
+from aura.storage import AuraDatabase
 
 
 class TestBookHash:
@@ -218,7 +219,7 @@ class TestSessionManager:
             def fail_replace(src, dst):
                 raise OSError("simulated replace failure")
 
-            monkeypatch.setattr("aura.session.os.replace", fail_replace)
+            monkeypatch.setattr("aura.paths.os.replace", fail_replace)
 
             session.current_page = 99
             with pytest.raises(OSError):
@@ -228,3 +229,266 @@ class TestSessionManager:
             reloaded = SessionManager(base_dir=Path(tmpdir)).get_session(session.id)
             assert reloaded is not None
             assert reloaded.current_page == 3
+
+
+class TestSessionManagerSQLiteOptimizations:
+    """Tests for A3 targeted SQLite updates and A4 JOIN batch loading / summaries."""
+
+    def test_sqlite_update_session_progress_preserves_message_rowids_and_tx_batching(
+        self, tmp_path
+    ):
+        db = AuraDatabase(tmp_path / "aura.db", auto_migrate_legacy=False)
+        mgr = SessionManager(db=db)
+        try:
+            session = mgr.create_session("/tmp/book.pdf", "Progress Book")
+            session.messages.extend(
+                [
+                    ChatMessage(role="user", content="Q1"),
+                    ChatMessage(role="assistant", content="A1"),
+                ]
+            )
+            mgr.save_session(session)
+
+            conn = db.connection()
+            before_ids = [
+                r["id"]
+                for r in conn.execute(
+                    "SELECT id FROM session_messages WHERE session_id = ? ORDER BY position",
+                    (session.id,),
+                ).fetchall()
+            ]
+            assert len(before_ids) == 2
+
+            # Standalone targeted update must not rewrite session_messages
+            session.current_page = 17
+            mgr.update_session_progress(session)
+            after_ids = [
+                r["id"]
+                for r in conn.execute(
+                    "SELECT id FROM session_messages WHERE session_id = ? ORDER BY position",
+                    (session.id,),
+                ).fetchall()
+            ]
+            assert after_ids == before_ids
+            reloaded = mgr.get_session(session.id)
+            assert reloaded is not None
+            assert reloaded.current_page == 17
+
+            # commit=False supports batching inside a caller transaction
+            with db.lock:
+                session.current_page = 29
+                mgr.update_session_progress(session, commit=False)
+                assert conn.in_transaction is True
+                conn.commit()
+            reloaded = mgr.get_session(session.id)
+            assert reloaded is not None
+            assert reloaded.current_page == 29
+
+            # Fallback when rowcount == 0 (unsaved in-memory session)
+            unsaved = ChatSession(
+                id="unsaved-1",
+                title="Unsaved",
+                book_path="/tmp/book.pdf",
+                messages=[ChatMessage(role="user", content="Hi")],
+                current_page=5,
+            )
+            mgr.update_session_progress(unsaved)
+            loaded_unsaved = mgr.get_session("unsaved-1")
+            assert loaded_unsaved is not None
+            assert loaded_unsaved.current_page == 5
+            assert len(loaded_unsaved.messages) == 1
+        finally:
+            db.close()
+
+    def test_sqlite_rename_session_active_and_non_active_contracts(self, tmp_path):
+        db = AuraDatabase(tmp_path / "aura.db", auto_migrate_legacy=False)
+        mgr = SessionManager(db=db)
+        try:
+            s1 = mgr.create_session("/tmp/book.pdf", "First")
+            s1.messages.extend(
+                [
+                    ChatMessage(role="user", content="Q1"),
+                    ChatMessage(role="assistant", content="A1"),
+                ]
+            )
+            mgr.save_session(s1)
+
+            s2 = mgr.create_session("/tmp/book.pdf", "Second")
+            s2.messages.append(ChatMessage(role="user", content="Q2"))
+            mgr.save_session(s2)
+            mgr.set_active(s1)
+
+            conn = db.connection()
+            s1_ids = [
+                r["id"]
+                for r in conn.execute(
+                    "SELECT id FROM session_messages WHERE session_id = ? ORDER BY position",
+                    (s1.id,),
+                ).fetchall()
+            ]
+            s2_ids = [
+                r["id"]
+                for r in conn.execute(
+                    "SELECT id FROM session_messages WHERE session_id = ? ORDER BY position",
+                    (s2.id,),
+                ).fetchall()
+            ]
+
+            # Rename active session: targeted UPDATE, returns self._active
+            renamed_active = mgr.rename_session(s1.id, "First Renamed")
+            assert renamed_active is s1
+            assert s1.title == "First Renamed"
+            assert [
+                r["id"]
+                for r in conn.execute(
+                    "SELECT id FROM session_messages WHERE session_id = ? ORDER BY position",
+                    (s1.id,),
+                ).fetchall()
+            ] == s1_ids
+
+            # Rename non-active session: targeted UPDATE + returns populated ChatSession
+            renamed_other = mgr.rename_session(s2.id, "Second Renamed")
+            assert renamed_other is not None
+            assert renamed_other.id == s2.id
+            assert renamed_other.title == "Second Renamed"
+            assert [m.content for m in renamed_other.messages] == ["Q2"]
+            assert [
+                r["id"]
+                for r in conn.execute(
+                    "SELECT id FROM session_messages WHERE session_id = ? ORDER BY position",
+                    (s2.id,),
+                ).fetchall()
+            ] == s2_ids
+
+            # Rename missing session returns None
+            assert mgr.rename_session("does-not-exist", "Nope") is None
+
+            # Rename active session not yet in DB falls back to full write
+            ephemeral = ChatSession(
+                id="ephemeral-1",
+                title="Tmp",
+                book_path="/tmp/book.pdf",
+                messages=[ChatMessage(role="user", content="unsaved")],
+            )
+            mgr.set_active(ephemeral)
+            assert mgr.rename_session("ephemeral-1", "Saved Title") is ephemeral
+            reloaded = mgr.get_session("ephemeral-1")
+            assert reloaded is not None
+            assert reloaded.title == "Saved Title"
+            assert [m.content for m in reloaded.messages] == ["unsaved"]
+        finally:
+            db.close()
+
+    def test_sqlite_toggle_message_pin_targeted_and_fallback(self, tmp_path):
+        db = AuraDatabase(tmp_path / "aura.db", auto_migrate_legacy=False)
+        mgr = SessionManager(db=db)
+        try:
+            session = mgr.create_session("/tmp/book.pdf", "Pins")
+            session.messages.extend(
+                [
+                    ChatMessage(role="user", content="Q1"),
+                    ChatMessage(role="assistant", content="A1"),
+                ]
+            )
+            mgr.save_session(session)
+
+            conn = db.connection()
+            before_ids = [
+                r["id"]
+                for r in conn.execute(
+                    "SELECT id FROM session_messages WHERE session_id = ? ORDER BY position",
+                    (session.id,),
+                ).fetchall()
+            ]
+
+            assert mgr.toggle_message_pin(session, 1) is True
+            after_ids = [
+                r["id"]
+                for r in conn.execute(
+                    "SELECT id FROM session_messages WHERE session_id = ? ORDER BY position",
+                    (session.id,),
+                ).fetchall()
+            ]
+            assert after_ids == before_ids
+            reloaded = mgr.get_session(session.id)
+            assert reloaded is not None
+            assert reloaded.messages[1].pinned is True
+
+            # Unsaved in-memory messages trigger rowcount != 1 fallback
+            session.messages.extend(
+                [
+                    ChatMessage(role="user", content="Q2"),
+                    ChatMessage(role="assistant", content="A2"),
+                ]
+            )
+            assert mgr.toggle_message_pin(session, 3) is True
+            reloaded = mgr.get_session(session.id)
+            assert reloaded is not None
+            assert len(reloaded.messages) == 4
+            assert reloaded.messages[3].pinned is True
+        finally:
+            db.close()
+
+    def test_sqlite_list_sessions_join_batch_summaries_and_limit1(self, tmp_path):
+        db = AuraDatabase(tmp_path / "aura.db", auto_migrate_legacy=False)
+        mgr = SessionManager(db=db)
+        try:
+            s1 = mgr.create_session("/tmp/book_a.pdf", "A1")
+            s1.messages.extend(
+                [
+                    ChatMessage(role="user", content="a1-q"),
+                    ChatMessage(role="assistant", content="a1-a", pinned=True),
+                ]
+            )
+            mgr.save_session(s1)
+
+            s2 = mgr.create_session("/tmp/book_a.pdf", "A2-empty")
+            s3 = mgr.create_session("/tmp/book_b.pdf", "B1")
+            s3.messages.append(ChatMessage(role="user", content="b1-q"))
+            mgr.save_session(s3)
+
+            # Filtered JOIN batch load preserves order and separate empty lists
+            book_a = mgr.list_sessions("/tmp/book_a.pdf")
+            assert [s.id for s in book_a] == [s2.id, s1.id]
+            assert book_a[0].messages == []
+            assert [(m.role, m.content, m.pinned) for m in book_a[1].messages] == [
+                ("user", "a1-q", False),
+                ("assistant", "a1-a", True),
+            ]
+
+            # Unfiltered JOIN batch load
+            all_sessions = mgr.list_sessions()
+            assert {s.id for s in all_sessions} == {s1.id, s2.id, s3.id}
+
+            # Summaries with COUNT(*) and LIMIT
+            summaries = mgr.list_session_summaries("/tmp/book_a.pdf", limit=1)
+            assert len(summaries) == 1
+            assert summaries[0] == SessionSummary(
+                id=s2.id,
+                title="A2-empty",
+                book_path=s2.book_path,
+                message_count=0,
+                updated_at=s2.updated_at,
+            )
+            all_a_summaries = mgr.list_session_summaries("/tmp/book_a.pdf")
+            assert [(x.id, x.message_count) for x in all_a_summaries] == [
+                (s2.id, 0),
+                (s1.id, 2),
+            ]
+            assert mgr.list_session_summaries("/tmp/book_a.pdf", limit=0) == []
+
+            # load_or_create_for_book uses LIMIT 1 and resumes latest
+            latest = mgr.load_or_create_for_book("/tmp/book_a.pdf", set_active=False)
+            assert latest.id == s2.id
+
+            # JSON fallback mode also supports list_session_summaries
+            json_mgr = SessionManager(base_dir=tmp_path / "json_sessions")
+            js = json_mgr.create_session("/tmp/book_c.pdf", "JsonSess")
+            js.messages.append(ChatMessage(role="user", content="hello"))
+            json_mgr.save_session(js)
+            js_summaries = json_mgr.list_session_summaries("/tmp/book_c.pdf", limit=5)
+            assert len(js_summaries) == 1
+            assert js_summaries[0].id == js.id
+            assert js_summaries[0].message_count == 1
+        finally:
+            db.close()

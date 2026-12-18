@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import os
-import re
 from dataclasses import dataclass
+from typing import ClassVar, TypeVar, cast
 
-from rich.markup import escape as escape_markup
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
@@ -15,12 +14,82 @@ from textual.widgets import Input as TextInput
 
 from aura.bookmarks import Bookmark
 from aura.config import ENV_API_KEY_MAP, PROVIDER_DEFAULTS, AIConfig
+from aura.markup import escape_markup as _escape_markup
 from aura.paths import get_config_file
 
+_ModalResultT = TypeVar("_ModalResultT")
 
-def _escape_markup(text: str) -> str:
-    """Escape Rich/Textual markup tags and unclosed opening brackets."""
-    return re.sub(r"(?<!\\)\[", r"\\[", escape_markup(text))
+
+class _BaseModal(ModalScreen[_ModalResultT]):
+    """Shared layout, styling, Escape binding, and focus helpers for modals."""
+
+    DEFAULT_CSS = """
+    _BaseModal {
+        align: center middle;
+    }
+
+    _BaseModal .modal-container {
+        width: 70;
+        height: auto;
+        max-height: 92%;
+        border: thick $primary;
+        background: $surface;
+        padding: 1 2;
+    }
+
+    _BaseModal .modal-title {
+        text-style: bold;
+        color: $accent;
+        padding: 0 0 1 0;
+    }
+
+    _BaseModal .modal-muted {
+        color: $text-muted;
+        padding: 0 0 1 0;
+    }
+    """
+
+    BINDINGS = [("escape", "cancel", "Cancel")]
+
+    def _focus_end(self, selector: str) -> None:
+        widget = self.query_one(selector, TextInput)
+        widget.focus()
+        widget.action_end()
+
+    def action_cancel(self) -> None:
+        self.dismiss(cast(_ModalResultT, None))
+
+
+class _FormModal(_BaseModal[_ModalResultT]):
+    """Base modal with Enter-to-submit inputs and confirm/cancel action buttons."""
+
+    DEFAULT_CSS = """
+    _FormModal .modal-actions {
+        height: auto;
+        margin-top: 1;
+        align-horizontal: right;
+    }
+
+    _FormModal .modal-primary {
+        margin-right: 1;
+    }
+    """
+
+    _confirm_button_id: ClassVar[str] = ""
+    _cancel_button_id: ClassVar[str] = ""
+
+    def _submit(self) -> None:
+        raise NotImplementedError
+
+    def on_input_submitted(self, event: TextInput.Submitted) -> None:
+        event.stop()
+        self._submit()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == self._confirm_button_id:
+            self._submit()
+        elif event.button.id == self._cancel_button_id:
+            self.action_cancel()
 
 
 class BookmarkAction:
@@ -53,31 +122,21 @@ class BookmarkItem(ListItem):
             yield Label(f"[b]p.{self.bookmark.page + 1}[/b]  {title}")
 
 
-class BookmarksScreen(ModalScreen[int | BookmarkAction | None]):
+class BookmarksScreen(_BaseModal[int | BookmarkAction | None]):
     """Modal to jump to a bookmark in the current book."""
 
     DEFAULT_CSS = """
-    BookmarksScreen {
-        align: center middle;
-    }
-
     BookmarksScreen #bookmarks-container {
         width: 70%;
         height: 60%;
-        border: thick $primary;
-        background: $surface;
-        padding: 1 2;
     }
 
     BookmarksScreen #bookmarks-title {
-        text-style: bold;
         padding: 1 0;
-        color: $accent;
     }
     """
 
     BINDINGS = [
-        ("escape", "cancel", "Cancel"),
         ("e", "edit_selected", "Edit"),
         ("d", "delete_selected", "Delete"),
         ("x", "export_notes", "Export"),
@@ -88,8 +147,12 @@ class BookmarksScreen(ModalScreen[int | BookmarkAction | None]):
         self._bookmarks = bookmarks
 
     def compose(self) -> ComposeResult:
-        with Vertical(id="bookmarks-container"):
-            yield Label("Bookmarks (Enter: jump, e: note/edit, d: delete, x: export)", id="bookmarks-title")
+        with Vertical(id="bookmarks-container", classes="modal-container"):
+            yield Label(
+                "Bookmarks (Enter: jump, e: note/edit, d: delete, x: export)",
+                id="bookmarks-title",
+                classes="modal-title",
+            )
             if self._bookmarks:
                 with ListView(id="bookmarks-list"):
                     for item in self._bookmarks:
@@ -123,9 +186,6 @@ class BookmarksScreen(ModalScreen[int | BookmarkAction | None]):
     def action_export_notes(self) -> None:
         self.dismiss(BookmarkAction("export", -1))
 
-    def action_cancel(self) -> None:
-        self.dismiss(None)
-
 
 @dataclass
 class BookmarkEditResult:
@@ -136,50 +196,21 @@ class BookmarkEditResult:
     excerpt: str
 
 
-class EditBookmarkScreen(ModalScreen[BookmarkEditResult | None]):
+class EditBookmarkScreen(_FormModal[BookmarkEditResult | None]):
     """Modal to edit a bookmark title, reading note, and optional excerpt."""
 
     DEFAULT_CSS = """
-    EditBookmarkScreen {
-        align: center middle;
-    }
-
-    EditBookmarkScreen #bookmark-edit-container {
-        width: 70;
-        height: auto;
-        max-height: 92%;
-        border: thick $primary;
-        background: $surface;
-        padding: 1 2;
-    }
-
-    EditBookmarkScreen #bookmark-edit-heading {
-        text-style: bold;
-        color: $accent;
-        padding: 0 0 1 0;
-    }
-
     EditBookmarkScreen #bookmark-note-input {
         height: 4;
         margin: 0 0 1 0;
         border: tall $primary-darken-1;
     }
-
-    EditBookmarkScreen #bookmark-actions {
-        height: auto;
-        margin-top: 1;
-        align-horizontal: right;
-    }
-
-    EditBookmarkScreen #bookmark-save {
-        margin-right: 1;
-    }
     """
 
-    BINDINGS = [
-        ("escape", "cancel", "Cancel"),
-        ("ctrl+s", "save", "Save"),
-    ]
+    BINDINGS = [("ctrl+s", "save", "Save")]
+
+    _confirm_button_id = "bookmark-save"
+    _cancel_button_id = "bookmark-cancel"
 
     def __init__(self, title: str, note: str = "", excerpt: str = "") -> None:
         super().__init__()
@@ -188,8 +219,12 @@ class EditBookmarkScreen(ModalScreen[BookmarkEditResult | None]):
         self._excerpt = excerpt
 
     def compose(self) -> ComposeResult:
-        with Vertical(id="bookmark-edit-container"):
-            yield Label("Bookmark & Reading Note", id="bookmark-edit-heading")
+        with Vertical(id="bookmark-edit-container", classes="modal-container"):
+            yield Label(
+                "Bookmark & Reading Note",
+                id="bookmark-edit-heading",
+                classes="modal-title",
+            )
             yield Label("Title:")
             yield TextInput(
                 value=self._title,
@@ -211,14 +246,18 @@ class EditBookmarkScreen(ModalScreen[BookmarkEditResult | None]):
                 id="bookmark-excerpt-input",
                 compact=True,
             )
-            with Horizontal(id="bookmark-actions"):
-                yield Button("Save", variant="primary", id="bookmark-save", compact=True)
+            with Horizontal(id="bookmark-actions", classes="modal-actions"):
+                yield Button(
+                    "Save",
+                    variant="primary",
+                    id="bookmark-save",
+                    classes="modal-primary",
+                    compact=True,
+                )
                 yield Button("Cancel", id="bookmark-cancel", compact=True)
 
     def on_mount(self) -> None:
-        input_widget = self.query_one("#bookmark-title-input", TextInput)
-        input_widget.focus()
-        input_widget.action_end()
+        self._focus_end("#bookmark-title-input")
 
     def _submit(self) -> None:
         title = self.query_one("#bookmark-title-input", TextInput).value.strip()
@@ -232,19 +271,6 @@ class EditBookmarkScreen(ModalScreen[BookmarkEditResult | None]):
     def action_save(self) -> None:
         self._submit()
 
-    def on_input_submitted(self, event: TextInput.Submitted) -> None:
-        event.stop()
-        self._submit()
-
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        if event.button.id == "bookmark-save":
-            self._submit()
-        elif event.button.id == "bookmark-cancel":
-            self.dismiss(None)
-
-    def action_cancel(self) -> None:
-        self.dismiss(None)
-
 
 @dataclass
 class ExportNotesResult:
@@ -255,50 +281,17 @@ class ExportNotesResult:
     only_pinned_qa: bool
 
 
-class ExportNotesScreen(ModalScreen[ExportNotesResult | None]):
+class ExportNotesScreen(_FormModal[ExportNotesResult | None]):
     """Modal to export bookmarks, notes, and AI Q&A to Markdown."""
 
     DEFAULT_CSS = """
-    ExportNotesScreen {
-        align: center middle;
-    }
-
-    ExportNotesScreen #export-container {
-        width: 70;
-        height: auto;
-        max-height: 92%;
-        border: thick $primary;
-        background: $surface;
-        padding: 1 2;
-    }
-
-    ExportNotesScreen #export-title {
-        text-style: bold;
-        color: $accent;
-        padding: 0 0 1 0;
-    }
-
-    ExportNotesScreen #export-summary {
-        color: $text-muted;
-        padding: 0 0 1 0;
-    }
-
     ExportNotesScreen #export-path {
         margin: 0 0 1 0;
     }
-
-    ExportNotesScreen #export-actions {
-        height: auto;
-        margin-top: 1;
-        align-horizontal: right;
-    }
-
-    ExportNotesScreen #export-confirm {
-        margin-right: 1;
-    }
     """
 
-    BINDINGS = [("escape", "cancel", "Cancel")]
+    _confirm_button_id = "export-confirm"
+    _cancel_button_id = "export-cancel"
 
     def __init__(
         self,
@@ -314,12 +307,17 @@ class ExportNotesScreen(ModalScreen[ExportNotesResult | None]):
         self._total_qa_count = total_qa_count
 
     def compose(self) -> ComposeResult:
-        with Vertical(id="export-container"):
-            yield Label("Export Notes & Q&A (Markdown)", id="export-title")
+        with Vertical(id="export-container", classes="modal-container"):
+            yield Label(
+                "Export Notes & Q&A (Markdown)",
+                id="export-title",
+                classes="modal-title",
+            )
             yield Label(
                 f"Bookmarks/notes: {self._bookmarks_count}  |  "
                 f"Pinned Q&A: {self._pinned_qa_count}/{self._total_qa_count}",
                 id="export-summary",
+                classes="modal-muted",
             )
             yield Label("Output path (Obsidian / Logseq compatible):")
             yield TextInput(
@@ -339,14 +337,18 @@ class ExportNotesScreen(ModalScreen[ExportNotesResult | None]):
                 id="export-pinned-only",
                 compact=True,
             )
-            with Horizontal(id="export-actions"):
-                yield Button("Export", variant="primary", id="export-confirm", compact=True)
+            with Horizontal(id="export-actions", classes="modal-actions"):
+                yield Button(
+                    "Export",
+                    variant="primary",
+                    id="export-confirm",
+                    classes="modal-primary",
+                    compact=True,
+                )
                 yield Button("Cancel", id="export-cancel", compact=True)
 
     def on_mount(self) -> None:
-        inp = self.query_one("#export-path", TextInput)
-        inp.focus()
-        inp.action_end()
+        self._focus_end("#export-path")
 
     def _submit(self) -> None:
         output_path = self.query_one("#export-path", TextInput).value.strip()
@@ -363,45 +365,22 @@ class ExportNotesScreen(ModalScreen[ExportNotesResult | None]):
             )
         )
 
-    def on_input_submitted(self, event: TextInput.Submitted) -> None:
-        event.stop()
-        self._submit()
 
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        if event.button.id == "export-confirm":
-            self._submit()
-        elif event.button.id == "export-cancel":
-            self.dismiss(None)
-
-    def action_cancel(self) -> None:
-        self.dismiss(None)
-
-
-class GoToPageScreen(ModalScreen[int | None]):
+class GoToPageScreen(_BaseModal[int | None]):
     """Simple modal to enter a page number."""
 
     DEFAULT_CSS = """
-    GoToPageScreen {
-        align: center middle;
-    }
-
     GoToPageScreen #goto-container {
         width: 40;
-        height: auto;
-        border: thick $primary;
-        background: $surface;
-        padding: 1 2;
     }
     """
-
-    BINDINGS = [("escape", "cancel", "Cancel")]
 
     def __init__(self, total_pages: int) -> None:
         super().__init__()
         self._total = total_pages
 
     def compose(self) -> ComposeResult:
-        with Vertical(id="goto-container"):
+        with Vertical(id="goto-container", classes="modal-container"):
             yield Label(f"Go to page (1-{self._total}):")
             yield TextInput(placeholder="Page number", id="goto-input")
 
@@ -418,70 +397,44 @@ class GoToPageScreen(ModalScreen[int | None]):
         except ValueError:
             self.notify("Enter a valid number", severity="error")
 
-    def action_cancel(self) -> None:
-        self.dismiss(None)
 
-
-class RenameSessionScreen(ModalScreen[str | None]):
+class RenameSessionScreen(_BaseModal[str | None]):
     """Modal to rename the current chat session."""
 
     DEFAULT_CSS = """
-    RenameSessionScreen {
-        align: center middle;
-    }
-
     RenameSessionScreen #rename-container {
         width: 60;
-        height: auto;
-        border: thick $primary;
-        background: $surface;
-        padding: 1 2;
     }
     """
-
-    BINDINGS = [("escape", "cancel", "Cancel")]
 
     def __init__(self, current_title: str) -> None:
         super().__init__()
         self._current_title = current_title
 
     def compose(self) -> ComposeResult:
-        with Vertical(id="rename-container"):
+        with Vertical(id="rename-container", classes="modal-container"):
             yield Label("Rename session:")
             yield TextInput(value=self._current_title, id="rename-input")
 
     def on_mount(self) -> None:
-        input_widget = self.query_one("#rename-input", TextInput)
-        input_widget.focus()
-        input_widget.action_end()
+        self._focus_end("#rename-input")
 
     def on_input_submitted(self, event: TextInput.Submitted) -> None:
         title = event.value.strip()
         self.dismiss(title or None)
 
-    def action_cancel(self) -> None:
-        self.dismiss(None)
 
-
-class ConfirmDeleteScreen(ModalScreen[bool]):
+class ConfirmDeleteScreen(_BaseModal[bool]):
     """Modal to confirm deleting the current chat session."""
 
     DEFAULT_CSS = """
-    ConfirmDeleteScreen {
-        align: center middle;
-    }
-
     ConfirmDeleteScreen #delete-container {
         width: 60;
-        height: auto;
         border: thick $error;
-        background: $surface;
-        padding: 1 2;
     }
     """
 
     BINDINGS = [
-        ("escape", "cancel", "Cancel"),
         ("y", "confirm", "Delete"),
         ("n", "cancel", "Cancel"),
     ]
@@ -491,7 +444,7 @@ class ConfirmDeleteScreen(ModalScreen[bool]):
         self._title = title
 
     def compose(self) -> ComposeResult:
-        with Vertical(id="delete-container"):
+        with Vertical(id="delete-container", classes="modal-container"):
             yield Label(f"Delete session '{_escape_markup(self._title)}'?")
             yield Label("Press Y to delete or Esc/N to cancel.")
 
@@ -513,34 +466,10 @@ class ModelConfigResult:
     save_to_file: bool
 
 
-class ModelConfigScreen(ModalScreen[ModelConfigResult | None]):
+class ModelConfigScreen(_FormModal[ModelConfigResult | None]):
     """Modal for first-run AI setup and runtime model switching."""
 
     DEFAULT_CSS = """
-    ModelConfigScreen {
-        align: center middle;
-    }
-
-    ModelConfigScreen #model-cfg-container {
-        width: 70;
-        height: auto;
-        max-height: 92%;
-        border: thick $primary;
-        background: $surface;
-        padding: 1 2;
-    }
-
-    ModelConfigScreen #cfg-title {
-        text-style: bold;
-        color: $accent;
-        padding: 0 0 1 0;
-    }
-
-    ModelConfigScreen #cfg-hint {
-        color: $text-muted;
-        padding: 0 0 1 0;
-    }
-
     ModelConfigScreen #cfg-fields {
         height: auto;
         max-height: 1fr;
@@ -564,19 +493,10 @@ class ModelConfigScreen(ModalScreen[ModelConfigResult | None]):
     ModelConfigScreen #cfg-save {
         margin: 0;
     }
-
-    ModelConfigScreen #cfg-actions {
-        height: auto;
-        margin: 1 0 0 0;
-        align-horizontal: right;
-    }
-
-    ModelConfigScreen #cfg-apply {
-        margin-right: 1;
-    }
     """
 
-    BINDINGS = [("escape", "cancel", "Cancel")]
+    _confirm_button_id = "cfg-apply"
+    _cancel_button_id = "cfg-cancel"
 
     def __init__(self, current: AIConfig, *, is_first_run: bool = False) -> None:
         super().__init__()
@@ -593,71 +513,65 @@ class ModelConfigScreen(ModalScreen[ModelConfigResult | None]):
             else "API key (optional for Ollama / env vars)"
         )
         providers_hint = ", ".join(PROVIDER_DEFAULTS.keys())
+        rows = (
+            ("Provider:", self._current.provider, providers_hint, False, "cfg-provider"),
+            (
+                "Model:",
+                self._current.model,
+                "e.g. gpt-4o-mini, claude-3-haiku-20240307, llama3",
+                False,
+                "cfg-model",
+            ),
+            ("API Key:", self._current.api_key, key_placeholder, True, "cfg-api-key"),
+            (
+                "API Base:",
+                self._current.api_base,
+                "Optional custom endpoint URL",
+                False,
+                "cfg-api-base",
+            ),
+        )
 
-        with Vertical(id="model-cfg-container"):
-            yield Label(_escape_markup(title), id="cfg-title")
+        with Vertical(id="model-cfg-container", classes="modal-container"):
+            yield Label(title, id="cfg-title", classes="modal-title")
             if self._is_first_run:
                 yield Label(
-                    _escape_markup(
-                        "No aura.toml or API key env var detected "
-                        "(OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY). "
-                        "Configure a provider or choose ollama for local models."
-                    ),
+                    "No aura.toml or API key env var detected "
+                    "(OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY). "
+                    "Configure a provider or choose ollama for local models.",
                     id="cfg-hint",
+                    classes="modal-muted",
                 )
             with VerticalScroll(id="cfg-fields"):
-                with Horizontal(classes="cfg-row"):
-                    yield Label("Provider:", classes="cfg-label")
-                    yield TextInput(
-                        value=self._current.provider,
-                        placeholder=providers_hint,
-                        id="cfg-provider",
-                        classes="cfg-input",
-                        compact=True,
-                    )
-                with Horizontal(classes="cfg-row"):
-                    yield Label("Model:", classes="cfg-label")
-                    yield TextInput(
-                        value=self._current.model,
-                        placeholder="e.g. gpt-4o-mini, claude-3-haiku-20240307, llama3",
-                        id="cfg-model",
-                        classes="cfg-input",
-                        compact=True,
-                    )
-                with Horizontal(classes="cfg-row"):
-                    yield Label("API Key:", classes="cfg-label")
-                    yield TextInput(
-                        value=self._current.api_key,
-                        placeholder=key_placeholder,
-                        password=True,
-                        id="cfg-api-key",
-                        classes="cfg-input",
-                        compact=True,
-                    )
-                with Horizontal(classes="cfg-row"):
-                    yield Label("API Base:", classes="cfg-label")
-                    yield TextInput(
-                        value=self._current.api_base,
-                        placeholder="Optional custom endpoint URL",
-                        id="cfg-api-base",
-                        classes="cfg-input",
-                        compact=True,
-                    )
+                for label_text, value, placeholder, password, input_id in rows:
+                    with Horizontal(classes="cfg-row"):
+                        yield Label(label_text, classes="cfg-label")
+                        yield TextInput(
+                            value=value,
+                            placeholder=placeholder,
+                            password=password,
+                            id=input_id,
+                            classes="cfg-input",
+                            compact=True,
+                        )
             yield Checkbox(
                 _escape_markup(f"Save to {get_config_file()}"),
                 value=self._is_first_run,
                 id="cfg-save",
                 compact=True,
             )
-            with Horizontal(id="cfg-actions"):
-                yield Button("Apply", variant="primary", id="cfg-apply", compact=True)
+            with Horizontal(id="cfg-actions", classes="modal-actions"):
+                yield Button(
+                    "Apply",
+                    variant="primary",
+                    id="cfg-apply",
+                    classes="modal-primary",
+                    compact=True,
+                )
                 yield Button("Cancel", id="cfg-cancel", compact=True)
 
     def on_mount(self) -> None:
-        target = "#cfg-provider" if self._is_first_run else "#cfg-model"
-        widget = self.query_one(target, TextInput)
-        widget.focus()
-        widget.action_end()
+        self._focus_end("#cfg-provider" if self._is_first_run else "#cfg-model")
 
     def _submit(self) -> None:
         provider = self.query_one("#cfg-provider", TextInput).value.strip().lower()
@@ -684,25 +598,3 @@ class ModelConfigScreen(ModalScreen[ModelConfigResult | None]):
                 save_to_file=save_to_file,
             )
         )
-
-    def on_input_submitted(self, event: TextInput.Submitted) -> None:
-        event.stop()
-        self._submit()
-
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        if event.button.id == "cfg-apply":
-            self._submit()
-        elif event.button.id == "cfg-cancel":
-            self.dismiss(None)
-
-    def action_cancel(self) -> None:
-        self.dismiss(None)
-
-
-_BookmarkAction = BookmarkAction
-_BookmarkItem = BookmarkItem
-_BookmarksScreen = BookmarksScreen
-_EditBookmarkScreen = EditBookmarkScreen
-_GoToPageScreen = GoToPageScreen
-_RenameSessionScreen = RenameSessionScreen
-_ConfirmDeleteScreen = ConfirmDeleteScreen

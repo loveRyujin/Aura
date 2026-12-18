@@ -109,11 +109,11 @@ class TestPDFEngineTOCAndSections:
         pages = [f"Content for page {i}" for i in range(25)]
         # PyMuPDF TOC is 1-based page numbers.
         toc = [
-            [1, "Chapter 1", 3],    # 0-based page 2
-            [1, "Chapter 2", 8],    # 0-based page 7
+            [1, "Chapter 1", 3],  # 0-based page 2
+            [1, "Chapter 2", 8],  # 0-based page 7
             [2, "Section 2.1", 8],  # same page as Chapter 2
-            [2, "Section 2.2", 10], # 0-based page 9
-            [1, "Chapter 3", 12],   # 0-based page 11..24 (14 pages)
+            [2, "Section 2.2", 10],  # 0-based page 9
+            [1, "Chapter 3", 12],  # 0-based page 11..24 (14 pages)
         ]
         pdf_file = _create_pdf(tmp_path / "toc.pdf", pages, toc=toc)
         engine = PDFEngine(pdf_file)
@@ -225,9 +225,7 @@ class TestPDFEngineLRUCaches:
 
 
 class TestPDFEngineSearchAndConcurrency:
-    def test_search_text_normal_and_fallback_when_find_misses(
-        self, tmp_path: Path
-    ) -> None:
+    def test_search_text_normal_and_fallback_when_find_misses(self, tmp_path: Path) -> None:
         long_prefix = "Prefixwords " * 8  # > 80 chars
         pages = [
             "Introductory text discussing quantum entanglement in detail.",
@@ -335,7 +333,9 @@ class TestPDFViewerAsyncAndEviction:
 
                     viewer.current_page = 2
                     stale_seq = viewer._image_render_seq
-                    with patch("aura.widgets.pdf_viewer.asyncio.to_thread", side_effect=_fake_to_thread):
+                    with patch(
+                        "aura.widgets.pdf_viewer.asyncio.to_thread", side_effect=_fake_to_thread
+                    ):
                         await viewer._render_image_async(stale_seq)
                     assert img_widget.image is first_img
 
@@ -416,9 +416,7 @@ class TestPDFViewerAsyncAndEviction:
 
 
 class TestLockFreeMetadataAndChunkerIsolation:
-    def test_metadata_and_cache_checks_do_not_block_on_doc_lock(
-        self, tmp_path: Path
-    ) -> None:
+    def test_metadata_and_cache_checks_do_not_block_on_doc_lock(self, tmp_path: Path) -> None:
         pages = [f"Page {i} content" for i in range(4)]
         toc = [[1, "Intro", 1], [1, "Chapter 2", 3]]
         pdf_file = _create_pdf(tmp_path / "lockfree.pdf", pages, toc=toc)
@@ -574,9 +572,7 @@ def _create_epub(path: Path) -> Path:
 
 
 class TestSearchOptionsAndFormats:
-    def test_search_case_sensitive_and_regex_and_invalid_regex(
-        self, tmp_path: Path
-    ) -> None:
+    def test_search_case_sensitive_and_regex_and_invalid_regex(self, tmp_path: Path) -> None:
         pages = [
             "apple Banana item_10",
             "Apple banana item_25",
@@ -591,9 +587,7 @@ class TestSearchOptionsAndFormats:
             regex_hits = engine.search_text(r"item_\d+", regex=True)
             assert [p for p, _ in regex_hits] == [0, 1]
 
-            case_regex_hits = engine.search_text(
-                r"\bApple\b", case_sensitive=True, regex=True
-            )
+            case_regex_hits = engine.search_text(r"\bApple\b", case_sensitive=True, regex=True)
             assert [p for p, _ in case_regex_hits] == [1]
 
             with pytest.raises(ValueError, match="Invalid regex"):
@@ -783,9 +777,7 @@ class TestPDFEngineSafetyAndEdgeCases:
         with pytest.raises(ValueError, match="Document contains no pages"):
             PDFEngine(empty_cbz)
 
-    def test_get_section_for_page_skips_unlinked_toc_entries(
-        self, tmp_path: Path
-    ) -> None:
+    def test_get_section_for_page_skips_unlinked_toc_entries(self, tmp_path: Path) -> None:
         pages = [f"Page {i}" for i in range(10)]
         # PyMuPDF stores -1 for unlinked TOC items -> TOCEntry.page == -2.
         toc = [
@@ -806,9 +798,7 @@ class TestPDFEngineSafetyAndEdgeCases:
         finally:
             engine.close()
 
-    def test_full_and_range_text_closed_guard_and_fallback(
-        self, tmp_path: Path
-    ) -> None:
+    def test_full_and_range_text_closed_guard_and_fallback(self, tmp_path: Path) -> None:
         pages = ["Alpha page zero", "Beta page one", "Gamma page two"]
         pdf_file = _create_pdf(tmp_path / "text_guard.pdf", pages)
         engine = PDFEngine(pdf_file)
@@ -880,3 +870,244 @@ class TestPDFEngineSpreadAndAspect:
 
         with pytest.raises(ValueError, match="document closed"):
             engine.get_page_aspect_ratio(0)
+
+
+class TestPDFEngineAuditOptimizations:
+    def test_r1_pdftocairo_availability_cached_on_missing_poppler(self, tmp_path: Path) -> None:
+        pdf_file = _create_pdf(tmp_path / "poppler_cache.pdf", ["Page 0", "Page 1"])
+        engine = PDFEngine(pdf_file)
+        try:
+            with patch("aura.pdf_engine.shutil.which", return_value=None) as mock_which:
+                img0 = engine.render_page_image(0, 300)
+                img1 = engine.render_page_image(1, 300)
+                assert img0.width == 300
+                assert img1.width == 300
+                mock_which.assert_called_once_with("pdftocairo")
+        finally:
+            engine.close()
+
+    def test_r2_spread_cache_lru_zero_disable_and_close_cleanup(self, tmp_path: Path) -> None:
+        pages = [f"Spread page {i}" for i in range(4)]
+        pdf_file = _create_pdf(tmp_path / "spread_cache.pdf", pages)
+
+        engine = PDFEngine(pdf_file, max_spread_cache=2)
+        try:
+            with patch.object(engine, "_render_with_pdf2image", return_value=None):
+                sp01_first = engine.render_spread_image(0, 1, total_width=800, gutter_px=12)
+                sp01_second = engine.render_spread_image(0, 1, total_width=800, gutter_px=12)
+                assert sp01_second is sp01_first
+
+                # Crease spans x0 and x0 + 1 across full height
+                half = (800 - 12) // 2
+                x0 = half + (12 - 2) // 2
+                assert sp01_first.getpixel((x0, 0)) == (18, 20, 24)
+                assert sp01_first.getpixel((x0 + 1, sp01_first.height - 1)) == (18, 20, 24)
+
+                # LRU eviction across 3 distinct spreads with max_spread_cache=2
+                engine.render_spread_image(1, 2, total_width=800, gutter_px=12)
+                assert engine.render_spread_image(0, 1, total_width=800, gutter_px=12) is sp01_first
+                engine.render_spread_image(2, 3, total_width=800, gutter_px=12)
+                assert len(engine._spread_cache) == 2
+                assert (0, 1, 800, 12) in engine._spread_cache
+                assert (1, 2, 800, 12) not in engine._spread_cache
+                assert (2, 3, 800, 12) in engine._spread_cache
+        finally:
+            engine.close()
+
+        assert len(engine._spread_cache) == 0
+        assert engine._image_cache_bytes == 0
+        with pytest.raises(ValueError, match="document closed"):
+            engine.render_spread_image(0, 1, total_width=800)
+
+        # max_image_cache == 0 disables _spread_cache as well
+        uncached = PDFEngine(pdf_file, max_image_cache=0)
+        try:
+            with patch.object(uncached, "_render_with_pdf2image", return_value=None):
+                a = uncached.render_spread_image(0, 1, total_width=800)
+                b = uncached.render_spread_image(0, 1, total_width=800)
+                assert a is not b
+                assert len(uncached._spread_cache) == 0
+                assert uncached._image_cache_bytes == 0
+        finally:
+            uncached.close()
+
+    def test_r3_range_and_full_text_reuse_page_cache_and_normalize_joins(
+        self, tmp_path: Path
+    ) -> None:
+        pages = ["First page body", "Second page body", "Third page body"]
+        pdf_file = _create_pdf(tmp_path / "range_cache.pdf", pages)
+        engine = PDFEngine(pdf_file)
+        try:
+            import pymupdf4llm
+
+            orig_to_md = pymupdf4llm.to_markdown
+            with patch("aura.pdf_engine.pymupdf4llm.to_markdown", side_effect=orig_to_md) as spy_md:
+                engine.get_page_markdown(0)
+                assert spy_md.call_count == 1
+
+                # Page 0 is cached; range [0, 2) only extracts page 1.
+                text_02 = engine.get_page_range_text(0, 2)
+                assert spy_md.call_count == 2
+                assert "First page body" in text_02
+                assert "Second page body" in text_02
+                assert "\n\n\n\n" not in text_02
+
+                # Repeat call hits cache completely (0 extra to_markdown calls).
+                assert engine.get_page_range_text(0, 2) == text_02
+                assert spy_md.call_count == 2
+
+                # Empty ranges return "" while open.
+                assert engine.get_page_range_text(2, 1) == ""
+                assert engine.get_full_text(max_pages=0) == ""
+        finally:
+            engine.close()
+
+        with pytest.raises(ValueError, match="document closed"):
+            engine.get_full_text(max_pages=0)
+        with pytest.raises(ValueError, match="document closed"):
+            engine.get_page_range_text(2, 1)
+
+    def test_r4_search_zero_diff_flags_newline_lockfree_and_unlinked_fallback(
+        self, tmp_path: Path
+    ) -> None:
+        pdf_path = tmp_path / "search_edges.pdf"
+        doc = pymupdf.open()
+        p0 = doc.new_page()
+        p0.insert_textbox(
+            pymupdf.Rect(50, 50, 545, 790),
+            "co-\noperate\ntab\there\nline end.",
+            fontsize=11,
+        )
+        p1 = doc.new_page()
+        p1.insert_text((72, 72), "Apple banana\napple cherry")
+        doc.save(str(pdf_path))
+        doc.close()
+
+        engine = PDFEngine(pdf_path)
+        try:
+            # CI dehyphenated search uses search_for flags (83) and preserves page.get_text() snippets.
+            ci_hyph = engine.search_text("cooperate", case_sensitive=False)
+            assert [p for p, _ in ci_hyph] == [0]
+            assert "co- operate" in ci_hyph[0][1]
+
+            # CI tab query matches page.search_for() behavior exactly.
+            expected_tab = bool(engine._doc[0].search_for("tab\there"))
+            ci_tab = engine.search_text("tab\there", case_sensitive=False)
+            assert bool(ci_tab) is expected_tab
+
+            # CS trailing-newline query bypasses pre-filter -> no false negatives.
+            cs_nl = engine.search_text("end.\n", case_sensitive=True)
+            assert [p for p, _ in cs_nl] == [0]
+
+            # CS without newline uses pre-filter + exact str.find.
+            assert [p for p, _ in engine.search_text("Apple", case_sensitive=True)] == [1]
+            assert engine.search_text("NONEXISTENT", case_sensitive=True) == []
+
+            # Lock-free search completes even while another thread holds _doc_lock.
+            ready = threading.Event()
+            release = threading.Event()
+
+            def _hold() -> None:
+                with engine._doc_lock:
+                    ready.set()
+                    release.wait(timeout=2.0)
+
+            t = threading.Thread(target=_hold)
+            t.start()
+            assert ready.wait(timeout=1.0)
+            try:
+                assert [p for p, _ in engine.search_text("Apple", case_sensitive=True)] == [1]
+            finally:
+                release.set()
+                t.join(timeout=2.0)
+
+            # Unlinked file falls back to self._doc under _doc_lock cleanly.
+            pdf_path.unlink()
+            assert [p for p, _ in engine.search_text("Apple", case_sensitive=True)] == [1]
+        finally:
+            engine.close()
+
+        with pytest.raises(ValueError, match="document closed"):
+            engine.search_text("Apple")
+        with pytest.raises(ValueError, match="document closed"):
+            engine.search_text("")
+        with pytest.raises(ValueError, match="document closed"):
+            engine.get_page_text(0)
+        with pytest.raises(ValueError, match="document closed"):
+            engine.render_page_pixmap(0, 300)
+
+    def test_r5_r6_r10_byte_cap_floor_identity_and_pixmap_api(self, tmp_path: Path) -> None:
+        pages = [f"Byte cap page {i}" for i in range(4)]
+        pdf_file = _create_pdf(tmp_path / "byte_cap.pdf", pages)
+        # Tiny 1-byte cap exercises the len > 2 eviction floor so spread halves stay cached.
+        engine = PDFEngine(pdf_file, max_image_cache=24, max_image_cache_bytes=1)
+        try:
+            assert not hasattr(engine, "_lock")
+            pix = engine.render_page_pixmap(0, 300)
+            assert pix.width == 300
+
+            with patch.object(engine, "_render_with_pdf2image", return_value=None):
+                img0 = engine.render_page_image(0, 300)
+                img1 = engine.render_page_image(1, 300)
+                # Floor of 2 prevents page 1 from evicting page 0 even over byte budget.
+                assert engine.is_image_cached(0, 300)
+                assert engine.is_image_cached(1, 300)
+                assert len(engine._image_cache) == 2
+
+                # Adding page 2 evicts LRU page 0 while preserving floor of 2.
+                engine.render_page_image(2, 300)
+                assert not engine.is_image_cached(0, 300)
+                assert engine.is_image_cached(1, 300)
+                assert engine.is_image_cached(2, 300)
+                assert len(engine._image_cache) == 2
+
+                # Spread cache shares combined byte budget and keeps current spread + 2 halves.
+                sp12 = engine.render_spread_image(1, 2, total_width=600)
+                assert len(engine._spread_cache) == 1
+                assert (1, 2, 600, 12) in engine._spread_cache
+                sp23 = engine.render_spread_image(2, 3, total_width=600)
+                assert sp23 is not sp12
+                assert len(engine._spread_cache) == 1
+                assert (2, 3, 600, 12) in engine._spread_cache
+                assert len(engine._image_cache) == 2
+                expected_bytes = sum(
+                    im.width * im.height * len(im.getbands())
+                    for im in (
+                        *engine._image_cache.values(),
+                        *engine._spread_cache.values(),
+                    )
+                )
+                assert engine._image_cache_bytes == expected_bytes
+
+                # R5 concurrent store collision preserves existing cached PIL object identity.
+                orig_pixmap = engine.render_page_pixmap
+                raced_img = Image.new("RGB", (300, 424), (9, 9, 9))
+
+                def _inject_during_pixmap(page_num: int, width: int) -> pymupdf.Pixmap:
+                    result = orig_pixmap(page_num, width)
+                    with engine._cache_lock:
+                        engine._image_cache[(page_num, width)] = raced_img
+                    return result
+
+                with patch.object(engine, "render_page_pixmap", side_effect=_inject_during_pixmap):
+                    returned = engine.render_page_image(0, 300)
+                assert returned is raced_img
+                assert img0 is not img1
+        finally:
+            engine.close()
+
+    def test_r9_toc_internal_helpers_avoid_get_toc_copies_and_closed_returns_empty(
+        self, tmp_path: Path
+    ) -> None:
+        pages = [f"TOC page {i}" for i in range(6)]
+        toc = [[1, "Intro", 1], [1, "Chapter 2", 4]]
+        pdf_file = _create_pdf(tmp_path / "toc_r9.pdf", pages, toc=toc)
+        engine = PDFEngine(pdf_file)
+        try:
+            with patch.object(engine, "get_toc", side_effect=AssertionError("should not copy")):
+                assert "Intro (p.1)" in engine.get_toc_outline()
+                assert engine.get_section_for_page(4) == "Chapter 2"
+                assert engine.get_section_page_range(4, max_pages=10) == (3, 6)
+        finally:
+            engine.close()
+        assert engine.get_toc() == []

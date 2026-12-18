@@ -15,6 +15,7 @@ def main() -> None:
     if len(sys.argv) > 1:
         pdf_path = Path(sys.argv[1])
         import pymupdf
+
         doc = pymupdf.open(str(pdf_path))
         page = doc[0]
         zoom = 800 / page.rect.width
@@ -35,6 +36,7 @@ def main() -> None:
     try:
         from rich.console import Console
         from textual_image.renderable.sixel import Image as SixelRenderable
+
         console = Console()
         console.print(SixelRenderable(img, width="100%"))
         print("(If you see a colorful image above, Sixel works!)")
@@ -47,6 +49,7 @@ def main() -> None:
     print("=== Test 2: Raw Sixel via textual-image encoder ===")
     try:
         from textual_image._sixel import image_to_sixels
+
         sixel_data = image_to_sixels(img.resize((200, 150)))
         sys.stdout.write(sixel_data)
         sys.stdout.write("\n")
@@ -61,6 +64,7 @@ def main() -> None:
     try:
         from rich.console import Console
         from textual_image.renderable.halfcell import Image as HalfcellRenderable
+
         console = Console()
         console.print(HalfcellRenderable(img, width="80%"))
         print("(This is what Aura currently uses)")

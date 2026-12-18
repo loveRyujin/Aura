@@ -100,9 +100,7 @@ class TestBookmarkManager:
             assert manager.is_bookmarked("../books/book.pdf", 2) is True
             assert manager.list_bookmarks(cwd_book)[0].book_path == cwd_book
 
-    def test_cache_hits_and_invalidates_on_external_change_and_local_write(
-        self, monkeypatch
-    ):
+    def test_cache_hits_and_invalidates_on_external_change_and_local_write(self, monkeypatch):
         with tempfile.TemporaryDirectory() as tmpdir:
             bookmarks_path = Path(tmpdir) / "bookmarks.json"
             manager = BookmarkManager(bookmarks_path)
@@ -166,7 +164,7 @@ class TestBookmarkManager:
             def fail_replace(src, dst):
                 raise OSError("simulated replace failure")
 
-            monkeypatch.setattr("aura.bookmarks.os.replace", fail_replace)
+            monkeypatch.setattr("aura.paths.os.replace", fail_replace)
 
             with pytest.raises(OSError):
                 manager.add_bookmark("/tmp/book.pdf", 2, "Fail")
@@ -177,3 +175,17 @@ class TestBookmarkManager:
             fresh = BookmarkManager(bookmarks_path)
             assert fresh.is_bookmarked("/tmp/book.pdf", 1) is True
             assert fresh.is_bookmarked("/tmp/book.pdf", 2) is False
+
+    def test_upsert_note_creates_and_updates_json_mode(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            manager = BookmarkManager(Path(tmpdir) / "bookmarks.json")
+
+            created = manager.upsert_note("/tmp/book.pdf", 4, "Intro", "First note", "Quote 1")
+            assert created.title == "Intro"
+            assert created.note == "First note"
+            assert created.excerpt == "Quote 1"
+
+            updated = manager.upsert_note("/tmp/book.pdf", 4, "", "Second note", "Quote 2")
+            assert updated.title == "Intro"
+            assert updated.note == "Second note"
+            assert updated.excerpt == "Quote 2"

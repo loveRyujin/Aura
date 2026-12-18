@@ -78,7 +78,7 @@ class TestMarkdownExporter:
             only_pinned_qa=True,
             exported_at="2026-12-13T12:00:00Z",
         )
-        assert "---\ntitle: \"Deep Learning\"" in md
+        assert '---\ntitle: "Deep Learning"' in md
         assert "bookmarks_count: 2" in md
         assert "qa_count: 1" in md
         assert "### p.2 — Intro" in md
@@ -112,3 +112,26 @@ class TestMarkdownExporter:
             sessions=[],
         )
         assert "No bookmarks, notes, or AI Q&A exported yet." in md
+
+    def test_export_atomic_write_cleans_up_temp_file_on_error(self, tmp_path: Path, monkeypatch):
+        out_path = tmp_path / "notes.md"
+
+        def fail_replace(src, dst):
+            raise OSError("disk full")
+
+        monkeypatch.setattr("aura.paths.os.replace", fail_replace)
+        try:
+            export_book_notes(
+                out_path,
+                title="Empty",
+                book_path=str(tmp_path / "empty.pdf"),
+                bookmarks=[],
+                sessions=[],
+            )
+        except OSError:
+            pass
+        else:
+            raise AssertionError("Expected OSError")
+
+        assert not out_path.exists()
+        assert list(tmp_path.glob("*.tmp")) == []

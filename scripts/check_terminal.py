@@ -66,15 +66,9 @@ def main() -> None:
     elif tgp_ok:
         print("Result: TGP/Kitty renderer (pixel-level quality).")
     elif env_hint:
-        print(
-            f"Result: Escape-sequence probe failed, though env vars suggest {env_hint.upper()}."
-        )
-        print(
-            "  Aura uses escape-sequence probes for auto-detection (falling back to halfcell);"
-        )
-        print(
-            f"  to force {env_hint.upper()}, run: AURA_RENDERER={env_hint} python -m aura"
-        )
+        print(f"Result: Escape-sequence probe failed, though env vars suggest {env_hint.upper()}.")
+        print("  Aura uses escape-sequence probes for auto-detection (falling back to halfcell);")
+        print(f"  to force {env_hint.upper()}, run: AURA_RENDERER={env_hint} python -m aura")
     else:
         print("Result: No graphics protocol detected. Halfcell character renderer.")
         print()
@@ -84,6 +78,7 @@ def main() -> None:
 
     try:
         from textual_image._terminal import get_cell_size
+
         cell = get_cell_size()
         print(f"\nTerminal cell size: {cell.width}×{cell.height} pixels")
     except Exception as e:

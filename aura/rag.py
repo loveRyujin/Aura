@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import re
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from aura.chunker import chunk_document
+import numpy as np
+
+from aura.chunker import Chunk, chunk_document
 from aura.config import EmbeddingConfig
 from aura.embedding import EmbeddingService
 from aura.paths import get_index_dir, normalize_path
@@ -25,7 +28,30 @@ def _effective_index_dir() -> Path:
         return _INDEX_DIR
     return get_index_dir()
 
+
 _EMBED_BATCH = 50
+_REMOTE_EMBED_CONCURRENCY = 3
+_HTTP_429_RE = re.compile(r"\b429\b")
+
+
+def _is_rate_limit_error(exc: BaseException) -> bool:
+    """Return True if *exc* indicates a provider rate-limit / HTTP 429 error."""
+    if getattr(exc, "status_code", None) == 429:
+        return True
+    response = getattr(exc, "response", None)
+    if getattr(response, "status_code", None) == 429:
+        return True
+    if type(exc).__name__ == "RateLimitError":
+        return True
+    if isinstance(exc, ValueError):
+        return False
+    msg = str(exc).lower()
+    return (
+        "rate limit" in msg
+        or "rate_limit" in msg
+        or "too many requests" in msg
+        or bool(_HTTP_429_RE.search(msg))
+    )
 
 
 @dataclass
@@ -92,15 +118,13 @@ class RAGService:
         if not store.is_indexed():
             return IndexStatus(exists=False, ready=False, stale=False)
 
-        stored_mtime = store.get_metadata("file_mtime")
-        chunk_count = int(store.get_metadata("chunk_count") or "0")
+        metadata = store.get_all_metadata()
+        stored_mtime = metadata.get("file_mtime")
+        chunk_count = int(metadata.get("chunk_count") or "0")
         current_mtime = self._file_mtime(normalized)
-        mtime_stale = (
-            current_mtime is not None and stored_mtime != current_mtime
-        )
+        mtime_stale = current_mtime is not None and stored_mtime != current_mtime
         config_stale = any(
-            store.get_metadata(key) != value
-            for key, value in self._expected_metadata().items()
+            metadata.get(key) != value for key, value in self._expected_metadata().items()
         )
         stale = mtime_stale or config_stale
         return IndexStatus(
@@ -151,33 +175,27 @@ class RAGService:
                 return 0
 
             total = len(chunks)
-            all_embeddings: list[list[float]] = []
-
-            for start in range(0, total, _EMBED_BATCH):
-                if cancel_event is not None and cancel_event.is_set():
-                    return 0
-                batch = chunks[start : start + _EMBED_BATCH]
-                texts = [c.text for c in batch]
-                embs = await self._embedder.embed_texts(texts)
-                if cancel_event is not None and cancel_event.is_set():
-                    return 0
-                all_embeddings.extend(embs)
-                if on_progress:
-                    on_progress(min(start + _EMBED_BATCH, total), total)
-
-            if cancel_event is not None and cancel_event.is_set():
+            batches = [
+                chunks[start : start + _EMBED_BATCH] for start in range(0, total, _EMBED_BATCH)
+            ]
+            all_embeddings = await self._embed_batches(
+                batches,
+                total,
+                on_progress=on_progress,
+                cancel_event=cancel_event,
+            )
+            if all_embeddings is None or (cancel_event is not None and cancel_event.is_set()):
                 return 0
 
             def _write_index() -> None:
                 if cancel_event is not None and cancel_event.is_set():
                     return
-                store.add_chunks(chunks, all_embeddings)
+                metadata = self._expected_metadata()
                 mtime = self._file_mtime(normalized)
                 if mtime is not None:
-                    store.set_metadata("file_mtime", mtime)
-                store.set_metadata("chunk_count", str(total))
-                for key, value in self._expected_metadata().items():
-                    store.set_metadata(key, value)
+                    metadata["file_mtime"] = mtime
+                metadata["chunk_count"] = str(total)
+                store.add_chunks(chunks, all_embeddings, metadata=metadata)
 
             await asyncio.to_thread(_write_index)
             if cancel_event is not None and cancel_event.is_set():
@@ -187,6 +205,97 @@ class RAGService:
             if cancel_event is not None:
                 cancel_event.set()
             raise
+
+    async def _embed_batches(
+        self,
+        batches: list[list[Chunk]],
+        total: int,
+        *,
+        on_progress: Callable[[int, int], None] | None,
+        cancel_event: threading.Event | None,
+    ) -> np.ndarray | None:
+        all_embeddings: np.ndarray | None = None
+        batch_done = [False] * len(batches)
+        completed_chunks = 0
+
+        def _is_cancelled() -> bool:
+            return cancel_event is not None and cancel_event.is_set()
+
+        async def _embed_one(batch_idx: int) -> None:
+            nonlocal all_embeddings, completed_chunks
+            if _is_cancelled():
+                return
+            batch = batches[batch_idx]
+            embs = await self._embedder.embed_texts([c.text for c in batch])
+            if _is_cancelled():
+                return
+            arr = np.asarray(embs, dtype=np.float32)
+            if arr.ndim != 2 or len(arr) != len(batch):
+                raise ValueError(f"Expected ({len(batch)}, dim) embeddings, got shape {arr.shape}")
+            if all_embeddings is None:
+                all_embeddings = np.empty((total, arr.shape[1]), dtype=np.float32)
+            start_idx = batch_idx * _EMBED_BATCH
+            all_embeddings[start_idx : start_idx + len(batch)] = arr
+            batch_done[batch_idx] = True
+            completed_chunks += len(batch)
+            if on_progress:
+                on_progress(completed_chunks, total)
+
+        concurrency = 1 if self._config.provider == "ollama" else _REMOTE_EMBED_CONCURRENCY
+        fallback_sequential = False
+
+        if concurrency > 1 and len(batches) > 1:
+            sem = asyncio.Semaphore(concurrency)
+
+            async def _worker(batch_idx: int) -> None:
+                async with sem:
+                    await _embed_one(batch_idx)
+
+            pending: set[asyncio.Task[None]] = {
+                asyncio.create_task(_worker(i)) for i in range(len(batches))
+            }
+            first_error: BaseException | None = None
+            try:
+                while pending:
+                    done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                    for task in done:
+                        if task.cancelled():
+                            continue
+                        exc = task.exception()
+                        if exc is not None and (
+                            first_error is None
+                            or (_is_rate_limit_error(first_error) and not _is_rate_limit_error(exc))
+                        ):
+                            first_error = exc
+                    if first_error is not None or _is_cancelled():
+                        break
+            finally:
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+
+            if _is_cancelled():
+                return None
+            if first_error is not None:
+                if _is_rate_limit_error(first_error):
+                    fallback_sequential = True
+                else:
+                    raise first_error
+        else:
+            fallback_sequential = True
+
+        if fallback_sequential:
+            for i in range(len(batches)):
+                if batch_done[i]:
+                    continue
+                if _is_cancelled():
+                    return None
+                await _embed_one(i)
+                if _is_cancelled():
+                    return None
+
+        return all_embeddings
 
     async def retrieve(
         self,
@@ -208,9 +317,7 @@ class RAGService:
         except Exception:
             results = await asyncio.to_thread(store.search_fts, query, k)
         else:
-            results = await asyncio.to_thread(
-                store.search_hybrid, query, query_emb, k
-            )
+            results = await asyncio.to_thread(store.search_hybrid, query, query_emb, k)
         return [
             RetrievedChunk(
                 text=r.text,
