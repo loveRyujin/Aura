@@ -540,3 +540,39 @@ class TestFastTGPImage:
                         assert kwargs.get("immediate") is True
 
         asyncio.run(_run())
+
+
+class TestTGPResourceSafety:
+    def test_png_cache_finalizer_reentry_does_not_deadlock(self) -> None:
+        import threading
+
+        done = threading.Event()
+
+        def _worker() -> None:
+            img = PILImage.new("RGB", (16, 16), (1, 2, 3))
+            encode_pil_png_base64(img)
+            img_id = id(img)
+            # A GC pass triggered while this thread holds the cache lock runs
+            # the weakref.finalize eviction callback, which re-acquires it.
+            with tgp_image_mod._PNG_B64_LOCK:
+                del img
+                gc.collect()
+            assert img_id not in tgp_image_mod._PNG_B64_CACHE
+            done.set()
+
+        t = threading.Thread(target=_worker, daemon=True)
+        t.start()
+        t.join(timeout=5)
+        assert done.is_set(), "PNG cache finalizer deadlocked on non-reentrant lock"
+
+    def test_terminal_image_ids_wrap_into_32bit_range(self) -> None:
+        import itertools
+
+        import textual_image.renderable.tgp as tgp_mod
+
+        with patch.object(
+            tgp_mod.Image, "_image_id_counter", itertools.count(2**32 - 1)
+        ):
+            ids = [tgp_image_mod._next_terminal_image_id() for _ in range(3)]
+        assert ids == [2**32 - 1, 1, 2]
+        assert all(1 <= i <= 0xFFFFFFFF for i in ids)

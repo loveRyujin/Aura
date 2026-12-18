@@ -1588,20 +1588,25 @@ class PDFViewer(Widget):
             app = self._get_app()
             batch_ctx = app.batch_update() if app is not None else nullcontext()
             with batch_ctx:
-                if top_removed:
-                    removed_height = self._widgets_layout_height(top_removed)
-                    if removed_height > 0:
-                        try:
-                            scroll = self.query_one("#pdf-scroll")
-                            scroll.scroll_to(
-                                y=max(0.0, scroll.scroll_y - removed_height),
-                                animate=False,
-                                immediate=True,
-                            )
-                        except Exception:
-                            pass
-                if widgets:
-                    self._remove_dynamic_widgets(widgets)
+                removed_height = (
+                    self._widgets_layout_height(top_removed) if top_removed else 0
+                )
+                # remove() detaches asynchronously; hide now so any frame painted
+                # before the prune completes already excludes these widgets and
+                # matches the compensated scroll offset.
+                for w in widgets:
+                    w.display = False
+                if removed_height > 0:
+                    try:
+                        scroll = self.query_one("#pdf-scroll")
+                        scroll.scroll_to(
+                            y=max(0.0, scroll.scroll_y - removed_height),
+                            animate=False,
+                            immediate=True,
+                        )
+                    except Exception:
+                        pass
+                self._remove_dynamic_widgets(widgets)
 
     # ── Scroll-driven page loading (CONTINUOUS only) ─────────────
 
@@ -1957,10 +1962,14 @@ class PDFViewer(Widget):
 
         candidates = candidates[: max(0, max_cached - 1)]
         for p in candidates:
+            # Half-width spread pages are composited into a fresh canvas before
+            # upload, so a PNG pre-encode of the single page would never be used.
+            preencode = True
             if mode == ViewMode.IMAGE:
                 if self.effective_layout == PageLayout.SPREAD:
                     pair = spread_pages_for(p, total, cover_page=self._cover_page)
                     if len(pair) == 2:
+                        preencode = False
                         render_width = max(
                             200, (self._get_image_render_width(spread=True) - 12) // 2
                         )
@@ -1976,12 +1985,18 @@ class PDFViewer(Widget):
                 if self._prefetch_timer is not None:
                     self._prefetch_timer.stop()
                 self._prefetch_timer = self.set_timer(
-                    0.05, lambda pp=p, rw=render_width: self._prefetch_one(pp, rw)
+                    0.05,
+                    lambda pp=p, rw=render_width, pe=preencode: self._prefetch_one(
+                        pp, rw, pe
+                    ),
                 )
                 return
 
     def _prefetch_one(
-        self, page_num: int, render_width: int | None = None
+        self,
+        page_num: int,
+        render_width: int | None = None,
+        preencode: bool = True,
     ) -> None:
         """Prefetch a single page off the UI thread, then chain to next."""
         self._prefetch_timer = None
@@ -2010,7 +2025,14 @@ class PDFViewer(Widget):
         app.run_worker(
             cast(
                 Any,
-                partial(self._prefetch_one_async, engine, page_num, mode, render_width),
+                partial(
+                    self._prefetch_one_async,
+                    engine,
+                    page_num,
+                    mode,
+                    render_width,
+                    preencode,
+                ),
             ),
             exclusive=False,
         )
@@ -2021,6 +2043,7 @@ class PDFViewer(Widget):
         page_num: int,
         mode: ViewMode,
         render_width: int,
+        preencode: bool = True,
     ) -> None:
         """Run a single page prefetch in a background thread, then chain."""
         if self._engine is not engine or getattr(engine, "_closed", False):
@@ -2030,7 +2053,7 @@ class PDFViewer(Widget):
 
         def _prefetch_image() -> None:
             img = engine.render_page_image(page_num, render_width)
-            if getattr(TIImage, "is_fast_tgp", False) and isinstance(
+            if preencode and getattr(TIImage, "is_fast_tgp", False) and isinstance(
                 img, PILImage.Image
             ):
                 encode_pil_png_base64(img)

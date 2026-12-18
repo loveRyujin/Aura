@@ -40,8 +40,12 @@ _PLACEHOLDER_CHAR = chr(tgp_mod._PLACEHOLDER)
 _DIACRITIC_CHARS = tuple(chr(cp) for cp in tgp_mod._NUMBER_TO_DIACRITIC)
 
 _PNG_SUPPORTED_MODES = ("RGB", "RGBA", "L", "LA", "P", "1")
-_PNG_B64_LOCK = threading.Lock()
+# Reentrant: the weakref.finalize eviction callback can fire from a GC pass
+# triggered by an allocation while this same thread already holds the lock.
+_PNG_B64_LOCK = threading.RLock()
 _PNG_B64_CACHE: dict[int, tuple[weakref.ref[PILImage.Image], str]] = {}
+
+_TGP_MAX_IMAGE_ID = 0xFFFFFFFF
 
 _TGP_SYNC_LOCK = threading.Lock()
 _TGP_SYNC_MODE: bool = False
@@ -69,6 +73,17 @@ def drain_tgp_sequences() -> str:
         joined = "".join(_PENDING_TGP_SEQUENCES)
         _PENDING_TGP_SEQUENCES.clear()
         return joined
+
+
+def _next_terminal_image_id() -> int:
+    """Next TGP image id wrapped into the protocol's valid range [1, 2**32 - 1].
+
+    textual-image seeds its shared counter with ``randint(1, 2**32)`` and only
+    increments, so raw values can exceed 32 bits and break both the ``i=`` key
+    and the placeholder id encoding.
+    """
+    raw = next(tgp_mod.Image._image_id_counter)
+    return (raw - 1) % _TGP_MAX_IMAGE_ID + 1
 
 
 def _evict_png_cache(img_id: int, ref: weakref.ref[PILImage.Image]) -> None:
@@ -220,7 +235,7 @@ class FastTGPRenderable:
             raise ValueError("Image to large to render")
 
         if self.terminal_image_id is None:
-            image_id = next(tgp_mod.Image._image_id_counter)
+            image_id = _next_terminal_image_id()
             if isinstance(self._source, PILImage.Image):
                 b64 = encode_pil_png_base64(self._source)
             else:

@@ -980,3 +980,108 @@ class TestPhase2SpreadLayout:
                     engine.close()
 
         asyncio.run(_run())
+
+
+class TestEvictionFrameConsistency:
+    def test_frame_painted_before_prune_completes_keeps_viewport_anchored(
+        self, tmp_path: Path
+    ) -> None:
+        page_body = "\n\n".join(
+            f"Paragraph {n} with enough text to occupy vertical lines in terminal."
+            for n in range(4)
+        )
+        pages = [f"Page {i} header\n\n{page_body}" for i in range(40)]
+        pdf_file = _create_pdf(tmp_path / "evict_frame.pdf", pages)
+
+        async def _run() -> None:
+            app = _ViewerApp()
+            async with app.run_test(size=(80, 24)) as pilot:
+                viewer = app.query_one(PDFViewer)
+                engine = PDFEngine(pdf_file)
+                try:
+                    viewer.load_pdf(engine)
+                    await app.workers.wait_for_complete()
+                    viewer.scroll_mode = ScrollMode.CONTINUOUS
+                    await app.workers.wait_for_complete()
+                    await pilot.pause()
+                    if viewer._scroll_timer is not None:
+                        viewer._scroll_timer.stop()
+                    viewer._load_dynamic_pages(6, 30)
+                    await app.workers.wait_for_complete()
+                    await pilot.pause()
+
+                    scroll = viewer.query_one("#pdf-scroll")
+                    sep20 = viewer.query_one("#sep-20")
+                    scroll.scroll_to(y=sep20.virtual_region.y, animate=False)
+                    await pilot.pause()
+                    viewer._update_visible_page()
+                    y_before = sep20.region.y
+
+                    viewer._loaded_pages.update(range(30, 35))
+                    viewer._evict_far_pages()
+                    # widget.remove() detaches asynchronously; simulate the screen
+                    # update timer painting a frame before the prune finishes.
+                    assert viewer.query("#sep-0")
+                    app.screen._refresh_layout(app.screen.size)
+                    assert sep20.region.y == y_before
+
+                    await pilot.pause(0.1)
+                    assert not viewer.query("#sep-0")
+                    assert sep20.region.y == y_before
+                finally:
+                    engine.close()
+
+        asyncio.run(_run())
+
+
+class TestSpreadPrefetchPreencode:
+    def test_half_width_spread_pages_are_not_png_preencoded(
+        self, tmp_path: Path
+    ) -> None:
+        pages = [f"Spread image page {i}" for i in range(8)]
+        pdf_file = _create_pdf(tmp_path / "spread_prefetch.pdf", pages)
+        encoded: list[tuple[int, int]] = []
+        real_encode = tgp_image_mod.encode_pil_png_base64
+
+        def _spy(img: PILImage.Image) -> str:
+            encoded.append(img.size)
+            return real_encode(img)
+
+        async def _run() -> None:
+            app = _ViewerApp()
+            async with app.run_test(size=(140, 30)) as pilot:
+                viewer = app.query_one(PDFViewer)
+                viewer.configure_defaults(
+                    UIConfig(default_layout="spread", spread_min_width=110)
+                )
+                engine = PDFEngine(pdf_file)
+                try:
+                    with (
+                        patch.object(engine, "_render_with_pdf2image", return_value=None),
+                        patch("aura.widgets.pdf_viewer.TIImage.is_fast_tgp", True, create=True),
+                        patch("aura.widgets.pdf_viewer.encode_pil_png_base64", side_effect=_spy),
+                    ):
+                        viewer.load_pdf(engine)
+                        await app.workers.wait_for_complete()
+                        viewer.view_mode = ViewMode.IMAGE
+                        viewer.go_to_page(3)
+                        for _ in range(12):
+                            await pilot.pause(0.08)
+                            await app.workers.wait_for_complete()
+                        assert viewer.effective_layout == PageLayout.SPREAD
+                        assert len(viewer.get_visible_pages()) == 2
+
+                        half_width = max(
+                            200, (viewer._get_image_render_width(spread=True) - 12) // 2
+                        )
+                        # Prefetch warmed the half-width page cache...
+                        assert any(
+                            engine.is_image_cached(p, half_width) for p in range(8)
+                        )
+                        # ...but only composited spreads / full-width pages got encoded.
+                        assert encoded
+                        assert all(w != half_width for w, _h in encoded)
+                finally:
+                    engine.close()
+
+        asyncio.run(_run())
