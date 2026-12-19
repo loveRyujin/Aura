@@ -2563,3 +2563,178 @@ class TestAuraAppIntegration:
                         assert viewer.query_one("#pdf-image").display is True
 
         asyncio.run(_run())
+
+    def test_image_continuous_horizontal_centering_across_zoom_sidebars_resize_and_modes(
+        self, isolated_aura_env: Path
+    ):
+        pdf_path = isolated_aura_env / "mixed_center_e2e.pdf"
+        doc = pymupdf.open()
+        for idx, (pw, ph) in enumerate([(595, 842), (960, 540), (595, 842)]):
+            page = doc.new_page(width=pw, height=ph)
+            page.insert_text((72, 72), f"Centered E2E page {idx + 1}")
+        doc.save(str(pdf_path))
+        doc.close()
+
+        config = AppConfig(
+            ai=AIConfig(provider="openai", model="gpt-4o-mini", api_key="sk"),
+            embedding=EmbeddingConfig(dimension=3),
+            ui=UIConfig(
+                default_layout="single",
+                text_width="comfort",
+                image_fit="fit-page",
+                spread_min_width=110,
+            ),
+        )
+
+        async def _run():
+            with (
+                patch(
+                    "aura.rag.RAGService.get_index_status",
+                    return_value=SimpleNamespace(
+                        exists=True, ready=True, stale=False, chunk_count=3
+                    ),
+                ),
+                patch.object(PDFViewer, "_cell_aspect_ratio", return_value=2.0),
+            ):
+                app = AuraApp(file_path=pdf_path, config=config)
+                async with app.run_test(size=(120, 36)) as pilot:
+                    if app._open_worker:
+                        await app._open_worker.wait()
+                    await app.workers.wait_for_complete()
+                    await pilot.pause()
+
+                    viewer = app.query_one(PDFViewer)
+                    scroll = viewer.query_one("#pdf-scroll")
+
+                    def _assert_all_continuous_pages_centered() -> None:
+                        avail = viewer._stable_image_cols(scroll.size.width, scroll)
+                        assert scroll.max_scroll_x == 0
+                        for p in sorted(viewer._loaded_pages):
+                            sep_w = viewer.query_one(f"#sep-{p}")
+                            img_w = viewer.query_one(f"#page-{p}")
+                            exp_off = (avail - img_w.region.width) // 2
+                            assert img_w.region.x - scroll.region.x == exp_off
+                            assert sep_w.region.x - scroll.region.x == exp_off
+                            assert sep_w.region.width == img_w.region.width
+
+                    with patch.object(viewer.engine, "_render_with_pdf2image", return_value=None):
+                        # 1. Open -> 'v' (Paginated FIT_PAGE centered) -> 'c' (Continuous FIT_PAGE centered)
+                        await pilot.press("v")
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        pag_img = viewer.query_one("#pdf-image")
+                        avail0 = viewer._stable_image_cols(scroll.size.width, scroll)
+                        assert pag_img.region.x > scroll.region.x
+                        assert (
+                            pag_img.region.x - scroll.region.x
+                            == (avail0 - pag_img.region.width) // 2
+                        )
+                        assert scroll.max_scroll_x == 0
+
+                        await pilot.press("c")
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert viewer.query_one("#page-0").region.x > scroll.region.x
+                        assert (
+                            viewer.query_one("#page-0").region.width
+                            < viewer.query_one("#page-1").region.width
+                        )
+                        _assert_all_continuous_pages_centered()
+
+                        # 2. Zoom FIT-W ('f'), step down to CUSTOM 70% ('-'), zoom > 100% (140%), reset ('0')
+                        await pilot.press("f")
+                        await pilot.pause(0.12)
+                        assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
+                        _assert_all_continuous_pages_centered()
+
+                        for _ in range(6):
+                            await pilot.press("minus")
+                        await pilot.pause(0.12)
+                        assert viewer._zoom_mode == ZoomMode.CUSTOM
+                        assert round(viewer._zoom_scale, 2) == 0.70
+                        assert viewer.query_one("#page-0").region.x > scroll.region.x
+                        _assert_all_continuous_pages_centered()
+
+                        for _ in range(14):
+                            await pilot.press("plus")
+                        await pilot.pause(0.12)
+                        assert viewer._zoom_mode == ZoomMode.CUSTOM
+                        assert round(viewer._zoom_scale, 2) == 1.40
+                        assert scroll.max_scroll_x > 0
+                        scroll.scroll_to(x=scroll.max_scroll_x, animate=False, immediate=True)
+                        await pilot.pause()
+                        avail_now = viewer._stable_image_cols(scroll.size.width, scroll)
+                        assert (
+                            viewer.query_one("#page-0").region.right
+                            == scroll.region.x + avail_now
+                        )
+
+                        await pilot.press("0")
+                        await pilot.pause(0.12)
+                        assert viewer._zoom_mode == ZoomMode.FIT_PAGE
+                        _assert_all_continuous_pages_centered()
+
+                        # 3. Toggle TOC ('t'), AI sidebar ('a'), and resize terminal (160, 45)
+                        await pilot.press("t")
+                        await pilot.pause(0.25)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert scroll.region.x > 0
+                        _assert_all_continuous_pages_centered()
+
+                        await pilot.press("a")
+                        await pilot.pause(0.25)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        _assert_all_continuous_pages_centered()
+
+                        await pilot.resize_terminal(160, 45)
+                        await pilot.pause(0.25)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert (
+                            viewer.query_one("#page-0").region.x > scroll.region.x
+                        )
+                        _assert_all_continuous_pages_centered()
+
+                        # Close AI & TOC sidebars
+                        scroll.focus()
+                        await pilot.pause()
+                        await pilot.press("a")
+                        await pilot.press("t")
+                        await pilot.pause(0.25)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        _assert_all_continuous_pages_centered()
+
+                        # 4. Switch IMAGE CONTINUOUS -> TEXT CONTINUOUS ('v') and verify comfort text centering
+                        await pilot.press("v")
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert viewer.view_mode == ViewMode.TEXT
+                        assert viewer.effective_scroll_mode == ScrollMode.CONTINUOUS
+                        assert scroll.styles.align_horizontal == "center"
+                        txt_p0 = viewer.query_one("#page-0")
+                        txt_sep0 = viewer.query_one("#sep-0")
+                        assert txt_p0.region.width == 100
+                        assert txt_p0.region.x > scroll.region.x
+                        assert txt_sep0.region.x == txt_p0.region.x
+
+                        # 5. Switch TEXT CONTINUOUS -> IMAGE CONTINUOUS ('v') -> IMAGE PAGINATED ('c')
+                        await pilot.press("v")
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        _assert_all_continuous_pages_centered()
+
+                        await pilot.press("c")
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert viewer.effective_scroll_mode == ScrollMode.PAGINATED
+                        avail_pag = viewer._stable_image_cols(scroll.size.width, scroll)
+                        assert (
+                            pag_img.region.x - scroll.region.x
+                            == (avail_pag - pag_img.region.width) // 2
+                        )
+                        assert scroll.max_scroll_x == 0
+
+        asyncio.run(_run())

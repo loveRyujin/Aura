@@ -3061,3 +3061,183 @@ class TestImageContinuousScroll:
 
         asyncio.run(_run_resize())
         asyncio.run(_run_boundary_zoom())
+
+    def test_continuous_and_paginated_image_horizontal_centering_mixed_aspect_zoom_and_resize(
+        self, tmp_path: Path
+    ) -> None:
+        pdf_path = tmp_path / "mixed_centering.pdf"
+        doc = pymupdf.open()
+        page_dims = [
+            (600, 850),   # p.0 portrait
+            (960, 540),   # p.1 16:9 landscape
+            (600, 850),   # p.2 portrait
+            (1200, 420),  # p.3 wide panorama
+        ]
+        for idx, (pw, ph) in enumerate(page_dims):
+            page = doc.new_page(width=pw, height=ph)
+            page.insert_text((72, 72), f"Mixed page {idx + 1}")
+        doc.save(str(pdf_path))
+        doc.close()
+
+        async def _run() -> None:
+            app = _ViewerApp()
+            async with app.run_test(size=(120, 36)) as pilot:
+                viewer = app.query_one(PDFViewer)
+                engine = PDFEngine(pdf_path)
+                try:
+                    with (
+                        patch.object(engine, "_render_with_pdf2image", return_value=None),
+                        patch.object(PDFViewer, "_cell_aspect_ratio", return_value=2.0),
+                    ):
+                        viewer.load_pdf(engine)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+
+                        scroll = viewer.query_one("#pdf-scroll")
+
+                        # 1. Paginated IMAGE mode: FIT_PAGE, FIT_HEIGHT, and CUSTOM 70% center #pdf-image
+                        viewer.view_mode = ViewMode.IMAGE
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+
+                        pag_img = viewer.query_one("#pdf-image")
+                        avail_cols = viewer._stable_image_cols(scroll.size.width, scroll)
+                        assert pag_img.region.width < avail_cols
+                        assert pag_img.region.x > scroll.region.x
+                        assert (
+                            pag_img.region.x - scroll.region.x
+                            == (avail_cols - pag_img.region.width) // 2
+                        )
+                        assert scroll.max_scroll_x == 0
+
+                        viewer._zoom_mode = ZoomMode.FIT_HEIGHT
+                        viewer._apply_zoom_change(immediate=True)
+                        await pilot.pause()
+                        assert (
+                            pag_img.region.x - scroll.region.x
+                            == (avail_cols - pag_img.region.width) // 2
+                        )
+                        assert scroll.max_scroll_x == 0
+
+                        viewer._zoom_mode = ZoomMode.CUSTOM
+                        viewer._zoom_scale = 0.70
+                        viewer._apply_zoom_change(immediate=True)
+                        await pilot.pause()
+                        assert (
+                            pag_img.region.x - scroll.region.x
+                            == (avail_cols - pag_img.region.width) // 2
+                        )
+                        assert scroll.max_scroll_x == 0
+
+                        viewer.zoom_reset()
+                        await _wait_for_zoom_flush(pilot, viewer)
+
+                        # 2. Switch to IMAGE + CONTINUOUS: every portrait & landscape page individually centered
+                        assert viewer.toggle_scroll_mode() is True
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+
+                        avail_cols = viewer._stable_image_cols(scroll.size.width, scroll)
+                        assert scroll.max_scroll_x == 0
+                        img0 = viewer.query_one("#page-0")
+                        img1 = viewer.query_one("#page-1")
+                        assert img0.region.width < img1.region.width
+                        assert img0.region.x > scroll.region.x
+
+                        for p in range(4):
+                            sep_w = viewer.query_one(f"#sep-{p}")
+                            img_w = viewer.query_one(f"#page-{p}")
+                            expected_offset = (avail_cols - img_w.region.width) // 2
+                            assert img_w.region.x - scroll.region.x == expected_offset
+                            assert sep_w.region.x - scroll.region.x == expected_offset
+                            assert sep_w.region.width == img_w.region.width
+                            if p < 3:
+                                next_sep = viewer.query_one(f"#sep-{p + 1}")
+                                assert (
+                                    next_sep.virtual_region.y - sep_w.virtual_region.y
+                                    == 2 + img_w.region.height
+                                )
+
+                        # 3. CUSTOM 70% (< 100%) in CONTINUOUS: centered with max_scroll_x == 0
+                        viewer._zoom_mode = ZoomMode.CUSTOM
+                        viewer._zoom_scale = 0.70
+                        viewer._apply_zoom_change(immediate=True)
+                        await pilot.pause()
+                        assert scroll.max_scroll_x == 0
+                        for p in range(4):
+                            sep_w = viewer.query_one(f"#sep-{p}")
+                            img_w = viewer.query_one(f"#page-{p}")
+                            expected_offset = (avail_cols - img_w.region.width) // 2
+                            assert expected_offset > 0
+                            assert img_w.region.x - scroll.region.x == expected_offset
+                            assert sep_w.region.x - scroll.region.x == expected_offset
+
+                        # 4. FIT_WIDTH in CONTINUOUS: fills avail_cols flush at x == scroll.region.x, max_scroll_x == 0
+                        viewer._zoom_mode = ZoomMode.FIT_WIDTH
+                        viewer._zoom_scale = 1.0
+                        viewer._apply_zoom_change(immediate=True)
+                        await pilot.pause()
+                        assert scroll.max_scroll_x == 0
+                        for p in range(4):
+                            img_w = viewer.query_one(f"#page-{p}")
+                            sep_w = viewer.query_one(f"#sep-{p}")
+                            assert img_w.region.width == avail_cols
+                            assert img_w.region.x == scroll.region.x
+                            assert sep_w.region.x == scroll.region.x
+
+                        # 5. CUSTOM 140% (> 100%): pans full [0, max_scroll_x] reaching both left & right edges
+                        viewer._zoom_mode = ZoomMode.CUSTOM
+                        viewer._zoom_scale = 1.40
+                        viewer._apply_zoom_change(immediate=True)
+                        await pilot.pause()
+                        widest_w = max(viewer.query_one(f"#page-{p}").region.width for p in range(4))
+                        assert widest_w > avail_cols
+                        assert scroll.max_scroll_x == widest_w - avail_cols
+                        scroll.scroll_to(x=0, animate=False, immediate=True)
+                        await pilot.pause()
+                        assert viewer.query_one("#page-0").region.x == scroll.region.x
+                        scroll.scroll_to(x=scroll.max_scroll_x, animate=False, immediate=True)
+                        await pilot.pause()
+                        assert (
+                            viewer.query_one("#page-0").region.right
+                            == scroll.region.x + avail_cols
+                        )
+
+                        # 6. FIT_HEIGHT on mixed portrait + panorama: narrower portrait centered on canvas_w!
+                        viewer._zoom_mode = ZoomMode.FIT_HEIGHT
+                        viewer._zoom_scale = 1.0
+                        viewer._apply_zoom_change(immediate=True)
+                        await pilot.pause()
+                        pano_w = viewer.query_one("#page-3").region.width
+                        port_w = viewer.query_one("#page-0").region.width
+                        assert pano_w > avail_cols > port_w
+                        assert scroll.max_scroll_x == pano_w - avail_cols
+                        scroll.scroll_to(x=0, animate=False, immediate=True)
+                        await pilot.pause()
+                        assert viewer.query_one("#page-3").region.x == scroll.region.x
+                        assert (
+                            viewer.query_one("#page-0").region.x - scroll.region.x
+                            == (pano_w - port_w) // 2
+                        )
+
+                        # 7. Reset to FIT_PAGE and resize terminal to (160, 45) -> re-centers cleanly
+                        viewer.zoom_reset()
+                        await _wait_for_zoom_flush(pilot, viewer)
+                        await pilot.resize_terminal(160, 45)
+                        await pilot.pause(0.25)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+
+                        avail_160 = viewer._stable_image_cols(scroll.size.width, scroll)
+                        assert scroll.max_scroll_x == 0
+                        for p in range(4):
+                            sep_w = viewer.query_one(f"#sep-{p}")
+                            img_w = viewer.query_one(f"#page-{p}")
+                            expected_offset = (avail_160 - img_w.region.width) // 2
+                            assert img_w.region.x - scroll.region.x == expected_offset
+                            assert sep_w.region.x - scroll.region.x == expected_offset
+                        assert viewer.query_one("#page-0").region.x > scroll.region.x + 20
+                finally:
+                    engine.close()
+
+        asyncio.run(_run())

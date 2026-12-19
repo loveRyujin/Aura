@@ -688,7 +688,12 @@ class PDFViewer(Widget):
                 return (w, h)
         except Exception:
             pass
-        return (self.size.width, self.size.height)
+        w, h = self.size.width, self.size.height
+        if h > 1:
+            with suppress(Exception):
+                if self.query_one("#page-bar").display:
+                    h -= 1
+        return (w, h)
 
     def _natural_visible_aspect_ratio(
         self,
@@ -1302,16 +1307,29 @@ class PDFViewer(Widget):
                 )
                 resolved_w = target_cols
                 resolved_h = est_h if isinstance(est_h, int) else 0
-            elif rows > self._MAX_TGP_CELLS:
-                img_widget.styles.width = "auto"
-                img_widget.styles.height = self._MAX_TGP_CELLS
-                scroll.styles.align_horizontal = "center"
-                resolved_h = self._MAX_TGP_CELLS
             else:
-                img_widget.styles.width = "auto"
-                img_widget.styles.height = "100%"
+                avail_rows = min(rows, self._MAX_TGP_CELLS) if rows > 0 else 0
+                if avail_rows > 0 and rw > 0 and rh > 0:
+                    raw_cols = max(
+                        1,
+                        round(avail_rows * (rw / rh) * self._get_cell_aspect_ratio()),
+                    )
+                    if content_cols > 0:
+                        raw_cols = min(content_cols, raw_cols)
+                    target_cols = self._clamp_image_cols(raw_cols, rw, rh)
+                    img_widget.styles.width = target_cols
+                    img_widget.styles.height = avail_rows
+                    resolved_w = target_cols
+                    resolved_h = avail_rows
+                elif rows > self._MAX_TGP_CELLS:
+                    img_widget.styles.width = "auto"
+                    img_widget.styles.height = self._MAX_TGP_CELLS
+                    resolved_h = self._MAX_TGP_CELLS
+                else:
+                    img_widget.styles.width = "auto"
+                    img_widget.styles.height = "100%"
+                    resolved_h = max(0, rows)
                 scroll.styles.align_horizontal = "center"
-                resolved_h = max(0, rows)
         elif self._zoom_mode == ZoomMode.CUSTOM:
             base_cols = cols if cols > 0 else 80
             clamped_scale = max(self._MIN_ZOOM, min(self._MAX_ZOOM, self._zoom_scale))
@@ -1426,11 +1444,29 @@ class PDFViewer(Widget):
         content_cols = self._stable_image_cols(cols, scroll) if cols > 0 else 0
         avail_for_align = content_cols if content_cols > 0 else cols
         max_w = max((size[0] for size in self._page_cell_sizes.values()), default=0)
-        overflows_x = avail_for_align > 0 and max_w > avail_for_align
-        scroll.styles.align_horizontal = "left" if overflows_x else "center"
-        sep_w: int | str = max(avail_for_align, max_w) if avail_for_align > 0 else "1fr"
-        for sep_widget, _ in self._page_widgets.values():
-            sep_widget.styles.width = sep_w
+        if avail_for_align > 0:
+            canvas_w = max(avail_for_align, max_w)
+            scroll.styles.align_horizontal = "left"
+            for p, (sep_widget, img_widget) in self._page_widgets.items():
+                w_p = self._page_cell_sizes.get(p, (avail_for_align, 1))[0]
+                left_pad = max(0, (canvas_w - w_p) // 2)
+                sep_widget.styles.width = w_p
+                sep_widget.styles.margin = (1, 0, 0, left_pad)
+                img_widget.styles.margin = (0, 0, 0, left_pad)
+        else:
+            scroll.styles.align_horizontal = "center"
+            for p, (sep_widget, img_widget) in self._page_widgets.items():
+                size = self._page_cell_sizes.get(p)
+                if size is not None and max_w > 0:
+                    w_p = size[0]
+                    left_pad = max(0, (max_w - w_p) // 2)
+                    sep_widget.styles.width = w_p
+                    sep_widget.styles.margin = (1, 0, 0, left_pad)
+                    img_widget.styles.margin = (0, 0, 0, left_pad)
+                else:
+                    sep_widget.styles.width = "1fr"
+                    sep_widget.styles.margin = (1, 0, 0, 0)
+                    img_widget.styles.margin = (0, 0, 0, 0)
 
     def _all_continuous_images_match_width(self, render_width: int) -> bool:
         if not self._loaded_pages or render_width <= 0:
@@ -2273,6 +2309,7 @@ class PDFViewer(Widget):
         to_remove = [child for child in list(scroll.children) if child not in keep]
         for child in to_remove:
             self._release_dynamic_widget(child)
+            child.display = False
         self._remove_dynamic_widgets(to_remove)
         self._loaded_pages.clear()
         self._loading_pages.clear()
@@ -2719,7 +2756,11 @@ class PDFViewer(Widget):
                             finally:
                                 self._compensating_scroll = False
 
-            if rows > 0:
+            now_cols, now_rows = self._viewport_dimensions()
+            if now_cols > 0 and (now_cols != cols or (now_rows > 0 and now_rows != rows)):
+                cols, rows = now_cols, now_rows
+                self._reflow_continuous_images(cols, rows)
+            elif rows > 0:
                 self._last_viewport_height = rows
 
             if scroll_to is not None:
@@ -2944,6 +2985,11 @@ class PDFViewer(Widget):
                 for w in widgets:
                     self._release_dynamic_widget(w)
                     w.display = False
+                if is_image and self._page_widgets:
+                    with suppress(NoMatches):
+                        evict_scroll = self.query_one("#pdf-scroll")
+                        evict_cols, _ = self._viewport_dimensions()
+                        self._sync_continuous_image_alignment(evict_scroll, evict_cols)
                 if removed_height > 0:
                     try:
                         scroll = self.query_one("#pdf-scroll")
