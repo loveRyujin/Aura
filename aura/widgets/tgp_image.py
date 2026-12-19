@@ -519,16 +519,30 @@ def make_optimized_image_class(
                 try:
                     if not self.image or not self.screen.is_active:
                         return []
-                    visible_region = self.screen.find_widget(self).visible_region
+                    geom = self.screen.find_widget(self)
+                    visible_region = geom.visible_region
                 except (NoScreen, Exception):
                     return []
                 if visible_region.width <= 0 or visible_region.height <= 0:
                     return []
 
-                terminal_sizes = get_cell_size()
-                background = self._get_background_rgba()
                 clear_style = self._get_clear_style()
                 clear_segment = Segment(" " * crop.width, style=clear_style)
+                expected_crop = Region(
+                    visible_region.x - geom.region.x,
+                    visible_region.y - geom.region.y,
+                    visible_region.width,
+                    visible_region.height,
+                )
+                if crop != expected_crop:
+                    # Ignore 1-row style probes (e.g. Screen.get_style_at on mouse hover/wheel)
+                    # so they neither encode throwaway Sixels nor evict the viewport cache.
+                    return [
+                        Strip([clear_segment], cell_length=crop.width) for _ in range(crop.height)
+                    ]
+
+                terminal_sizes = get_cell_size()
+                background = self._get_background_rgba()
 
                 cached = self._cached_sixels
                 if (

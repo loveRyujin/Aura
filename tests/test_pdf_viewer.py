@@ -2318,3 +2318,175 @@ class TestImageSinglePageScrolling:
                     engine.close()
 
         asyncio.run(_run())
+
+    def test_terminal_resize_preserves_scroll_ratios_without_preclamp_loss(
+        self, tmp_path: Path
+    ) -> None:
+        pdf_path = tmp_path / "resize_ratio.pdf"
+        doc = pymupdf.open()
+        p = doc.new_page(width=595, height=842)
+        p.insert_text((72, 72), "Resize ratio test page")
+        doc.save(str(pdf_path))
+        doc.close()
+
+        async def _run() -> None:
+            app = _ViewerApp()
+            async with app.run_test(size=(80, 20)) as pilot:
+                viewer = app.query_one(PDFViewer)
+                engine = PDFEngine(pdf_path)
+                try:
+                    with (
+                        patch.object(engine, "_render_with_pdf2image", return_value=None),
+                        patch.object(PDFViewer, "_cell_aspect_ratio", return_value=2.0),
+                    ):
+                        viewer.load_pdf(engine)
+                        await app.workers.wait_for_complete()
+                        viewer.view_mode = ViewMode.IMAGE
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+
+                        viewer.toggle_fit_mode()
+                        await _wait_for_zoom_flush(pilot, viewer)
+                        scroll = viewer.query_one("#pdf-scroll")
+                        assert scroll.max_scroll_y == 37
+
+                        # Repro 1a: 80x20 at 18/37 (~48.6%) -> resize_terminal(140, 65) keeps ~50% (~17/34)
+                        scroll.scroll_to(y=18, animate=False, immediate=True)
+                        await pilot.pause()
+                        r1 = scroll.scroll_y / scroll.max_scroll_y
+                        await pilot.resize_terminal(140, 65)
+                        await pilot.pause(0.25)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert scroll.max_scroll_y == 34
+                        assert abs((scroll.scroll_y / scroll.max_scroll_y) - r1) < 0.05
+
+                        # Repro 1b: 80x20 at 30/37 (~81.1%) -> resize_terminal(100, 40) keeps ~81% (not 100%)
+                        await pilot.resize_terminal(80, 20)
+                        await pilot.pause(0.25)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        scroll.scroll_to(y=30, animate=False, immediate=True)
+                        await pilot.pause()
+                        r2 = scroll.scroll_y / scroll.max_scroll_y
+                        assert abs(r2 - (30 / 37)) < 0.01
+
+                        await pilot.resize_terminal(100, 40)
+                        await pilot.pause(0.25)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert scroll.max_scroll_y > 20
+                        assert abs((scroll.scroll_y / scroll.max_scroll_y) - r2) < 0.05
+                finally:
+                    engine.close()
+
+        asyncio.run(_run())
+
+    def test_end_home_boundary_pan_preservation_and_widen_past_tgp_cap_zoom_clamp(
+        self, tmp_path: Path
+    ) -> None:
+        pdf_path = tmp_path / "end_and_tgp_cap.pdf"
+        doc = pymupdf.open()
+        for i in range(2):
+            p = doc.new_page(width=595, height=842)
+            p.insert_text((72, 72), f"Page {i + 1}")
+        doc.save(str(pdf_path))
+        doc.close()
+
+        async def _run() -> None:
+            app = _ViewerApp()
+            async with app.run_test(size=(150, 40)) as pilot:
+                viewer = app.query_one(PDFViewer)
+                engine = PDFEngine(pdf_path)
+                try:
+                    with (
+                        patch.object(engine, "_render_with_pdf2image", return_value=None),
+                        patch.object(PDFViewer, "_cell_aspect_ratio", return_value=2.0),
+                    ):
+                        viewer.load_pdf(engine)
+                        await app.workers.wait_for_complete()
+                        viewer.view_mode = ViewMode.IMAGE
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+
+                        scroll = viewer.query_one("#pdf-scroll")
+                        img = viewer.query_one("#pdf-image")
+                        indicator = viewer.query_one(PageIndicator)
+                        scroll.focus()
+                        await pilot.pause()
+
+                        # Repro 2: End/Home and first_page/last_page preserve horizontal pan on 1st press
+                        viewer._zoom_mode = ZoomMode.CUSTOM
+                        viewer._zoom_scale = 1.4
+                        viewer._apply_zoom_change(immediate=True)
+                        await pilot.pause()
+                        scroll.scroll_to(x=8, y=0, animate=False, immediate=True)
+                        await pilot.pause()
+                        assert scroll.scroll_x == 8 and scroll.scroll_y == 0
+
+                        await pilot.press("end")
+                        await pilot.pause()
+                        assert scroll.scroll_y == scroll.max_scroll_y
+                        assert scroll.scroll_x == 8
+
+                        # 2nd End at vertical bottom resets horizontal axis to x=0
+                        await pilot.press("end")
+                        await pilot.pause()
+                        assert scroll.scroll_x == 0
+
+                        # 1st Home at bottom returns to y=0 preserving scroll_x; 2nd Home resets x=0
+                        scroll.scroll_to(x=8, animate=False, immediate=True)
+                        await pilot.pause()
+                        await pilot.press("home")
+                        await pilot.pause()
+                        assert scroll.scroll_y == 0
+                        assert scroll.scroll_x == 8
+                        await pilot.press("home")
+                        await pilot.pause()
+                        assert scroll.scroll_x == 0
+
+                        # first_page() on p.0 and last_page() on final page follow the same 2-stage x_axis rule
+                        scroll.scroll_to(x=8, y=10, animate=False, immediate=True)
+                        await pilot.pause()
+                        viewer.first_page()
+                        assert scroll.scroll_y == 0 and scroll.scroll_x == 8
+                        viewer.first_page()
+                        assert scroll.scroll_x == 0
+
+                        viewer.go_to_page(1)
+                        await pilot.pause(0.08)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        scroll.scroll_to(x=8, y=0, animate=False, immediate=True)
+                        await pilot.pause()
+                        viewer.last_page()
+                        assert scroll.scroll_y == scroll.max_scroll_y and scroll.scroll_x == 8
+                        viewer.last_page()
+                        assert scroll.scroll_x == 0
+
+                        # Repro 4: Zoom to max at 150x40, widen to 180x40 -> label clamps & 1st '-' shrinks immediately
+                        for _ in range(30):
+                            viewer.zoom_in()
+                        await _wait_for_zoom_flush(pilot, viewer)
+                        assert viewer._zoom_scale == viewer._max_effective_zoom_scale(150)
+
+                        await pilot.resize_terminal(180, 40)
+                        await pilot.pause(0.25)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+
+                        clamped_max = viewer._max_effective_zoom_scale(180)
+                        assert clamped_max == 1.6
+                        assert viewer._zoom_scale == 1.6
+                        assert indicator.zoom_label == "160%"
+                        width_at_max = img.region.width
+
+                        viewer.zoom_out()
+                        await _wait_for_zoom_flush(pilot, viewer)
+                        assert viewer._zoom_scale == 1.55
+                        assert indicator.zoom_label == "155%"
+                        assert img.region.width < width_at_max
+                finally:
+                    engine.close()
+
+        asyncio.run(_run())

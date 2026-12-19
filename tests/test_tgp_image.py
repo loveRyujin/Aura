@@ -853,10 +853,78 @@ class TestOptimizedProtocolSinglePageScroll:
                     # Scrolling vertically and horizontally reuses cached scaled PIL image (0 resizes)
                     spy_resize.reset_mock()
                     for dy, dx in ((6, 0), (12, 0), (0, 8), (-6, 8), (15, -16)):
-                        scroll.scroll_relative(y=dy, x=dx, animate=False)
+                        scroll.scroll_relative(y=dy, x=dx, animate=False, immediate=True)
                         await pilot.pause()
                     assert scroll.scroll_y > 0
                     assert spy_resize.call_count == 0
+
+                    # Mouse hover / 1-row Screen.get_style_at probes must not encode Sixels or thrash cache
+                    scroll.scroll_to(x=10, y=15, animate=False, immediate=True)
+                    await pilot.pause()
+                    with patch.object(
+                        impl,
+                        "_image_to_sixels",
+                        wraps=impl._image_to_sixels,  # type: ignore[attr-defined]
+                    ) as spy_sixel_enc:
+                        await pilot.hover("#s", offset=(20, 10))
+                        img.refresh()
+                        await pilot.pause()
+                        assert spy_sixel_enc.call_count == 0
+
+                    # Horizontal trackpad swipe, scrollbar track click, and page_left/right are non-animated
+                    from textual.events import MouseScrollLeft, MouseScrollRight
+                    from textual.scrollbar import ScrollLeft, ScrollRight
+
+                    x0 = scroll.scroll_x
+                    scroll.post_message(
+                        MouseScrollRight(
+                            widget=scroll,
+                            x=10,
+                            y=10,
+                            delta_x=1,
+                            delta_y=0,
+                            button=0,
+                            shift=False,
+                            meta=False,
+                            ctrl=False,
+                            screen_x=10,
+                            screen_y=10,
+                        )
+                    )
+                    await pilot.pause()
+                    assert scroll.scroll_x > x0
+                    assert not app.animator.is_being_animated(scroll, "scroll_x")
+
+                    x1 = scroll.scroll_x
+                    scroll.post_message(
+                        MouseScrollLeft(
+                            widget=scroll,
+                            x=10,
+                            y=10,
+                            delta_x=-1,
+                            delta_y=0,
+                            button=0,
+                            shift=False,
+                            meta=False,
+                            ctrl=False,
+                            screen_x=10,
+                            screen_y=10,
+                        )
+                    )
+                    await pilot.pause()
+                    assert scroll.scroll_x < x1
+                    assert not app.animator.is_being_animated(scroll, "scroll_x")
+
+                    scroll.action_page_right()
+                    assert scroll.scroll_x == scroll.max_scroll_x
+                    scroll.action_page_left()
+                    assert scroll.scroll_x == 0
+                    scroll.post_message(ScrollRight())
+                    await pilot.pause()
+                    assert scroll.scroll_x == scroll.max_scroll_x
+                    scroll.post_message(ScrollLeft())
+                    await pilot.pause()
+                    assert scroll.scroll_x == 0
 
                     # Swapping page image updates mounted impl child in-place without recompose teardown
                     img.image = pil2
