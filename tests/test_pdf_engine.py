@@ -223,6 +223,63 @@ class TestPDFEngineLRUCaches:
         finally:
             engine.close()
 
+    def test_target_aspect_fallback_reuses_base_cache_key_without_duplication(
+        self, tmp_path: Path
+    ) -> None:
+        pages = [f"Fallback page {i}" for i in range(4)]
+        pdf_file = _create_pdf(tmp_path / "fallback_dedup.pdf", pages)
+        engine = PDFEngine(pdf_file, max_image_cache=12, max_spread_cache=6)
+        try:
+            with patch.object(engine, "_render_with_pdf2image", return_value=None):
+                img0 = engine.render_page_image(0, 400)
+                bytes_after_0 = engine._image_cache_bytes
+
+                # Uncompressed fallback (target_aspect >= nat_ar) hits (0, 400) without duplicating.
+                same0 = engine.render_page_image(0, 400, target_aspect=1.2)
+                assert same0 is img0
+                assert list(engine._image_cache.keys()) == [(0, 400)]
+                assert engine._image_cache_bytes == bytes_after_0
+                assert engine.is_image_cached(0, 400, target_aspect=1.2) is True
+
+                # Direct call with target_aspect >= nat_ar also stores under base key (1, 400).
+                img1 = engine.render_page_image(1, 400, target_aspect=1.2)
+                assert (1, 400) in engine._image_cache
+                assert (1, 400, 1.2) not in engine._image_cache
+                assert engine.is_image_cached(1, 400) is True
+                assert engine.is_image_cached(1, 400, target_aspect=1.2) is True
+                assert engine.render_page_image(1, 400) is img1
+
+                # Compressed aspect (< nat_ar) keeps its distinct aspect-keyed entry.
+                comp1 = engine.render_page_image(1, 400, target_aspect=0.5)
+                assert comp1 is not img1
+                assert (1, 400, 0.5) in engine._image_cache
+                assert engine.is_image_cached(1, 400, target_aspect=0.5) is True
+
+                # Spread fallback (target_aspect >= spread nat_ar) stores ONLY under 4-tuple base key.
+                sp01 = engine.render_spread_image(0, 1, 800, target_aspect=1.8)
+                assert (0, 1, 800, 12) in engine._spread_cache
+                assert (0, 1, 800, 12, 1.8) not in engine._spread_cache
+                assert engine.render_spread_image(0, 1, 800) is sp01
+                assert engine.is_spread_image_cached(0, 1, 800, target_aspect=1.8) is True
+
+                # Compressed spread (< spread nat_ar) stores under 5-tuple without aliasing base key.
+                sp23 = engine.render_spread_image(2, 3, 800, target_aspect=1.0)
+                assert sp23 is not sp01
+                assert (2, 3, 800, 12, 1.0) in engine._spread_cache
+                assert engine.is_spread_image_cached(2, 3, 800, target_aspect=1.0) is True
+                assert engine.is_spread_image_cached(2, 3, 800) is False
+
+                expected_bytes = sum(
+                    im.width * im.height * len(im.getbands())
+                    for im in (
+                        *engine._image_cache.values(),
+                        *engine._spread_cache.values(),
+                    )
+                )
+                assert engine._image_cache_bytes == expected_bytes
+        finally:
+            engine.close()
+
 
 class TestPDFEngineSearchAndConcurrency:
     def test_search_text_normal_and_fallback_when_find_misses(self, tmp_path: Path) -> None:

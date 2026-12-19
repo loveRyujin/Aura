@@ -31,6 +31,7 @@ from aura.session import ChatSession, SessionSummary, display_session_title
 
 MIN_WIDTH = 30
 MAX_WIDTH_RATIO = 0.7
+_MIN_VIEWER_WIDTH = 20
 _STREAM_CHUNK_FREEZE_CHARS = 1600
 _STREAM_SINGLE_LINE_MAX_CHARS = 8192
 
@@ -912,10 +913,52 @@ class AISidebar(Widget):
 
     # ── Resize ───────────────────────────────────────────────────
 
-    def on_sidebar_drag_handle_resized(self, event: SidebarDragHandle.Resized) -> None:
+    def _max_available_width(self) -> int:
+        parent = self.parent
         screen_width = self.screen.size.width
-        max_width = int(screen_width * MAX_WIDTH_RATIO)
-        new_width = max(MIN_WIDTH, min(event.width, max_width))
+        container_width = (
+            parent.size.width
+            if isinstance(parent, Widget) and parent.size.width > 0
+            else screen_width
+        )
+        other_width = 0
+        if isinstance(parent, Widget):
+            for child in parent.children:
+                if (
+                    child is self
+                    or child.has_class("hidden")
+                    or not child.display
+                    or type(child).__name__ == "PDFViewer"
+                ):
+                    continue
+                sw = child.styles.width
+                if sw is not None and sw.is_fraction:
+                    continue
+                w = child.outer_size.width
+                if w <= 0 and sw is not None and sw.is_cells:
+                    w = int(round(sw.value))
+                other_width += max(0, w)
+        return min(
+            int(container_width * MAX_WIDTH_RATIO),
+            max(1, container_width - other_width - _MIN_VIEWER_WIDTH),
+        )
+
+    def clamp_to_available_width(self) -> None:
+        """Shrink sidebar width if needed so the PDF viewer retains readable space."""
+        if not self.is_mounted or self.screen is None:
+            return
+        max_width = self._max_available_width()
+        cur_w = self.outer_size.width
+        if cur_w <= 0:
+            sw = self.styles.width
+            if sw is not None and sw.is_cells:
+                cur_w = int(round(sw.value))
+        if cur_w > max_width:
+            self.styles.width = max_width
+
+    def on_sidebar_drag_handle_resized(self, event: SidebarDragHandle.Resized) -> None:
+        max_width = self._max_available_width()
+        new_width = min(max_width, max(MIN_WIDTH, event.width))
         self.styles.width = new_width
 
     def on_resize(self, _event: Resize) -> None:
@@ -1250,6 +1293,8 @@ class AISidebar(Widget):
         self.post_message(self.ChatMessageSent("__clear__"))
 
     def action_new_session(self) -> None:
+        if self._streaming:
+            return
         self.post_message(self.NewSessionRequested())
 
     def action_rename_session(self) -> None:

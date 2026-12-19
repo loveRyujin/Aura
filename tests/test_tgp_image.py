@@ -700,3 +700,91 @@ class TestTGPResourceSafety:
                 assert str(seen_errors[0]) == "boom"
 
         asyncio.run(_run())
+
+    def test_m4_retired_ids_survive_write_error_and_flush_on_hide_zero_and_unmount(self) -> None:
+        FastTGP = make_optimized_image_class(TGPImage)
+        batches: list[tuple[list[str], bool]] = []
+        fail_next = False
+
+        def _write(sequences: list[str], *, immediate: bool = False) -> None:
+            if fail_next:
+                raise OSError("transient stdout error")
+            batches.append((list(sequences), immediate))
+
+        class _HideableApp(App):
+            def compose(self) -> ComposeResult:
+                yield FastTGP(id="img")
+
+        async def _run() -> None:
+            nonlocal fail_next
+            pil1 = _noisy_rgb_image(80, 100)
+            pil2 = _noisy_rgb_image(80, 100)
+            pil3 = _noisy_rgb_image(80, 100)
+            pil4 = _noisy_rgb_image(80, 100)
+
+            with patch.object(tgp_image_mod, "_write_tgp_sequences", side_effect=_write):
+                app = _HideableApp()
+                async with app.run_test(size=(80, 24)) as pilot:
+                    widget = app.query_one("#img", FastTGP)
+                    widget.styles.width = 40
+                    widget.styles.height = 20
+                    widget.image = pil1
+                    await pilot.pause()
+                    id1 = _parse_tgp_cmd(batches[0][0][0])[0]["i"]
+
+                    # 1. Failed upload write keeps retired id1 pending until next flush/upload.
+                    batches.clear()
+                    fail_next = True
+                    widget.image = pil2
+                    renderable2 = widget.render()
+                    console = Console(width=40, height=20, force_terminal=True)
+                    with pytest.raises(OSError, match="transient stdout error"):
+                        list(console.render(renderable2, console.options))
+                    assert int(id1) in widget._retired_ids()
+
+                    fail_next = False
+                    list(console.render(renderable2, console.options))
+                    cmds = [_parse_tgp_cmd(s)[0] for batch, _ in batches for s in batch]
+                    assert {"a": "d", "d": "I", "i": id1, "q": "2"} in cmds
+                    assert widget._retired_ids() == []
+                    id2 = next(p["i"] for p in cmds if p.get("a") == "t")
+
+                    # 2. Hiding the widget flushes newly retired IDs immediately without waiting for repaint.
+                    batches.clear()
+                    widget._renderable.terminal_image_id = int(id2)
+                    widget.image = pil3
+                    assert int(id2) in widget._retired_ids()
+                    widget.display = False
+                    await pilot.pause()
+                    hide_cmds = [_parse_tgp_cmd(s)[0] for batch, _ in batches for s in batch]
+                    assert hide_cmds == [{"a": "d", "d": "I", "i": id2, "q": "2"}]
+                    assert widget._retired_ids() == []
+
+                    # 3. Zero-width console render flushes retired IDs before early return.
+                    widget.display = True
+                    await pilot.pause()
+                    id3 = _parse_tgp_cmd(batches[-1][0][0])[0]["i"]
+                    batches.clear()
+                    widget.image = pil4
+                    renderable4 = widget.render()
+                    renderable4.set_size(0, 10)
+                    list(console.render(renderable4, console.options))
+                    zero_cmds = [_parse_tgp_cmd(s)[0] for batch, _ in batches for s in batch]
+                    assert zero_cmds == [{"a": "d", "d": "I", "i": id3, "q": "2"}]
+                    assert widget._retired_ids() == []
+
+                    # 4. Unmount flushes with immediate=True when sync mode is off (e.g. after App shutdown).
+                    widget.flush_retired()
+                    widget.image = pil1
+                    await pilot.pause()
+                    id4 = _parse_tgp_cmd(batches[-1][0][0])[0]["i"]
+                    batches.clear()
+                    widget._retired_ids().append(int(id4) + 77)
+                    set_tgp_sync_mode(False)
+
+                assert batches
+                unmount_cmds = [_parse_tgp_cmd(s)[0] for batch, imm in batches for s in batch if imm]
+                assert {"a": "d", "d": "I", "i": str(int(id4) + 77), "q": "2"} in unmount_cmds
+                assert drain_tgp_sequences() == ""
+
+        asyncio.run(_run())

@@ -527,6 +527,9 @@ class TestSessionManagerSQLiteOptimizations:
                 legacy_stem = Path(book).stem[:40]
                 assert display_session_title(legacy_stem, book) == "AI Chat"
                 assert display_session_title("Chapter 3 Notes", book) == "Chapter 3 Notes"
+                assert display_session_title("   ", book) == "New Chat"
+                spaced_book = "/path/to/" + ("A" * 39) + " B.pdf"
+                assert display_session_title("A" * 39, spaced_book) == "AI Chat"
             finally:
                 if mgr._db is not None:
                     mgr._db.close()

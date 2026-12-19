@@ -14,7 +14,8 @@ from unittest.mock import AsyncMock, patch
 import pymupdf
 import pytest
 from PIL import Image
-from textual.geometry import Region
+from textual.events import MouseMove, Resize
+from textual.geometry import Region, Size
 from textual.widgets import Checkbox, Footer, Header, Input, Label, ListView, TextArea
 
 from aura.ai_service import ContextScope
@@ -32,6 +33,7 @@ from aura.widgets.ai_sidebar import (
     CitationChip,
     PinChip,
     SessionItem,
+    SidebarDragHandle,
 )
 from aura.widgets.file_dialog import FileDialog, RecentFileItem
 from aura.widgets.modals import (
@@ -53,7 +55,7 @@ from aura.widgets.pdf_viewer import (
     ZoomMode,
 )
 from aura.widgets.search_dialog import SearchDialog, SearchResult
-from aura.widgets.toc_panel import TOCPanel
+from aura.widgets.toc_panel import ResizeHandle, TOCPanel
 
 
 def _create_sample_pdf(path: Path, pages: int = 4) -> Path:
@@ -2072,5 +2074,114 @@ class TestAuraAppIntegration:
                     assert actions.display is False
                     assert sbar.region.right <= sidebar.region.right
                     assert sbar.region.width <= sidebar.region.width
+
+        asyncio.run(_run())
+
+    def test_app_on_resize_refreshes_title_without_syncing_ai_context(
+        self, isolated_aura_env: Path
+    ):
+        pdf_path = _create_sample_pdf(isolated_aura_env / "Resize_Header_Only_Book.pdf", pages=4)
+        config = AppConfig(
+            ai=AIConfig(provider="openai", model="gpt-4o-mini", api_key="sk"),
+            embedding=EmbeddingConfig(dimension=3),
+            ui=UIConfig(default_layout="single"),
+        )
+
+        async def _run():
+            with patch(
+                "aura.rag.RAGService.get_index_status",
+                return_value=SimpleNamespace(exists=True, ready=True, stale=False, chunk_count=4),
+            ):
+                app = AuraApp(file_path=pdf_path, config=config)
+                async with app.run_test(size=(120, 30)) as pilot:
+                    if app._open_worker:
+                        await app._open_worker.wait()
+                    await app.workers.wait_for_complete()
+                    await pilot.pause()
+
+                    with (
+                        patch.object(app, "_update_sidebar_context") as spy_ctx,
+                        patch.object(app, "_update_ai_location") as spy_loc,
+                        patch.object(app, "_refresh_header_title", wraps=app._refresh_header_title) as spy_hdr,
+                    ):
+                        app.on_resize(Resize(Size(90, 30), Size(90, 30), Size(90, 30)))
+                        assert spy_hdr.call_count == 1
+                        assert spy_ctx.call_count == 0
+                        assert spy_loc.call_count == 0
+
+        asyncio.run(_run())
+
+    def test_toc_and_ai_sidebars_never_squeeze_viewer_to_zero_width(
+        self, isolated_aura_env: Path
+    ):
+        pdf_path = _create_sample_pdf(isolated_aura_env / "Squeeze_Guard_Book.pdf", pages=4)
+        config = AppConfig(
+            ai=AIConfig(provider="openai", model="gpt-4o-mini", api_key="sk"),
+            embedding=EmbeddingConfig(dimension=3),
+            ui=UIConfig(default_layout="single"),
+        )
+
+        async def _run():
+            with patch(
+                "aura.rag.RAGService.get_index_status",
+                return_value=SimpleNamespace(exists=True, ready=True, stale=False, chunk_count=4),
+            ):
+                app = AuraApp(file_path=pdf_path, config=config)
+                async with app.run_test(size=(100, 30)) as pilot:
+                    if app._open_worker:
+                        await app._open_worker.wait()
+                    await app.workers.wait_for_complete()
+                    await pilot.pause()
+
+                    toc = app.query_one(TOCPanel)
+                    viewer = app.query_one(PDFViewer)
+                    sidebar = app.query_one(AISidebar)
+
+                    # Drag AI sidebar wide while TOC is closed: up to 70% (70), viewer keeps 30.
+                    app.action_toggle_ai()
+                    await pilot.pause()
+                    sidebar.on_sidebar_drag_handle_resized(SidebarDragHandle.Resized(70))
+                    await pilot.pause()
+                    assert sidebar.region.width == 70
+                    assert viewer.region.width == 30
+
+                    # Opening TOC (30 cols) automatically clamps AI sidebar so viewer keeps >= 20 cols.
+                    app.action_toggle_toc()
+                    await pilot.pause()
+                    assert not toc.has_class("hidden")
+                    assert toc.region.width == 30
+                    assert sidebar.region.width == 50
+                    assert viewer.region.width >= 20
+
+                    # Further AI drag attempts cannot squeeze viewer below 20 cols.
+                    sidebar.on_sidebar_drag_handle_resized(SidebarDragHandle.Resized(68))
+                    await pilot.pause()
+                    assert viewer.region.width >= 20
+                    assert sidebar.region.width <= 50
+
+                    # Dragging TOC handle wider while AI is open respects the 20-col viewer floor.
+                    handle = toc.query_one(ResizeHandle)
+                    handle._dragging = True
+                    try:
+                        handle.on_mouse_move(
+                            MouseMove(
+                                widget=handle,
+                                x=0,
+                                y=5,
+                                delta_x=15,
+                                delta_y=0,
+                                button=1,
+                                shift=False,
+                                meta=False,
+                                ctrl=False,
+                                screen_x=48,
+                                screen_y=5,
+                            )
+                        )
+                    finally:
+                        handle._dragging = False
+                    await pilot.pause()
+                    assert viewer.region.width >= 20
+                    assert toc.region.width <= 30
 
         asyncio.run(_run())

@@ -1155,3 +1155,33 @@ class TestAuditAIOptimizations:
                 assert list(bar.query("#source-list")) == []
 
         asyncio.run(_run())
+
+    def test_l4_new_session_blocked_while_streaming(self):
+        new_requests: list[AISidebar.NewSessionRequested] = []
+
+        class _SpyApp(_SidebarTestApp):
+            def on_aisidebar_new_session_requested(
+                self, event: AISidebar.NewSessionRequested
+            ) -> None:
+                new_requests.append(event)
+
+        async def _run():
+            app = _SpyApp()
+            async with app.run_test(size=(120, 40)) as pilot:
+                sidebar = app.query_one(AISidebar)
+                sidebar.begin_ai_response("model")
+                assert sidebar._streaming is True
+
+                sidebar.action_new_session()
+                await pilot.click("#session-new-btn")
+                await pilot.pause()
+                assert new_requests == []
+
+                sidebar.end_ai_response()
+                await pilot.pause()
+                assert sidebar._streaming is False
+                sidebar.action_new_session()
+                await pilot.pause()
+                assert len(new_requests) == 1
+
+        asyncio.run(_run())

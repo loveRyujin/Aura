@@ -40,7 +40,7 @@ from aura.paths import normalize_path
 from aura.pdf_engine import PDFEngine
 from aura.rag import RAGService, RetrievedChunk
 from aura.recent_files import RecentFileManager
-from aura.session import ChatSession, SessionManager, SessionSummary
+from aura.session import ChatSession, SessionManager, SessionSummary, display_session_title
 from aura.storage import AuraDatabase
 from aura.widgets.ai_sidebar import AISidebar
 from aura.widgets.file_dialog import FileDialog
@@ -552,7 +552,7 @@ class AuraApp(App):
             return f"{_truncate_display_width(filename, max_name)}  {page_part}"
         return page_part
 
-    def _sync_viewer_header(self) -> None:
+    def _refresh_header_title(self) -> None:
         viewer = self.query_one(PDFViewer)
         if not viewer.engine:
             return
@@ -563,6 +563,12 @@ class AuraApp(App):
             viewer.engine.filename,
             f"{label}/{viewer.engine.page_count}",
         )
+
+    def _sync_viewer_header(self) -> None:
+        viewer = self.query_one(PDFViewer)
+        if not viewer.engine:
+            return
+        self._refresh_header_title()
         self._update_ai_location()
         self._update_bookmark_indicator()
         self._update_sidebar_context()
@@ -571,7 +577,10 @@ class AuraApp(App):
         if not self.is_running:
             return
         with suppress(NoMatches):
-            self._sync_viewer_header()
+            self._refresh_header_title()
+            sidebar = self.query_one(AISidebar)
+            if not sidebar.has_class("hidden"):
+                sidebar.clamp_to_available_width()
 
     def on_pdfviewer_page_changed(self, event: PDFViewer.PageChanged) -> None:
         viewer = self.query_one(PDFViewer)
@@ -1024,7 +1033,7 @@ class AuraApp(App):
             self.notify("No active session to rename.", severity="warning")
             return
         self.push_screen(
-            RenameSessionScreen(session.title),
+            RenameSessionScreen(display_session_title(session.title, session.book_path)),
             callback=self._on_session_renamed,
         )
 
@@ -1055,7 +1064,7 @@ class AuraApp(App):
             self.notify("No active session to delete.", severity="warning")
             return
         self.push_screen(
-            ConfirmDeleteScreen(session.title),
+            ConfirmDeleteScreen(display_session_title(session.title, session.book_path)),
             callback=self._on_session_deleted,
         )
 
@@ -1593,6 +1602,10 @@ class AuraApp(App):
         toc.toggle()
         if toc.has_class("hidden"):
             self.query_one("#pdf-scroll").focus()
+        else:
+            sidebar = self.query_one(AISidebar)
+            if not sidebar.has_class("hidden"):
+                sidebar.clamp_to_available_width()
 
     def action_toggle_ai(self) -> None:
         sidebar = self.query_one(AISidebar)
@@ -1600,6 +1613,7 @@ class AuraApp(App):
         if sidebar.has_class("hidden"):
             self.query_one("#pdf-scroll").focus()
         else:
+            sidebar.clamp_to_available_width()
             self._refresh_session_list()
             if (
                 not self._explicit_config

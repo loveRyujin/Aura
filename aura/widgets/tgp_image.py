@@ -7,6 +7,7 @@ payloads in a weakref-backed cache and flushing commands in a single write.
 
 from __future__ import annotations
 
+import contextlib
 import io
 import sys
 import threading
@@ -167,6 +168,8 @@ class FastTGPRenderable:
         height: int | str | None = None,
         *,
         drain_retired_ids: Callable[[], list[int]] | None = None,
+        peek_retired_ids: Callable[[], list[int]] | None = None,
+        ack_retired_ids: Callable[[list[int]], None] | None = None,
     ) -> None:
         self._source = image
         if isinstance(image, PILImage.Image):
@@ -181,6 +184,19 @@ class FastTGPRenderable:
         self._cached_segments_key: tuple[int, int, int] | None = None
         self._cached_segments: tuple[Segment, ...] = ()
         self._drain_retired_ids = drain_retired_ids
+        self._peek_retired_ids = peek_retired_ids
+        self._ack_retired_ids = ack_retired_ids
+
+    def _get_retired_ids(self) -> tuple[list[int], bool]:
+        if self._peek_retired_ids is not None:
+            return self._peek_retired_ids(), self._ack_retired_ids is not None
+        if self._drain_retired_ids is not None:
+            return self._drain_retired_ids(), False
+        return [], False
+
+    def _ack_retired(self, ids: list[int], needs_ack: bool) -> None:
+        if needs_ack and ids and self._ack_retired_ids is not None:
+            self._ack_retired_ids(ids)
 
     def set_size(self, width: int | str | None, height: int | str | None) -> None:
         """Update target layout size without discarding the uploaded GPU texture."""
@@ -211,6 +227,12 @@ class FastTGPRenderable:
             options.max_width, options.max_height, terminal_sizes
         )
         if cell_width <= 0 or cell_height <= 0:
+            retired, needs_ack = self._get_retired_ids()
+            if retired:
+                _write_tgp_sequences(
+                    [_format_tgp_command(a="d", d="I", i=old_id, q=2) for old_id in retired]
+                )
+                self._ack_retired(retired, needs_ack)
             return
         if cell_width > len(_DIACRITIC_CHARS) or cell_height > len(_DIACRITIC_CHARS):
             raise ValueError("Image to large to render")
@@ -254,10 +276,11 @@ class FastTGPRenderable:
                     q=2,
                 )
             )
-            if self._drain_retired_ids is not None:
-                for old_id in self._drain_retired_ids():
-                    commands.append(_format_tgp_command(a="d", d="I", i=old_id, q=2))
+            retired, needs_ack = self._get_retired_ids()
+            for old_id in retired:
+                commands.append(_format_tgp_command(a="d", d="I", i=old_id, q=2))
             _write_tgp_sequences(commands)
+            self._ack_retired(retired, needs_ack)
             self.terminal_image_id = image_id
             self._placed_size = (cell_width, cell_height)
         elif self._placed_size != (cell_width, cell_height):
@@ -293,11 +316,16 @@ def is_tgp_image_class(cls: type[Any]) -> bool:
     return issubclass(renderable_cls, (tgp_mod.Image, FastTGPRenderable))
 
 
-def _cleanup_widget_renderable(widget: Any, *, suppress: bool = True) -> None:
+def _cleanup_widget_renderable(
+    widget: Any, *, suppress: bool = True, immediate: bool = False
+) -> None:
     renderable = getattr(widget, "_renderable", None)
     if renderable is not None:
         try:
-            renderable.cleanup()
+            if isinstance(renderable, FastTGPRenderable):
+                renderable.cleanup(immediate=immediate)
+            else:
+                renderable.cleanup()
         except Exception:
             if not suppress:
                 raise
@@ -326,21 +354,38 @@ def make_optimized_image_class(
                     self._retired_image_ids = retired
                 return retired
 
-            def _drain_retired_ids(self) -> list[int]:
+            def _peek_retired_ids(self) -> list[int]:
                 retired = self._retired_ids()
                 if not retired:
                     return []
-                drained = list(dict.fromkeys(retired))
-                retired.clear()
+                return list(dict.fromkeys(retired))
+
+            def _ack_retired_ids(self, ids: list[int]) -> None:
+                if not ids:
+                    return
+                acked = set(ids)
+                retired = self._retired_ids()
+                if retired:
+                    retired[:] = [rid for rid in retired if rid not in acked]
+
+            def _drain_retired_ids(self) -> list[int]:
+                drained = self._peek_retired_ids()
+                if drained:
+                    self._ack_retired_ids(drained)
                 return drained
 
             def _flush_retired_ids(self, *, immediate: bool = False) -> None:
-                drained = self._drain_retired_ids()
-                if drained:
+                retired = self._peek_retired_ids()
+                if retired:
                     _write_tgp_sequences(
-                        [_format_tgp_command(a="d", d="I", i=old_id, q=2) for old_id in drained],
+                        [_format_tgp_command(a="d", d="I", i=old_id, q=2) for old_id in retired],
                         immediate=immediate,
                     )
+                    self._ack_retired_ids(retired)
+
+            def flush_retired(self, *, immediate: bool = False) -> None:
+                """Flush any pending retired TGP texture deletions."""
+                self._flush_retired_ids(immediate=immediate)
 
             def _retire_active_renderable(self) -> None:
                 if isinstance(self._renderable, FastTGPRenderable):
@@ -390,11 +435,14 @@ def make_optimized_image_class(
                             self._image,
                             styled_w,
                             styled_h,
-                            drain_retired_ids=self._drain_retired_ids,
+                            peek_retired_ids=self._peek_retired_ids,
+                            ack_retired_ids=self._ack_retired_ids,
                         )
                     else:
                         self._renderable = renderable_cls(self._image, styled_w, styled_h)
                 except OSError as e:
+                    with contextlib.suppress(Exception):
+                        self._flush_retired_ids()
                     if self.on_error is not None:
                         self._error_widget = self.on_error(e)
                         self.refresh(recompose=True)
@@ -402,9 +450,15 @@ def make_optimized_image_class(
                     raise
                 return self._renderable
 
+            def on_hide(self) -> None:
+                with contextlib.suppress(Exception):
+                    self._flush_retired_ids()
+
             def on_unmount(self) -> None:
-                _cleanup_widget_renderable(self)
-                self._flush_retired_ids()
+                immediate = not is_tgp_sync_mode()
+                _cleanup_widget_renderable(self, immediate=immediate)
+                with contextlib.suppress(Exception):
+                    self._flush_retired_ids(immediate=immediate)
 
         _FastTGPImage.__name__ = f"FastTGP{base_cls.__name__}"
         return cast("type[_BaseImageWidget]", _FastTGPImage)

@@ -13,6 +13,7 @@ from textual.widgets.tree import TreeNode
 from aura.pdf_engine import TOCEntry
 
 _MIN_PANEL_WIDTH = 15
+_MIN_VIEWER_WIDTH = 20
 
 
 class ResizeHandle(Widget):
@@ -51,10 +52,38 @@ class ResizeHandle(Widget):
             event.stop()
 
     def on_mouse_move(self, event: events.MouseMove) -> None:
-        if self._dragging and self.parent and self.screen:
-            max_width = self.screen.size.width // 2
-            new_width = max(_MIN_PANEL_WIDTH, min(event.screen_x + 1, max_width))
-            self.parent.styles.width = new_width
+        if self._dragging and isinstance(self.parent, Widget) and self.screen:
+            toc = self.parent
+            container = toc.parent
+            container_width = (
+                container.size.width
+                if isinstance(container, Widget) and container.size.width > 0
+                else self.screen.size.width
+            )
+            other_width = 0
+            if isinstance(container, Widget):
+                for child in container.children:
+                    if (
+                        child is toc
+                        or child.has_class("hidden")
+                        or not child.display
+                        or type(child).__name__ == "PDFViewer"
+                    ):
+                        continue
+                    sw = child.styles.width
+                    if sw is not None and sw.is_fraction:
+                        continue
+                    w = child.outer_size.width
+                    if w <= 0 and sw is not None and sw.is_cells:
+                        w = int(round(sw.value))
+                    other_width += max(0, w)
+            max_width = min(
+                container_width // 2,
+                max(1, container_width - other_width - _MIN_VIEWER_WIDTH),
+            )
+            requested = event.screen_x - toc.region.x + 1
+            new_width = min(max_width, max(_MIN_PANEL_WIDTH, requested))
+            toc.styles.width = new_width
             event.stop()
 
 

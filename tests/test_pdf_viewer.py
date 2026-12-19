@@ -1811,3 +1811,298 @@ class TestAuditOptimizationGuardrails:
         assert highlight_markdown(doc, "absent-term") is doc
         # Invalid regex safely returns original markdown.
         assert highlight_markdown(doc, "[unclosed", regex=True) == doc
+
+
+class TestReviewP1ViewerFixes:
+    def test_h1_compressed_spread_and_single_prefetch_match_render_params(
+        self, tmp_path: Path
+    ) -> None:
+        pages = [f"Compressed prefetch page {i}" for i in range(8)]
+        pdf_file = _create_pdf(tmp_path / "h1_prefetch.pdf", pages)
+        encoded_sizes: list[tuple[int, int]] = []
+        real_encode = tgp_image_mod.encode_pil_png_base64
+
+        def _spy_encode(img: PILImage.Image) -> str:
+            encoded_sizes.append(img.size)
+            return real_encode(img)
+
+        async def _run() -> None:
+            app = _ViewerApp()
+            async with app.run_test(size=(95, 45)) as pilot:
+                viewer = app.query_one(PDFViewer)
+                viewer.configure_defaults(UIConfig(default_layout="spread", spread_min_width=110))
+                engine = PDFEngine(pdf_file)
+                try:
+                    with (
+                        patch.object(engine, "_render_with_pdf2image", return_value=None),
+                        patch.object(PDFViewer, "_cell_aspect_ratio", return_value=2.0),
+                        patch("aura.widgets.pdf_viewer.TIImage.is_fast_tgp", True, create=True),
+                        patch(
+                            "aura.widgets.pdf_viewer.encode_pil_png_base64",
+                            side_effect=_spy_encode,
+                        ),
+                    ):
+                        viewer.load_pdf(engine)
+                        await app.workers.wait_for_complete()
+                        viewer.view_mode = ViewMode.IMAGE
+                        viewer.go_to_page(1)
+                        for _ in range(10):
+                            await pilot.pause(0.08)
+                            await app.workers.wait_for_complete()
+
+                        assert viewer.effective_layout == PageLayout.SPREAD
+                        assert viewer.get_visible_pages() == (1, 2)
+                        rw2, ta2 = viewer._image_render_params((3, 4))
+                        assert ta2 is not None
+                        assert engine.is_spread_image_cached(3, 4, rw2, target_aspect=ta2)
+                        # Cover page 0 is unpaired and warmed as a single page.
+                        rw0, ta0 = viewer._image_render_params((0,))
+                        assert engine.is_image_cached(0, rw0, target_aspect=ta0)
+                        # Final composited compressed spread (not just active display) was PNG pre-encoded.
+                        next_spread_img = engine.render_spread_image(
+                            3, 4, rw2, target_aspect=ta2
+                        )
+                        assert next_spread_img.size in encoded_sizes
+
+                        # Compressed 1P fallback prefetches compressed single-page cache entries.
+                        viewer.styles.width = 50
+                        await pilot.pause(0.1)
+                        await app.workers.wait_for_complete()
+                        for _ in range(10):
+                            await pilot.pause(0.08)
+                            await app.workers.wait_for_complete()
+
+                        assert viewer.effective_layout == PageLayout.SINGLE
+                        assert viewer.get_visible_pages() == (1,)
+                        rw_single, ta_single = viewer._image_render_params((2,))
+                        assert ta_single is not None
+                        assert engine.is_image_cached(2, rw_single, target_aspect=ta_single)
+                finally:
+                    engine.close()
+
+        asyncio.run(_run())
+
+    def test_h2_inflight_image_render_coalesces_concurrent_resizes(self, tmp_path: Path) -> None:
+        pages = [f"Coalesce page {i}" for i in range(4)]
+        pdf_file = _create_pdf(tmp_path / "h2_coalesce.pdf", pages)
+
+        async def _run() -> None:
+            app = _ViewerApp()
+            async with app.run_test(size=(100, 30)) as pilot:
+                viewer = app.query_one(PDFViewer)
+                engine = PDFEngine(pdf_file)
+                try:
+                    with patch.object(engine, "_render_with_pdf2image", return_value=None):
+                        viewer.load_pdf(engine)
+                        await app.workers.wait_for_complete()
+                        viewer.view_mode = ViewMode.IMAGE
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+
+                        first_started = asyncio.Event()
+                        release_first = asyncio.Event()
+                        thread_calls = 0
+                        real_to_thread = asyncio.to_thread
+
+                        async def _gated_to_thread(fn, *args, **kwargs):
+                            nonlocal thread_calls
+                            thread_calls += 1
+                            if thread_calls == 1:
+                                first_started.set()
+                                await release_first.wait()
+                            return await real_to_thread(fn, *args, **kwargs)
+
+                        worker_groups: list[str] = []
+                        orig_run_worker = app.run_worker
+
+                        def _spy_run_worker(*args, **kwargs):
+                            if kwargs.get("group") == "pdf-image":
+                                worker_groups.append("pdf-image")
+                            return orig_run_worker(*args, **kwargs)
+
+                        with (
+                            patch(
+                                "aura.widgets.pdf_viewer.asyncio.to_thread",
+                                side_effect=_gated_to_thread,
+                            ),
+                            patch.object(app, "run_worker", side_effect=_spy_run_worker),
+                        ):
+                            viewer._schedule_image_render()
+                            await asyncio.wait_for(first_started.wait(), timeout=5.0)
+                            assert viewer._image_render_in_flight is True
+                            assert len(worker_groups) == 1
+
+                            # Rapid drag updates while first render thread is in flight coalesce into pending.
+                            for _ in range(5):
+                                viewer._schedule_image_render()
+                            assert len(worker_groups) == 1
+                            assert viewer._image_render_pending is True
+
+                            # Move to page 2 before releasing so the follow-up render draws the latest page.
+                            viewer.current_page = 2
+                            release_first.set()
+                            await app.workers.wait_for_complete()
+                            await pilot.pause()
+                            await app.workers.wait_for_complete()
+                            await pilot.pause()
+
+                            assert len(worker_groups) == 2
+                            assert viewer._image_render_in_flight is False
+                            assert viewer._image_render_pending is False
+                            assert viewer._last_rendered_pages == (2,)
+                finally:
+                    engine.close()
+
+        asyncio.run(_run())
+
+    def test_l6_cell_aspect_ratio_cached_between_resizes(self, tmp_path: Path) -> None:
+        pages = [f"Cache AR page {i}" for i in range(4)]
+        pdf_file = _create_pdf(tmp_path / "l6_ar_cache.pdf", pages)
+
+        async def _run() -> None:
+            app = _ViewerApp()
+            async with app.run_test(size=(100, 30)):
+                viewer = app.query_one(PDFViewer)
+                engine = PDFEngine(pdf_file)
+                try:
+                    viewer.load_pdf(engine)
+                    await app.workers.wait_for_complete()
+                    viewer.view_mode = ViewMode.IMAGE
+                    await app.workers.wait_for_complete()
+
+                    viewer._cached_cell_ar = None
+                    with patch.object(
+                        PDFViewer, "_cell_aspect_ratio", return_value=2.125
+                    ) as spy_ar:
+                        for _ in range(8):
+                            assert viewer._get_cell_aspect_ratio() == 2.125
+                            _ = viewer.effective_layout
+                            _ = viewer._compressed_image_target_aspect(100, 28)
+                        assert spy_ar.call_count == 1
+
+                        viewer.on_resize(Resize(Size(90, 30), Size(90, 30), Size(90, 30)))
+                        assert viewer._get_cell_aspect_ratio() == 2.125
+                        assert spy_ar.call_count == 2
+                finally:
+                    engine.close()
+
+        asyncio.run(_run())
+
+    def test_h3_and_m2_mixed_aspect_spread_alignment_and_stable_layout(
+        self, tmp_path: Path
+    ) -> None:
+        pdf_file = tmp_path / "mixed_aspect.pdf"
+        doc = pymupdf.open()
+        sizes = [
+            (595, 842),  # 0: cover portrait
+            (595, 842),  # 1: portrait paired with landscape
+            (842, 595),  # 2: landscape
+            (842, 595),  # 3: landscape paired with portrait
+            (595, 842),  # 4: portrait
+            (595, 842),  # 5: trailing portrait
+        ]
+        for idx, (w, h) in enumerate(sizes):
+            page = doc.new_page(width=w, height=h)
+            page.insert_text((50, 50), f"Mixed page {idx}")
+        doc.save(str(pdf_file))
+        doc.close()
+
+        async def _run() -> None:
+            app = _ViewerApp()
+            async with app.run_test(size=(112, 35)) as pilot:
+                viewer = app.query_one(PDFViewer)
+                viewer.configure_defaults(UIConfig(default_layout="spread", spread_min_width=110))
+                engine = PDFEngine(pdf_file)
+                try:
+                    with (
+                        patch.object(engine, "_render_with_pdf2image", return_value=None),
+                        patch.object(PDFViewer, "_cell_aspect_ratio", return_value=2.0),
+                    ):
+                        viewer.load_pdf(engine)
+                        await app.workers.wait_for_complete()
+                        viewer.view_mode = ViewMode.IMAGE
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+
+                        # M2: Threshold stays stable regardless of current page's aspect ratio.
+                        cover_min_w = viewer.effective_spread_min_width
+                        assert viewer.effective_layout == PageLayout.SPREAD
+
+                        viewer.go_to_page(1)
+                        await pilot.pause(0.08)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert viewer.get_visible_pages() == (1, 2)
+                        assert viewer.effective_spread_min_width == cover_min_w
+                        assert viewer.effective_layout == PageLayout.SPREAD
+
+                        # H3 (wide box): avail_cols=111, rows=34 -> box_ar=1.632 exceeds composed spread nat_ar (~1.425).
+                        # Viewer must NOT request compression (must not fall for ar_l + ar_r = 2.12).
+                        scroll = viewer.query_one("#pdf-scroll")
+                        img_widget = viewer.query_one("#pdf-image")
+                        assert viewer._compressed_image_target_aspect(
+                            scroll.size.width, scroll.size.height
+                        ) is None
+                        nat_ar = engine.get_spread_aspect_ratio(1, 2, 1600)
+                        assert abs((img_widget.image.width / img_widget.image.height) - nat_ar) < 0.02
+
+                        viewer.go_to_page(3)
+                        await pilot.pause(0.08)
+                        await app.workers.wait_for_complete()
+                        assert viewer.effective_spread_min_width == cover_min_w
+                        assert viewer.effective_layout == PageLayout.SPREAD
+
+                        # H3 (compressed narrow box): shrink width to 75 so box_ar (~1.09) < composed nat_ar (~1.425)
+                        # while remaining >= effective_spread_min_width (65).
+                        viewer.go_to_page(1)
+                        viewer.styles.width = 75
+                        await pilot.pause(0.2)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        avail = viewer._stable_image_cols(scroll.size.width, scroll)
+                        expected_ar = round(avail / (scroll.size.height * 2.0), 4)
+                        assert avail == 74
+                        assert img_widget.region.width == avail
+                        assert img_widget.region.height == scroll.size.height
+                        assert abs((img_widget.image.width / img_widget.image.height) - expected_ar) < 0.02
+                finally:
+                    engine.close()
+
+        asyncio.run(_run())
+
+    def test_m6_oversized_viewport_clamps_cols_in_target_aspect_and_styles(
+        self, tmp_path: Path
+    ) -> None:
+        pages = [f"Giant page {i}" for i in range(4)]
+        pdf_file = _create_pdf(tmp_path / "m6_oversized.pdf", pages)
+
+        async def _run() -> None:
+            app = _ViewerApp()
+            async with app.run_test(size=(140, 45)):
+                viewer = app.query_one(PDFViewer)
+                viewer.configure_defaults(UIConfig(default_layout="spread", spread_min_width=110))
+                engine = PDFEngine(pdf_file)
+                try:
+                    with (
+                        patch.object(engine, "_render_with_pdf2image", return_value=None),
+                        patch.object(PDFViewer, "_cell_aspect_ratio", return_value=2.0),
+                    ):
+                        viewer.load_pdf(engine)
+                        await app.workers.wait_for_complete()
+                        viewer.view_mode = ViewMode.IMAGE
+                        viewer.go_to_page(1)
+                        await app.workers.wait_for_complete()
+
+                        # Oversized 340x150 exceeds _MAX_TGP_CELLS (290) on both axes;
+                        # target aspect and widget box must both clamp to 290x150 cleanly.
+                        target_ar = viewer._compressed_image_target_aspect(340, 150, visible=(1, 2))
+                        assert target_ar == round(290 / (150 * 2.0), 4)
+
+                        viewer._apply_image_zoom_styles(340, 150, 1200, 1241)
+                        img_widget = viewer.query_one("#pdf-image")
+                        assert int(img_widget.styles.width.value) == 290
+                        assert int(img_widget.styles.height.value) == 150
+                finally:
+                    engine.close()
+
+        asyncio.run(_run())

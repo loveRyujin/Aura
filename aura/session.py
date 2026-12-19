@@ -64,11 +64,13 @@ class ChatSession:
 def display_session_title(title: str, book_path: str = "") -> str:
     """Return a clean session title without falling back to the book filename."""
     clean = title.strip()
+    if not clean:
+        return "New Chat"
     if book_path:
-        legacy_stem = Path(_normalize_path(book_path)).stem[:40]
+        legacy_stem = Path(_normalize_path(book_path)).stem[:40].strip()
         if clean == legacy_stem:
             return "AI Chat"
-    return title or "New Chat"
+    return clean
 
 
 def _book_hash(book_path: str) -> str:

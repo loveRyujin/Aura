@@ -151,9 +151,55 @@ class PDFEngine:
         with self._cache_lock:
             return page_num in self._cache
 
-    def is_image_cached(self, page_num: int, width: int) -> bool:
+    def is_image_cached(
+        self,
+        page_num: int,
+        width: int,
+        *,
+        target_aspect: float | None = None,
+    ) -> bool:
+        aspect_key = (
+            round(target_aspect, 4)
+            if (target_aspect is not None and target_aspect > 0)
+            else None
+        )
         with self._cache_lock:
-            return (page_num, width) in self._image_cache
+            if aspect_key is None:
+                return (page_num, width) in self._image_cache
+            if (page_num, width, aspect_key) in self._image_cache:
+                return True
+            nat_ar = self._aspect_cache.get(page_num)
+            if nat_ar is not None and aspect_key >= nat_ar:
+                return (page_num, width) in self._image_cache
+            return False
+
+    @staticmethod
+    def _spread_natural_metrics(
+        half_width: int, gutter_px: int, ar_l: float, ar_r: float
+    ) -> tuple[int, int, int, float]:
+        """Return (h_l, h_r, canvas_h, nat_ar) for a two-page spread."""
+        h_l = max(1, math.ceil(half_width / ar_l))
+        h_r = max(1, math.ceil(half_width / ar_r))
+        canvas_h = max(h_l, h_r)
+        nat_w = half_width + gutter_px + half_width
+        nat_ar = nat_w / canvas_h if canvas_h > 0 else 0.0
+        return h_l, h_r, canvas_h, nat_ar
+
+    def get_spread_aspect_ratio(
+        self,
+        left_page: int,
+        right_page: int,
+        total_width: int = 1600,
+        gutter_px: int = 12,
+    ) -> float:
+        """Return exact natural width/height aspect ratio of composed spread canvas."""
+        half_width = max(200, (total_width - gutter_px) // 2)
+        ar_l = self.get_page_aspect_ratio(left_page)
+        ar_r = self.get_page_aspect_ratio(right_page)
+        _, _, canvas_h, nat_ar = self._spread_natural_metrics(
+            half_width, gutter_px, ar_l, ar_r
+        )
+        return nat_ar if canvas_h > 0 else 2.0 * min(ar_l, ar_r)
 
     def is_spread_image_cached(
         self,
@@ -161,10 +207,36 @@ class PDFEngine:
         right_page: int,
         total_width: int,
         gutter_px: int = 12,
+        *,
+        target_aspect: float | None = None,
     ) -> bool:
+        aspect_key = (
+            round(target_aspect, 4)
+            if (target_aspect is not None and target_aspect > 0)
+            else None
+        )
         half_width = max(200, (total_width - gutter_px) // 2)
+        base_key = (left_page, right_page, total_width, gutter_px)
         with self._cache_lock:
-            if (left_page, right_page, total_width, gutter_px) in self._spread_cache:
+            if aspect_key is not None:
+                if (
+                    left_page,
+                    right_page,
+                    total_width,
+                    gutter_px,
+                    aspect_key,
+                ) in self._spread_cache:
+                    return True
+                ar_l = self._aspect_cache.get(left_page)
+                ar_r = self._aspect_cache.get(right_page)
+                if ar_l is None or ar_r is None:
+                    return False
+                _, _, canvas_h, nat_ar = self._spread_natural_metrics(
+                    half_width, gutter_px, ar_l, ar_r
+                )
+                if canvas_h > 0 and aspect_key < nat_ar:
+                    return False
+            if base_key in self._spread_cache:
                 return True
             return (left_page, half_width) in self._image_cache and (
                 right_page,
@@ -354,27 +426,32 @@ class PDFEngine:
         target_aspect: float | None = None,
     ) -> Any:
         """Rasterize a page to a PIL image (pdf2image first, PyMuPDF fallback)."""
-        aspect_key = (
+        raw_aspect_key = (
             round(target_aspect, 4)
             if (target_aspect is not None and target_aspect > 0)
             else None
         )
+        base_key = (page_num, width)
         cache_key: tuple[int, int] | tuple[int, int, float] = (
-            (page_num, width) if aspect_key is None else (page_num, width, aspect_key)
+            base_key if raw_aspect_key is None else (page_num, width, raw_aspect_key)
         )
         with self._cache_lock:
             if self._closed:
                 raise ValueError("document closed")
+            if raw_aspect_key is not None:
+                nat_ar_cached = self._aspect_cache.get(page_num)
+                if nat_ar_cached is not None and raw_aspect_key >= nat_ar_cached:
+                    cache_key = base_key
             if cache_key in self._image_cache:
                 self._image_cache.move_to_end(cache_key)
                 return self._image_cache[cache_key]
 
         image: Any = None
-        if aspect_key is not None:
+        if raw_aspect_key is not None and cache_key != base_key:
             nat_ar = self.get_page_aspect_ratio(page_num)
-            if aspect_key < nat_ar:
+            if raw_aspect_key < nat_ar:
                 target_h = max(1, math.ceil(width / nat_ar))
-                target_w = max(2, round(target_h * aspect_key))
+                target_w = max(2, round(target_h * raw_aspect_key))
                 with self._doc_lock:
                     self._ensure_open()
                     with self._cache_lock:
@@ -384,6 +461,15 @@ class PDFEngine:
                             return cached
                     pix = self._render_page_pixmap_sized(page_num, target_w, target_h)
                 image = PILImage.frombytes("RGB", (pix.width, pix.height), pix.samples_mv)
+            else:
+                cache_key = base_key
+                with self._cache_lock:
+                    if self._closed:
+                        raise ValueError("document closed")
+                    cached = self._image_cache.get(cache_key)
+                    if cached is not None:
+                        self._image_cache.move_to_end(cache_key)
+                        return cached
 
         if image is None:
             image = (
@@ -428,7 +514,7 @@ class PDFEngine:
         target_aspect: float | None = None,
     ) -> Any:
         """Compose two adjacent pages side by side with a book spine gutter."""
-        aspect_key = (
+        raw_aspect_key = (
             round(target_aspect, 4)
             if (target_aspect is not None and target_aspect > 0)
             else None
@@ -436,37 +522,46 @@ class PDFEngine:
         base_key = (left_page, right_page, total_width, gutter_px)
         spread_key: tuple[int, int, int, int] | tuple[int, int, int, int, float] = (
             base_key
-            if aspect_key is None
-            else (left_page, right_page, total_width, gutter_px, aspect_key)
+            if raw_aspect_key is None
+            else (left_page, right_page, total_width, gutter_px, raw_aspect_key)
         )
-        base_canvas: Any = None
+        half_width = max(200, (total_width - gutter_px) // 2)
         with self._cache_lock:
             if self._closed:
                 raise ValueError("document closed")
+            if raw_aspect_key is not None:
+                ar_l_cached = self._aspect_cache.get(left_page)
+                ar_r_cached = self._aspect_cache.get(right_page)
+                if ar_l_cached is not None and ar_r_cached is not None:
+                    _, _, c_h, n_ar = self._spread_natural_metrics(
+                        half_width, gutter_px, ar_l_cached, ar_r_cached
+                    )
+                    if c_h <= 0 or raw_aspect_key >= n_ar:
+                        spread_key = base_key
             cached = self._spread_cache.get(spread_key)
             if cached is not None:
                 self._spread_cache.move_to_end(spread_key)
                 return cached
-            if aspect_key is not None:
-                base_canvas = self._spread_cache.get(base_key)
 
         canvas: Any = None
-        if aspect_key is not None:
-            half_width = max(200, (total_width - gutter_px) // 2)
+        if raw_aspect_key is not None and spread_key != base_key:
             ar_l = self.get_page_aspect_ratio(left_page)
             ar_r = self.get_page_aspect_ratio(right_page)
-            h_l = max(1, math.ceil(half_width / ar_l))
-            h_r = max(1, math.ceil(half_width / ar_r))
-            canvas_h = max(h_l, h_r)
-            nat_w = half_width + gutter_px + half_width
-            nat_ar = nat_w / canvas_h if canvas_h > 0 else aspect_key
-            if canvas_h > 0 and aspect_key < nat_ar:
-                target_canvas_w = max(2 + gutter_px, round(canvas_h * aspect_key))
+            h_l, h_r, canvas_h, nat_ar = self._spread_natural_metrics(
+                half_width, gutter_px, ar_l, ar_r
+            )
+            if canvas_h > 0 and raw_aspect_key < nat_ar:
+                target_canvas_w = max(2 + gutter_px, round(canvas_h * raw_aspect_key))
                 pages_w = max(2, target_canvas_w - gutter_px)
                 left_w = max(1, pages_w // 2)
                 right_w = max(1, pages_w - left_w)
                 with self._doc_lock:
                     self._ensure_open()
+                    with self._cache_lock:
+                        cached = self._spread_cache.get(spread_key)
+                        if cached is not None:
+                            self._spread_cache.move_to_end(spread_key)
+                            return cached
                     pix_l = self._render_page_pixmap_sized(left_page, left_w, h_l)
                     pix_r = self._render_page_pixmap_sized(right_page, right_w, h_r)
                 left_img = PILImage.frombytes("RGB", (pix_l.width, pix_l.height), pix_l.samples_mv)
@@ -474,14 +569,20 @@ class PDFEngine:
                     "RGB", (pix_r.width, pix_r.height), pix_r.samples_mv
                 )
                 canvas = self._compose_spread_canvas(left_img, right_img, gutter_px)
+            else:
+                spread_key = base_key
+                with self._cache_lock:
+                    if self._closed:
+                        raise ValueError("document closed")
+                    cached = self._spread_cache.get(spread_key)
+                    if cached is not None:
+                        self._spread_cache.move_to_end(spread_key)
+                        return cached
 
         if canvas is None:
-            if base_canvas is None:
-                half_width = max(200, (total_width - gutter_px) // 2)
-                left_img = self.render_page_image(left_page, half_width)
-                right_img = self.render_page_image(right_page, half_width)
-                base_canvas = self._compose_spread_canvas(left_img, right_img, gutter_px)
-            canvas = base_canvas
+            left_img = self.render_page_image(left_page, half_width)
+            right_img = self.render_page_image(right_page, half_width)
+            canvas = self._compose_spread_canvas(left_img, right_img, gutter_px)
 
         with self._cache_lock:
             if not self._closed and self._max_spread_cache > 0:
