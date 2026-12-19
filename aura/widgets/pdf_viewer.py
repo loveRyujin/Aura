@@ -1477,6 +1477,12 @@ class PDFViewer(Widget):
                 old_heights[p] = 24
 
         effective_old_y = scroll.scroll_y if old_scroll_y is None else old_scroll_y
+        cur_in_loaded = self.current_page in self._loaded_pages
+        old_cur_top = (
+            sum(2 + old_heights[p] for p in ordered if p < self.current_page)
+            if cur_in_loaded
+            else 0
+        )
         map_page = ordered[0]
         old_map_top = 0
         acc_top = 0
@@ -1507,6 +1513,15 @@ class PDFViewer(Widget):
         total_new_h = sum(
             2 + self._page_cell_sizes[p][1] for p in ordered if p in self._page_cell_sizes
         )
+        new_cur_top = (
+            sum(
+                2 + self._page_cell_sizes[p][1]
+                for p in ordered
+                if p < self.current_page and p in self._page_cell_sizes
+            )
+            if cur_in_loaded
+            else 0
+        )
         new_map_top = sum(
             2 + self._page_cell_sizes[p][1]
             for p in ordered
@@ -1515,6 +1530,8 @@ class PDFViewer(Widget):
         new_map_img_h = max(1, self._page_cell_sizes.get(map_page, (0, 24))[1])
         if effective_old_y <= 0:
             raw_target_y = 0.0
+        elif cur_in_loaded and effective_old_y < old_cur_top:
+            raw_target_y = max(0.0, new_cur_top - (old_cur_top - effective_old_y))
         elif old_offset_in_block <= 2.0:
             raw_target_y = new_map_top + old_offset_in_block
         else:

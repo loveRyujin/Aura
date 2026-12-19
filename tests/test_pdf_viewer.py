@@ -3042,10 +3042,19 @@ class TestImageContinuousScroll:
                         sep1_row_before = sep1.region.y
                         assert sep1_row_before >= 4
 
-                        # Zooming in at the page 0/1 boundary must keep #sep-1 anchored without snapping to top
+                        # Zooming in (even heavily from FIT-P -> FIT-W -> 140%) at the page 0/1 boundary
+                        # preserves #sep-1's exact screen row and never regresses current_page on _check_scroll!
                         viewer.zoom_in()
                         await _wait_for_zoom_flush(pilot, viewer)
-                        assert abs(sep1.region.y - sep1_row_before) <= 1
+                        assert sep1.region.y == sep1_row_before
+                        viewer._check_scroll()
+                        assert viewer.current_page == 1
+
+                        for _ in range(7):
+                            viewer.zoom_in()
+                        await _wait_for_zoom_flush(pilot, viewer)
+                        assert sep1.region.y == sep1_row_before
+                        viewer._check_scroll()
                         assert viewer.current_page == 1
                 finally:
                     engine.close()
