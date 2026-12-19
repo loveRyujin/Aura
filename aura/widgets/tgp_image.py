@@ -24,15 +24,17 @@ from rich.measure import Measurement
 from rich.segment import Segment
 from rich.style import Style
 from textual_image._geometry import ImageSize
-from textual_image._pixeldata import PixelData, PixelMeta
+from textual_image._pixeldata import PixelData, PixelMeta, ensure_image
 from textual_image._terminal import (
     TerminalError,
     get_cell_size,
     prepare_terminal_sequence,
 )
 from textual_image._utils import StrOrBytesPath
+from textual_image.widget._base import Image as _RuntimeBaseImageWidget
 
 if TYPE_CHECKING:
+    from textual.app import ComposeResult
     from textual_image.widget._base import Image as _BaseImageWidget
 
 _TGP_MESSAGE_START = "\x1b_G"
@@ -316,6 +318,21 @@ def is_tgp_image_class(cls: type[Any]) -> bool:
     return issubclass(renderable_cls, (tgp_mod.Image, FastTGPRenderable))
 
 
+def is_sixel_image_class(cls: type[Any]) -> bool:
+    """Return True when *cls* uses Sixel widget rendering."""
+    from textual_image.widget.sixel import Image as SixelWidget
+
+    return isinstance(cls, type) and issubclass(cls, SixelWidget)
+
+
+def _is_same_image_source(a: Any, b: Any) -> bool:
+    if a is b:
+        return True
+    if isinstance(a, PILImage.Image) or isinstance(b, PILImage.Image):
+        return False
+    return bool(a == b)
+
+
 def _cleanup_widget_renderable(
     widget: Any, *, suppress: bool = True, immediate: bool = False
 ) -> None:
@@ -462,6 +479,196 @@ def make_optimized_image_class(
 
         _FastTGPImage.__name__ = f"FastTGP{base_cls.__name__}"
         return cast("type[_BaseImageWidget]", _FastTGPImage)
+
+    if is_sixel_image_class(base_cls):
+        from textual.dom import NoScreen
+        from textual.geometry import Region
+        from textual.strip import Strip
+        from textual_image._sixel import _background_matters
+        from textual_image.widget.sixel import _CachedSixels, _ImageSixelImpl
+
+        base_image_fset = cast(property, _RuntimeBaseImageWidget.image).fset
+        base_image_fget = cast(property, _RuntimeBaseImageWidget.image).fget
+
+        class _OptimizedSixelImpl(_ImageSixelImpl):
+            DEFAULT_CSS = """
+            _OptimizedSixelImpl {
+                width: 100%;
+                height: 100%;
+            }
+            """
+
+            def __init__(self, image: Any = None, sixel_options: Any = None) -> None:
+                super().__init__(image=image, sixel_options=sixel_options)
+                self._cached_scaled: tuple[Any, int, int, PILImage.Image] | None = None
+
+            def set_image(self, image: Any) -> None:
+                if _is_same_image_source(image, self.image):
+                    return
+                self.image = image
+                self._cached_sixels = None
+                self._cached_scaled = None
+
+            def clear_caches(self) -> None:
+                self._cached_sixels = None
+                self._cached_scaled = None
+
+            def render_lines(self, crop: Region) -> list[Strip]:
+                if crop.width <= 0 or crop.height <= 0:
+                    return []
+                try:
+                    if not self.image or not self.screen.is_active:
+                        return []
+                    visible_region = self.screen.find_widget(self).visible_region
+                except (NoScreen, Exception):
+                    return []
+                if visible_region.width <= 0 or visible_region.height <= 0:
+                    return []
+
+                terminal_sizes = get_cell_size()
+                background = self._get_background_rgba()
+                clear_style = self._get_clear_style()
+                clear_segment = Segment(" " * crop.width, style=clear_style)
+
+                cached = self._cached_sixels
+                if (
+                    cached is not None
+                    and _is_same_image_source(self.image, cached.image)
+                    and crop == cached.content_crop
+                    and self.content_size == cached.content_size
+                    and terminal_sizes == cached.terminal_sizes
+                    and self._sixel_options == cached.sixel_options
+                    and (not cached.background_matters or background == cached.background)
+                ):
+                    sixel_data = cached.sixel_data
+                else:
+                    parent = self.parent
+                    if not isinstance(parent, _RuntimeBaseImageWidget):
+                        return []
+                    styled_w, styled_h = parent._get_styled_size()
+                    src_w = getattr(parent, "_image_width", 0)
+                    src_h = getattr(parent, "_image_height", 0)
+                    if src_w <= 0 or src_h <= 0:
+                        try:
+                            meta = PixelMeta(self.image)
+                        except OSError as e:
+                            self.post_message(self.Failed(e))
+                            return []
+                        src_w, src_h = meta.width, meta.height
+
+                    pixel_w, pixel_h = ImageSize(
+                        src_w, src_h, width=styled_w, height=styled_h
+                    ).get_pixel_size(
+                        self.content_size.width, self.content_size.height, terminal_sizes
+                    )
+                    if pixel_w <= 0 or pixel_h <= 0:
+                        return [
+                            Strip([clear_segment], cell_length=crop.width)
+                            for _ in range(crop.height)
+                        ]
+
+                    scaled_entry = self._cached_scaled
+                    if (
+                        scaled_entry is not None
+                        and _is_same_image_source(self.image, scaled_entry[0])
+                        and scaled_entry[1] == pixel_w
+                        and scaled_entry[2] == pixel_h
+                    ):
+                        scaled_pil = scaled_entry[3]
+                    else:
+                        try:
+                            with ensure_image(self.image) as opened:
+                                scaled_pil = opened.resize((max(1, pixel_w), max(1, pixel_h)))
+                        except OSError as e:
+                            self.post_message(self.Failed(e))
+                            return []
+                        self._cached_scaled = (self.image, pixel_w, pixel_h, scaled_pil)
+
+                    max_vis_px_w = max(1, visible_region.width * terminal_sizes.width)
+                    max_vis_px_h = max(1, visible_region.height * terminal_sizes.height)
+                    left = max(0, min(scaled_pil.width, crop.x * terminal_sizes.width))
+                    top = max(0, min(scaled_pil.height, crop.y * terminal_sizes.height))
+                    right = max(
+                        left,
+                        min(
+                            scaled_pil.width,
+                            left + min(crop.width * terminal_sizes.width, max_vis_px_w),
+                        ),
+                    )
+                    bottom = max(
+                        top,
+                        min(
+                            scaled_pil.height,
+                            top + min(crop.height * terminal_sizes.height, max_vis_px_h),
+                        ),
+                    )
+                    if right <= left or bottom <= top:
+                        return [
+                            Strip([clear_segment], cell_length=crop.width)
+                            for _ in range(crop.height)
+                        ]
+
+                    cropped_pil = scaled_pil.crop((left, top, right, bottom))
+                    sixel_data = self._image_to_sixels(
+                        cropped_pil, self._sixel_options, background=background
+                    )
+                    self._cached_sixels = _CachedSixels(
+                        self.image,
+                        crop,
+                        self.content_size,
+                        terminal_sizes,
+                        self._sixel_options,
+                        background,
+                        sixel_data,
+                        _background_matters(cropped_pil),
+                    )
+
+                sixel_segments = self._get_sixel_segments(sixel_data)
+                lines = [
+                    Strip([clear_segment], cell_length=crop.width) for _ in range(crop.height - 1)
+                ]
+                lines.append(Strip([clear_segment, *sixel_segments], cell_length=crop.width))
+                return lines
+
+        class _OptimizedSixelImage(base, Renderable=base._Renderable):  # type: ignore[call-arg]
+            is_fast_tgp: bool = False
+            is_optimized_sixel: bool = True
+            _is_failed: bool
+            _error_widget: Any
+            _sixel_options: Any
+
+            @property
+            def image(self) -> Any:
+                return base_image_fget(self) if base_image_fget else self._image
+
+            @image.setter
+            def image(self, value: Any) -> None:
+                if base_image_fset is not None:
+                    base_image_fset(self, value)
+                if not self.is_mounted:
+                    return
+                if not getattr(self, "_is_failed", False):
+                    impls = list(self.query(_OptimizedSixelImpl))
+                    if impls:
+                        impls[0].set_image(self._image)
+                        impls[0].refresh(layout=True)
+                        return
+                self._is_failed = False
+                self.refresh(recompose=True)
+
+            def compose(self) -> ComposeResult:
+                if self._error_widget is not None:
+                    yield self._error_widget
+                    return
+                yield _OptimizedSixelImpl(self.image, self._sixel_options)
+
+            def on_unmount(self) -> None:
+                for impl in self.query(_OptimizedSixelImpl):
+                    impl.clear_caches()
+                _cleanup_widget_renderable(self)
+
+        _OptimizedSixelImage.__name__ = f"OptimizedSixel{base_cls.__name__}"
+        return cast("type[_BaseImageWidget]", _OptimizedSixelImage)
 
     class _StableImage(base, Renderable=base._Renderable):  # type: ignore[call-arg]
         is_fast_tgp: bool = False

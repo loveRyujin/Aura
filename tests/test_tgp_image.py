@@ -803,3 +803,120 @@ class TestTGPResourceSafety:
                 assert drain_tgp_sequences() == ""
 
         asyncio.run(_run())
+
+
+class TestOptimizedProtocolSinglePageScroll:
+    def test_sixel_scroll_caches_scaled_image_and_clips_to_viewport(self) -> None:
+        from textual.geometry import Region
+        from textual_image.widget.sixel import Image as SixelWidget
+
+        from aura.widgets.tgp_image import is_sixel_image_class
+
+        assert is_sixel_image_class(SixelWidget) is True
+        assert is_sixel_image_class(TGPImage) is False
+        assert is_sixel_image_class(HalfcellImage) is False
+
+        OptSixel = make_optimized_image_class(SixelWidget)
+        assert OptSixel.is_fast_tgp is False  # type: ignore[attr-defined]
+        assert OptSixel.is_optimized_sixel is True  # type: ignore[attr-defined]
+
+        class _SixelScrollApp(App):
+            CSS = "#s { width: 1fr; height: 1fr; scrollbar-gutter: stable; scrollbar-size: 1 1; }"
+
+            def compose(self) -> ComposeResult:
+                with _ReaderScrollContainer(id="s"):
+                    yield OptSixel(id="img")
+
+        async def _run() -> None:
+            pil1 = PILImage.new("RGB", (600, 850), (120, 90, 210))
+            pil2 = PILImage.new("RGB", (600, 850), (40, 160, 90))
+            orig_resize = PILImage.Image.resize
+
+            with patch.object(
+                PILImage.Image, "resize", autospec=True, side_effect=orig_resize
+            ) as spy_resize:
+                app = _SixelScrollApp()
+                async with app.run_test(size=(100, 30)) as pilot:
+                    scroll = app.query_one("#s", _ReaderScrollContainer)
+                    img = app.query_one("#img", OptSixel)
+                    img.styles.width = 140
+                    img.styles.height = 80
+                    img.image = pil1
+                    await pilot.pause()
+
+                    assert scroll.max_scroll_y > 0
+                    assert scroll.max_scroll_x > 0
+                    impl = img.children[0]
+                    assert impl.render_lines(Region(0, 0, 0, 10)) == []  # type: ignore[attr-defined]
+                    assert impl.render_lines(Region(0, 0, 10, 0)) == []  # type: ignore[attr-defined]
+
+                    # Scrolling vertically and horizontally reuses cached scaled PIL image (0 resizes)
+                    spy_resize.reset_mock()
+                    for dy, dx in ((6, 0), (12, 0), (0, 8), (-6, 8), (15, -16)):
+                        scroll.scroll_relative(y=dy, x=dx, animate=False)
+                        await pilot.pause()
+                    assert scroll.scroll_y > 0
+                    assert spy_resize.call_count == 0
+
+                    # Swapping page image updates mounted impl child in-place without recompose teardown
+                    img.image = pil2
+                    await pilot.pause()
+                    assert img.children[0] is impl
+                    assert impl.image is pil2  # type: ignore[attr-defined]
+                    assert spy_resize.call_count == 1
+
+        asyncio.run(_run())
+
+    def test_tgp_single_page_scroll_and_pan_emit_zero_escape_writes(self, tmp_path: Path) -> None:
+        pdf_file = _create_portrait_pdf(tmp_path / "tgp_scroll.pdf", pages=2)
+        FastTGP = make_optimized_image_class(TGPImage)
+        batches: list[list[str]] = []
+
+        def _capture(sequences: list[str], *, immediate: bool = False) -> None:
+            batches.append(list(sequences))
+
+        class _SingleViewerApp(App):
+            def compose(self) -> ComposeResult:
+                yield PDFViewer()
+
+        async def _run() -> None:
+            with (
+                patch.object(pdf_viewer_mod, "TIImage", FastTGP),
+                patch.object(tgp_image_mod, "_write_tgp_sequences", side_effect=_capture),
+            ):
+                app = _SingleViewerApp()
+                async with app.run_test(size=(100, 28)) as pilot:
+                    viewer = app.query_one(PDFViewer)
+                    engine = PDFEngine(pdf_file)
+                    try:
+                        with patch.object(engine, "_render_with_pdf2image", return_value=None):
+                            viewer.load_pdf(engine)
+                            await app.workers.wait_for_complete()
+                            viewer.view_mode = ViewMode.IMAGE
+                            await app.workers.wait_for_complete()
+                            await pilot.pause()
+
+                            # Zoom to 140% (> viewport width & height) -> 1 placement update, 0 uploads
+                            viewer._zoom_mode = ZoomMode.CUSTOM
+                            viewer._zoom_scale = 1.4
+                            viewer._apply_zoom_change(immediate=True)
+                            await pilot.pause()
+
+                            scroll = viewer.query_one("#pdf-scroll")
+                            assert scroll.max_scroll_y > 0
+                            assert scroll.max_scroll_x > 0
+
+                            # Intra-page vertical scroll + horizontal pan emit 0 TGP writes
+                            batches.clear()
+                            viewer.scroll_lines(3)
+                            viewer.scroll_half_page(1)
+                            viewer.scroll_horizontal(8)
+                            viewer.scroll_lines(-3)
+                            viewer.scroll_horizontal(-8)
+                            await pilot.pause()
+                            assert scroll.scroll_y > 0
+                            assert batches == []
+                    finally:
+                        engine.close()
+
+        asyncio.run(_run())

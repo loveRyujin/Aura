@@ -182,10 +182,12 @@ class AuraApp(App):
         Binding("n", "next_match_or_page", "Next", show=False, id="next_match_or_page"),
         Binding("N", "prev_match", "Prev Match", show=False, id="prev_match"),
         Binding("escape", "clear_search", "Clear Search", show=False, id="clear_search"),
-        Binding("j", "scroll_down", "Down", show=False, id="scroll_down"),
-        Binding("k", "scroll_up", "Up", show=False, id="scroll_up"),
+        Binding("j,down", "scroll_down", "Down", show=False, id="scroll_down"),
+        Binding("k,up", "scroll_up", "Up", show=False, id="scroll_up"),
         Binding("ctrl+d", "half_page_down", "Half Down", show=False, id="half_page_down"),
         Binding("ctrl+u", "half_page_up", "Half Up", show=False, id="half_page_up"),
+        Binding("pagedown", "page_down", "Page Down", show=False, id="page_down"),
+        Binding("pageup", "page_up", "Page Up", show=False, id="page_up"),
         Binding("ctrl+o", "jump_back", "Back", show=False, id="jump_back"),
         Binding("ctrl+i", "jump_forward", "Forward", show=False, id="jump_forward"),
         Binding("plus,equals_sign", "zoom_in", "Zoom+", show=False, id="zoom_in"),
@@ -1369,6 +1371,16 @@ class AuraApp(App):
         if self._reader_action_blocked():
             return
         self.query_one(PDFViewer).scroll_half_page(-1)
+
+    def action_page_down(self) -> None:
+        if self._reader_action_blocked():
+            return
+        self.query_one(PDFViewer).scroll_page(1)
+
+    def action_page_up(self) -> None:
+        if self._reader_action_blocked():
+            return
+        self.query_one(PDFViewer).scroll_page(-1)
 
     def action_jump_back(self) -> None:
         if isinstance(self.focused, (Input, TextArea)):

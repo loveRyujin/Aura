@@ -625,13 +625,24 @@ class TestAuraAppIntegration:
                         assert viewer._zoom_scale == scale
                         scale = round(scale + 0.05, 2)
 
-                    for _ in range(5):
-                        await pilot.press("plus")
+                    # '+' at 95% snaps through FIT-W, then steps up to 200% upper bound
+                    await pilot.press("plus")
                     await pilot.pause()
                     assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
                     assert indicator.zoom_label == "FIT-W"
 
-                    # '-' from FIT-W steps smoothly to 95%
+                    await pilot.press("plus")
+                    await pilot.pause()
+                    assert viewer._zoom_mode == ZoomMode.CUSTOM
+                    assert viewer._zoom_scale == 1.05
+                    assert indicator.zoom_label == "105%"
+
+                    # '-' from 105% snaps back to FIT-W, then steps smoothly to 95%
+                    await pilot.press("minus")
+                    await pilot.pause()
+                    assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
+                    assert indicator.zoom_label == "FIT-W"
+
                     await pilot.press("minus")
                     await pilot.pause()
                     assert viewer._zoom_mode == ZoomMode.CUSTOM
@@ -1494,13 +1505,15 @@ class TestAuraAppIntegration:
                     await pilot.pause()
                     assert indicator.text_width_label == "80%"
 
-                    # IMAGE mode respects configured FIT-W, stays bounded on '+', and steps on '-' / '0'
+                    # IMAGE mode respects configured FIT-W, zooms > 100% on '+', and steps on '-' / '0'
                     await pilot.press("v")
                     await app.workers.wait_for_complete()
                     await pilot.pause()
                     assert indicator.zoom_label == "FIT-W"
-                    for _ in range(5):
-                        await pilot.press("plus")
+                    await pilot.press("plus")
+                    await pilot.pause()
+                    assert indicator.zoom_label == "105%"
+                    await pilot.press("minus")
                     await pilot.pause()
                     assert indicator.zoom_label == "FIT-W"
                     await pilot.press("minus")
@@ -1872,7 +1885,9 @@ class TestAuraAppIntegration:
             with (
                 patch(
                     "aura.rag.RAGService.get_index_status",
-                    return_value=SimpleNamespace(exists=True, ready=True, stale=False, chunk_count=4),
+                    return_value=SimpleNamespace(
+                        exists=True, ready=True, stale=False, chunk_count=4
+                    ),
                 ),
                 patch.object(PDFViewer, "_cell_aspect_ratio", return_value=2.0),
             ):
@@ -2193,5 +2208,199 @@ class TestAuraAppIntegration:
                     await pilot.pause()
                     assert viewer.region.width >= 20
                     assert toc.region.width <= 30
+
+        asyncio.run(_run())
+
+    def test_image_single_page_scroll_keys_wheel_arrows_and_transitions(
+        self, isolated_aura_env: Path
+    ):
+        from textual.events import MouseScrollDown, MouseScrollUp
+
+        pdf_path = _create_sample_pdf(isolated_aura_env / "img_page_scroll.pdf", pages=4)
+        config = AppConfig(
+            ai=AIConfig(provider="openai", model="gpt-4o-mini", api_key="sk"),
+            embedding=EmbeddingConfig(dimension=3),
+            ui=UIConfig(default_layout="single", image_fit="fit-page"),
+        )
+
+        async def _run():
+            with (
+                patch(
+                    "aura.rag.RAGService.get_index_status",
+                    return_value=SimpleNamespace(
+                        exists=True, ready=True, stale=False, chunk_count=4
+                    ),
+                ),
+                patch.object(PDFViewer, "_cell_aspect_ratio", return_value=2.0),
+            ):
+                app = AuraApp(file_path=pdf_path, config=config)
+                async with app.run_test(size=(100, 26)) as pilot:
+                    if app._open_worker:
+                        await app._open_worker.wait()
+                    await app.workers.wait_for_complete()
+                    await pilot.pause()
+
+                    viewer = app.query_one(PDFViewer)
+                    scroll = viewer.query_one("#pdf-scroll")
+                    indicator = viewer.query_one(PageIndicator)
+
+                    with patch.object(viewer.engine, "_render_with_pdf2image", return_value=None):
+                        # Enter single-page IMAGE mode -> FIT-P fits viewport cleanly
+                        await pilot.press("v")
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert viewer.view_mode == ViewMode.IMAGE
+                        assert viewer.effective_scroll_mode == ScrollMode.PAGINATED
+                        assert scroll.max_scroll_y == 0
+
+                        # Toggle 'f' -> FIT-W overflows vertically; test j/k, arrows, Ctrl+d/u, PageDown/Up, Home/End, wheel
+                        await pilot.press("f")
+                        await pilot.pause(0.12)
+                        assert indicator.zoom_label == "FIT-W"
+                        assert scroll.max_scroll_y > 20
+
+                        await pilot.press("j")
+                        await pilot.pause()
+                        assert scroll.scroll_y == 3
+                        await pilot.press("down")
+                        await pilot.pause()
+                        assert scroll.scroll_y == 6
+                        await pilot.press("up")
+                        await pilot.pause()
+                        assert scroll.scroll_y == 3
+                        await pilot.press("k")
+                        await pilot.pause()
+                        assert scroll.scroll_y == 0
+
+                        await pilot.press("ctrl+d")
+                        await pilot.pause()
+                        half_y = scroll.scroll_y
+                        assert half_y > 8
+                        await pilot.press("ctrl+u")
+                        await pilot.pause()
+                        assert scroll.scroll_y == 0
+
+                        await pilot.press("pagedown")
+                        await pilot.pause()
+                        assert scroll.scroll_y > half_y
+                        await pilot.press("pageup")
+                        await pilot.pause()
+                        assert scroll.scroll_y == 0
+
+                        await pilot.press("end")
+                        await pilot.pause()
+                        assert scroll.scroll_y == scroll.max_scroll_y
+                        await pilot.press("home")
+                        await pilot.pause()
+                        assert scroll.scroll_y == 0
+
+                        # Mouse wheel scrolls vertically inside #pdf-scroll
+                        scroll.post_message(
+                            MouseScrollDown(
+                                widget=scroll,
+                                x=10,
+                                y=10,
+                                delta_x=0,
+                                delta_y=1,
+                                button=0,
+                                shift=False,
+                                meta=False,
+                                ctrl=False,
+                                screen_x=10,
+                                screen_y=11,
+                            )
+                        )
+                        await pilot.pause()
+                        wheel_y = scroll.scroll_y
+                        assert wheel_y > 0
+                        scroll.post_message(
+                            MouseScrollUp(
+                                widget=scroll,
+                                x=10,
+                                y=10,
+                                delta_x=0,
+                                delta_y=-1,
+                                button=0,
+                                shift=False,
+                                meta=False,
+                                ctrl=False,
+                                screen_x=10,
+                                screen_y=11,
+                            )
+                        )
+                        await pilot.pause()
+                        assert scroll.scroll_y < wheel_y
+
+                        # Zoom > 100% ('+' / '='): pan horizontally via L / Shift+Right / H / Shift+Left
+                        for _ in range(8):
+                            await pilot.press("plus")
+                        await pilot.pause(0.12)
+                        assert indicator.zoom_label == "140%"
+                        assert scroll.max_scroll_x > 20
+                        assert scroll.max_scroll_y > 30
+
+                        await pilot.press("L")
+                        await pilot.pause()
+                        assert scroll.scroll_x == 8
+                        await pilot.press("shift+right")
+                        await pilot.pause()
+                        assert scroll.scroll_x == 16
+                        await pilot.press("shift+left")
+                        await pilot.pause()
+                        assert scroll.scroll_x == 8
+                        await pilot.press("H")
+                        await pilot.pause()
+                        assert scroll.scroll_x == 0
+
+                        # Scroll & pan mid-page, then verify Right/Left arrows STILL turn pages and reset scroll!
+                        await pilot.press("L")
+                        await pilot.press("ctrl+d")
+                        await pilot.pause()
+                        assert scroll.scroll_x > 0 and scroll.scroll_y > 0
+                        assert viewer.current_page == 0
+
+                        await pilot.press("right")
+                        await pilot.pause(0.1)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert viewer.current_page == 1
+                        assert scroll.scroll_x == 0 and scroll.scroll_y == 0
+
+                        await pilot.press("L")
+                        await pilot.press("j")
+                        await pilot.pause()
+                        assert scroll.scroll_x > 0 and scroll.scroll_y > 0
+
+                        await pilot.press("left")
+                        await pilot.pause(0.1)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert viewer.current_page == 0
+                        assert scroll.scroll_x == 0 and scroll.scroll_y == 0
+
+                        # Opening AI sidebar while scrolled mid-page preserves relative reading position
+                        scroll.scroll_to(
+                            y=round(scroll.max_scroll_y * 0.5), animate=False, immediate=True
+                        )
+                        await pilot.pause()
+                        assert scroll.scroll_y > 10
+                        await pilot.press("a")
+                        await pilot.pause(0.25)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert scroll.scroll_y > 0
+                        scroll.focus()
+                        await pilot.press("a")
+                        await pilot.pause(0.25)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+
+                        # TOC jump resets scroll offset cleanly to (0, 0) on target page
+                        viewer.go_to_page(2, record_history=True)
+                        await pilot.pause(0.1)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert viewer.current_page == 2
+                        assert scroll.scroll_x == 0 and scroll.scroll_y == 0
 
         asyncio.run(_run())
