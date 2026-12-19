@@ -698,9 +698,7 @@ def make_optimized_image_class(
                 self._image_height = 0
 
             def on_unmount(self) -> None:
-                for impl in self.query(_OptimizedSixelImpl):
-                    impl.clear_caches()
-                _cleanup_widget_renderable(self)
+                self.release_resources()
 
         _OptimizedSixelImage.__name__ = f"OptimizedSixel{base_cls.__name__}"
         return cast("type[_BaseImageWidget]", _OptimizedSixelImage)
@@ -728,8 +726,7 @@ def make_optimized_image_class(
             self._image_height = 0
 
         def on_unmount(self) -> None:
-            self._cached_render_key = None
-            _cleanup_widget_renderable(self)
+            self.release_resources()
 
     _StableImage.__name__ = f"Stable{base_cls.__name__}"
     return cast("type[_BaseImageWidget]", _StableImage)

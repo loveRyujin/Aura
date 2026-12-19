@@ -2845,3 +2845,210 @@ class TestImageContinuousScroll:
                         engine_b.close()
 
         asyncio.run(_run())
+
+    def test_resize_during_preload_upgrades_all_mounted_pages_to_target_resolution(
+        self, tmp_path: Path
+    ) -> None:
+        pdf_path = tmp_path / "resize_preload_race.pdf"
+        doc = pymupdf.open()
+        for i in range(20):
+            p = doc.new_page(width=600, height=850)
+            p.insert_text((72, 72), f"Race page {i + 1}")
+        doc.save(str(pdf_path))
+        doc.close()
+
+        async def _run() -> None:
+            app = _ViewerApp()
+            async with app.run_test(size=(70, 30)) as pilot:
+                viewer = app.query_one(PDFViewer)
+                engine = PDFEngine(pdf_path)
+                try:
+                    with (
+                        patch.object(engine, "_render_with_pdf2image", return_value=None),
+                        patch.object(PDFViewer, "_cell_aspect_ratio", return_value=2.0),
+                    ):
+                        viewer.load_pdf(engine)
+                        await app.workers.wait_for_complete()
+                        viewer.view_mode = ViewMode.IMAGE
+                        await app.workers.wait_for_complete()
+                        assert viewer.toggle_scroll_mode() is True
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+
+                        viewer._stop_timers()
+                        await app.workers.wait_for_complete()
+                        with engine._cache_lock:
+                            for k in list(engine._image_cache.keys()):
+                                if k[0] >= 4:
+                                    old = engine._image_cache.pop(k)
+                                    engine._image_cache_bytes = max(
+                                        0, engine._image_cache_bytes - (old.width * old.height * 3)
+                                    )
+
+                        p4_started = asyncio.Event()
+                        p4_release = asyncio.Event()
+                        real_to_thread = asyncio.to_thread
+
+                        async def _gated_p4(fn, *args, **kwargs):
+                            if args and args[0] == 4 and not p4_started.is_set():
+                                p4_started.set()
+                                await p4_release.wait()
+                            return await real_to_thread(fn, *args, **kwargs)
+
+                        with patch(
+                            "aura.widgets.pdf_viewer.asyncio.to_thread",
+                            side_effect=_gated_p4,
+                        ):
+                            viewer._load_dynamic_pages(4, 7)
+                            await asyncio.wait_for(p4_started.wait(), timeout=5.0)
+                            # Widen terminal while page 4 is mid-render at 800px; release before 0.15s debounce
+                            await pilot.resize_terminal(150, 30)
+                            p4_release.set()
+                            await pilot.pause(0.25)
+                            await app.workers.wait_for_complete()
+                            await pilot.pause()
+
+                        widths = {
+                            p: viewer.query_one(f"#page-{p}").image.width
+                            for p in sorted(viewer._loaded_pages)
+                        }
+                        assert set(widths.keys()) >= {0, 1, 2, 3, 4, 5, 6}
+                        assert all(w == 1500 for w in widths.values()), widths
+                        assert viewer._last_image_width == 150
+                        assert viewer._last_continuous_render_width == 1500
+                finally:
+                    engine.close()
+
+        asyncio.run(_run())
+
+    def test_idle_upward_preload_near_end_preserves_pinned_current_page(
+        self, tmp_path: Path
+    ) -> None:
+        pdf_path = tmp_path / "landscape_end_pin.pdf"
+        doc = pymupdf.open()
+        for i in range(20):
+            p = doc.new_page(width=960, height=540)
+            p.insert_text((72, 72), f"Landscape slide {i + 1}")
+        doc.save(str(pdf_path))
+        doc.close()
+
+        async def _run() -> None:
+            app = _ViewerApp()
+            async with app.run_test(size=(70, 55)) as pilot:
+                viewer = app.query_one(PDFViewer)
+                engine = PDFEngine(pdf_path)
+                try:
+                    with (
+                        patch.object(engine, "_render_with_pdf2image", return_value=None),
+                        patch.object(PDFViewer, "_cell_aspect_ratio", return_value=2.0),
+                    ):
+                        viewer.load_pdf(engine, initial_page=18)
+                        await app.workers.wait_for_complete()
+                        viewer.view_mode = ViewMode.IMAGE
+                        await app.workers.wait_for_complete()
+                        assert viewer.toggle_scroll_mode() is True
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+
+                        assert viewer.current_page == 18
+                        assert {16, 17, 18, 19}.issubset(viewer._loaded_pages)
+
+                        # Sit idle across multiple 0.2s _scroll_timer ticks + upward preloads:
+                        # current_page must NOT spontaneously flip from 18 to 19.
+                        await pilot.pause(0.8)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert viewer.current_page == 18
+                finally:
+                    engine.close()
+
+        asyncio.run(_run())
+
+    def test_taller_terminal_resize_and_boundary_zoom_preserve_exact_scroll_anchor(
+        self, tmp_path: Path
+    ) -> None:
+        pdf_path = tmp_path / "reflow_anchor.pdf"
+        doc = pymupdf.open()
+        for i in range(4):
+            p = doc.new_page(width=600, height=850)
+            p.insert_text((72, 72), f"Anchor page {i + 1}")
+        doc.save(str(pdf_path))
+        doc.close()
+
+        async def _run_resize() -> None:
+            app = _ViewerApp()
+            async with app.run_test(size=(70, 20)) as pilot:
+                viewer = app.query_one(PDFViewer)
+                engine = PDFEngine(pdf_path)
+                try:
+                    with (
+                        patch.object(engine, "_render_with_pdf2image", return_value=None),
+                        patch.object(PDFViewer, "_cell_aspect_ratio", return_value=2.0),
+                    ):
+                        viewer.load_pdf(engine)
+                        await app.workers.wait_for_complete()
+                        viewer.view_mode = ViewMode.IMAGE
+                        await app.workers.wait_for_complete()
+                        assert viewer.toggle_scroll_mode() is True
+                        await app.workers.wait_for_complete()
+                        viewer.toggle_fit_mode()
+                        await _wait_for_zoom_flush(pilot, viewer)
+
+                        scroll = viewer.query_one("#pdf-scroll")
+                        assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
+                        assert scroll.max_scroll_y > 100
+
+                        # Scroll right near the bottom (~98.9%) and grow terminal to (150, 55)
+                        scroll.scroll_to(y=scroll.max_scroll_y - 2, animate=False, immediate=True)
+                        await pilot.pause()
+                        ratio_before = scroll.scroll_y / scroll.max_scroll_y
+                        assert ratio_before > 0.97
+
+                        await pilot.resize_terminal(150, 55)
+                        await pilot.pause(0.25)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+
+                        ratio_after = scroll.scroll_y / scroll.max_scroll_y
+                        assert ratio_after > 0.95
+                finally:
+                    engine.close()
+
+        async def _run_boundary_zoom() -> None:
+            app = _ViewerApp()
+            async with app.run_test(size=(100, 28)) as pilot:
+                viewer = app.query_one(PDFViewer)
+                engine = PDFEngine(pdf_path)
+                try:
+                    with (
+                        patch.object(engine, "_render_with_pdf2image", return_value=None),
+                        patch.object(PDFViewer, "_cell_aspect_ratio", return_value=2.0),
+                    ):
+                        viewer.load_pdf(engine)
+                        await app.workers.wait_for_complete()
+                        viewer.view_mode = ViewMode.IMAGE
+                        await app.workers.wait_for_complete()
+                        assert viewer.toggle_scroll_mode() is True
+                        await app.workers.wait_for_complete()
+                        viewer.toggle_fit_mode()
+                        await _wait_for_zoom_flush(pilot, viewer)
+
+                        # Step 1 row at a time until current_page just flips 0 -> 1
+                        while viewer.current_page == 0:
+                            viewer.scroll_lines(1)
+                            await pilot.pause()
+                        assert viewer.current_page == 1
+                        sep1 = viewer.query_one("#sep-1")
+                        sep1_row_before = sep1.region.y
+                        assert sep1_row_before >= 4
+
+                        # Zooming in at the page 0/1 boundary must keep #sep-1 anchored without snapping to top
+                        viewer.zoom_in()
+                        await _wait_for_zoom_flush(pilot, viewer)
+                        assert abs(sep1.region.y - sep1_row_before) <= 1
+                        assert viewer.current_page == 1
+                finally:
+                    engine.close()
+
+        asyncio.run(_run_resize())
+        asyncio.run(_run_boundary_zoom())
