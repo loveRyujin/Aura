@@ -988,3 +988,231 @@ class TestOptimizedProtocolSinglePageScroll:
                         engine.close()
 
         asyncio.run(_run())
+
+    def test_tgp_continuous_multi_page_virtual_placements_and_eviction_vram_cleanup(
+        self, tmp_path: Path
+    ) -> None:
+        pdf_file = _create_portrait_pdf(tmp_path / "tgp_cont.pdf", pages=18)
+        FastTGP = make_optimized_image_class(TGPImage)
+        batches: list[list[str]] = []
+
+        def _capture(sequences: list[str], *, immediate: bool = False) -> None:
+            batches.append(list(sequences))
+
+        class _ContTGPApp(App):
+            def compose(self) -> ComposeResult:
+                yield PDFViewer()
+
+        async def _run() -> None:
+            with (
+                patch.object(pdf_viewer_mod, "TIImage", FastTGP),
+                patch.object(tgp_image_mod, "_write_tgp_sequences", side_effect=_capture),
+            ):
+                app = _ContTGPApp()
+                async with app.run_test(size=(100, 28)) as pilot:
+                    viewer = app.query_one(PDFViewer)
+                    engine = PDFEngine(pdf_file)
+                    try:
+                        with patch.object(engine, "_render_with_pdf2image", return_value=None):
+                            viewer.load_pdf(engine)
+                            await app.workers.wait_for_complete()
+                            viewer.view_mode = ViewMode.IMAGE
+                            await app.workers.wait_for_complete()
+                            batches.clear()
+
+                            assert viewer.toggle_scroll_mode() is True
+                            await app.workers.wait_for_complete()
+                            await pilot.pause()
+
+                            scroll = viewer.query_one("#pdf-scroll")
+                            # Scroll onto boundary between page 0 and page 1 so both are visible
+                            sep1 = viewer.query_one("#sep-1")
+                            scroll.scroll_to(
+                                y=max(1, sep1.virtual_region.y - 10),
+                                animate=False,
+                                immediate=True,
+                            )
+                            await pilot.pause()
+
+                            p0_widget = viewer.query_one("#page-0", FastTGP)
+                            p1_widget = viewer.query_one("#page-1", FastTGP)
+                            assert p0_widget._renderable is not None
+                            assert p1_widget._renderable is not None
+                            id0 = p0_widget._renderable.terminal_image_id
+                            id1 = p1_widget._renderable.terminal_image_id
+                            assert id0 is not None and id1 is not None and id0 != id1
+
+                            # Scrolling across already-uploaded pages emits 0 new TGP writes
+                            batches.clear()
+                            viewer.scroll_lines(4)
+                            await pilot.pause()
+                            assert batches == []
+
+                            # Zooming in continuous mode updates placements (a=d,d=i + a=p) with 0 a=t re-uploads
+                            viewer.toggle_fit_mode()
+                            deadline = asyncio.get_running_loop().time() + 2.0
+                            while (
+                                viewer._zoom_timer is not None
+                                and asyncio.get_running_loop().time() < deadline
+                            ):
+                                await pilot.pause(0.01)
+                            await pilot.pause()
+                            zoom_cmds = [_parse_tgp_cmd(s)[0] for b in batches for s in b]
+                            assert zoom_cmds
+                            assert all(c.get("a") != "t" for c in zoom_cmds)
+
+                            # Scroll down to preload next batch -> total virtual_size.height > _MAX_TGP_CELLS (290)
+                            # while each page's U=1 virtual placement stays <= 290!
+                            batches.clear()
+                            for _ in range(15):
+                                viewer.scroll_half_page(1)
+                                await pilot.pause()
+                                await app.workers.wait_for_complete()
+                                await pilot.pause()
+                                if scroll.virtual_size.height > viewer._MAX_TGP_CELLS:
+                                    break
+                            assert scroll.virtual_size.height > viewer._MAX_TGP_CELLS
+
+                            # Scroll down far enough to evict page 0 & page 1 -> verify a=d,d=I retired both IDs!
+                            for _ in range(85):
+                                viewer.scroll_half_page(1)
+                                await pilot.pause()
+                                await app.workers.wait_for_complete()
+                                await pilot.pause()
+                                if 0 not in viewer._loaded_pages and 1 not in viewer._loaded_pages:
+                                    break
+
+                            assert 0 not in viewer._loaded_pages
+                            assert 1 not in viewer._loaded_pages
+                            evict_deletes = {
+                                int(p["i"])
+                                for b in batches
+                                for s in b
+                                if (p := _parse_tgp_cmd(s)[0]).get("a") == "d"
+                                and p.get("d") == "I"
+                            }
+                            assert id0 in evict_deletes
+                            assert id1 in evict_deletes
+
+                            # Toggling back to TEXT retires all remaining mounted TGP textures immediately
+                            active_ids = {
+                                w._renderable.terminal_image_id
+                                for _, w in viewer._page_widgets.values()
+                                if isinstance(w, FastTGP)
+                                and w._renderable is not None
+                                and w._renderable.terminal_image_id is not None
+                            }
+                            assert active_ids
+                            batches.clear()
+                            viewer.view_mode = ViewMode.TEXT
+                            await app.workers.wait_for_complete()
+                            await pilot.pause()
+                            clear_deletes = {
+                                int(p["i"])
+                                for b in batches
+                                for s in b
+                                if (p := _parse_tgp_cmd(s)[0]).get("a") == "d"
+                                and p.get("d") == "I"
+                            }
+                            assert active_ids.issubset(clear_deletes)
+                    finally:
+                        engine.close()
+
+        asyncio.run(_run())
+
+    def test_sixel_continuous_dual_page_viewport_clipping_hover_and_eviction_cleanup(
+        self, tmp_path: Path
+    ) -> None:
+        from textual_image.widget.sixel import Image as SixelWidget
+
+        pdf_file = _create_portrait_pdf(tmp_path / "sixel_cont.pdf", pages=16)
+        OptSixel = make_optimized_image_class(SixelWidget)
+
+        class _ContSixelApp(App):
+            def compose(self) -> ComposeResult:
+                yield PDFViewer()
+
+        async def _run() -> None:
+            with patch.object(pdf_viewer_mod, "TIImage", OptSixel):
+                app = _ContSixelApp()
+                async with app.run_test(size=(100, 28)) as pilot:
+                    viewer = app.query_one(PDFViewer)
+                    engine = PDFEngine(pdf_file)
+                    try:
+                        with patch.object(engine, "_render_with_pdf2image", return_value=None):
+                            viewer.load_pdf(engine)
+                            await app.workers.wait_for_complete()
+                            viewer.view_mode = ViewMode.IMAGE
+                            await app.workers.wait_for_complete()
+                            assert viewer.toggle_scroll_mode() is True
+                            await app.workers.wait_for_complete()
+                            await pilot.pause()
+
+                            scroll = viewer.query_one("#pdf-scroll")
+                            sep1 = viewer.query_one("#sep-1")
+                            # Position viewport so bottom of page 0, sep-1, and top of page 1 are all visible
+                            scroll.scroll_to(
+                                y=max(1, sep1.virtual_region.y - 8),
+                                animate=False,
+                                immediate=True,
+                            )
+                            await pilot.pause()
+
+                            p0 = viewer.query_one("#page-0", OptSixel)
+                            p1 = viewer.query_one("#page-1", OptSixel)
+                            impl0 = p0.children[0]
+                            impl1 = p1.children[0]
+                            vis0 = app.screen.find_widget(impl0).visible_region
+                            vis1 = app.screen.find_widget(impl1).visible_region
+                            sep1_reg = app.screen.find_widget(sep1).visible_region
+
+                            assert vis0.height > 0 and vis1.height > 0
+                            assert vis0.bottom <= sep1_reg.y
+                            assert sep1_reg.bottom <= vis1.y
+                            assert vis1.bottom <= scroll.region.bottom
+
+                            cached0 = impl0._cached_sixels  # type: ignore[attr-defined]
+                            cached1 = impl1._cached_sixels  # type: ignore[attr-defined]
+                            assert cached0 is not None and cached1 is not None
+                            assert cached0.content_crop.height == vis0.height
+                            assert cached1.content_crop.height == vis1.height
+
+                            # Hovering over page 0, sep-1, and page 1 triggers 0 Sixel re-encodes
+                            with (
+                                patch.object(
+                                    impl0,
+                                    "_image_to_sixels",
+                                    wraps=impl0._image_to_sixels,  # type: ignore[attr-defined]
+                                ) as spy0,
+                                patch.object(
+                                    impl1,
+                                    "_image_to_sixels",
+                                    wraps=impl1._image_to_sixels,  # type: ignore[attr-defined]
+                                ) as spy1,
+                            ):
+                                await pilot.hover("#pdf-scroll", offset=(50, 2))
+                                await pilot.hover("#pdf-scroll", offset=(50, 8))
+                                await pilot.hover("#pdf-scroll", offset=(50, 15))
+                                p0.refresh()
+                                p1.refresh()
+                                await pilot.pause()
+                                assert spy0.call_count == 0
+                                assert spy1.call_count == 0
+
+                            # Evicting page 0 frees _cached_scaled and _cached_sixels buffers immediately
+                            assert impl0._cached_scaled is not None  # type: ignore[attr-defined]
+                            for _ in range(70):
+                                viewer.scroll_half_page(1)
+                                await pilot.pause()
+                                await app.workers.wait_for_complete()
+                                await pilot.pause()
+                                if 0 not in viewer._loaded_pages:
+                                    break
+                            assert 0 not in viewer._loaded_pages
+                            assert impl0._cached_scaled is None  # type: ignore[attr-defined]
+                            assert impl0._cached_sixels is None  # type: ignore[attr-defined]
+                            assert impl0.image is None  # type: ignore[attr-defined]
+                    finally:
+                        engine.close()
+
+        asyncio.run(_run())

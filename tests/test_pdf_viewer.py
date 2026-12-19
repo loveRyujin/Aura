@@ -1756,11 +1756,28 @@ class TestAuditOptimizationGuardrails:
                     await app.workers.wait_for_complete()
                     assert timer._active.is_set()
 
-                    # IMAGE mode: paused.
+                    # IMAGE mode in SINGLE + CONTINUOUS: stays active; SPREAD / PAGINATED pauses.
                     with patch.object(engine, "_render_with_pdf2image", return_value=None):
                         viewer.view_mode = ViewMode.IMAGE
                         await app.workers.wait_for_complete()
+                        assert timer._active.is_set()
+                        assert viewer.effective_scroll_mode == ScrollMode.CONTINUOUS
+
+                        viewer.page_layout = PageLayout.SPREAD
+                        await app.workers.wait_for_complete()
                         assert not timer._active.is_set()
+
+                        viewer.page_layout = PageLayout.SINGLE
+                        await app.workers.wait_for_complete()
+                        assert timer._active.is_set()
+
+                        viewer.scroll_mode = ScrollMode.PAGINATED
+                        await app.workers.wait_for_complete()
+                        assert not timer._active.is_set()
+
+                        viewer.scroll_mode = ScrollMode.CONTINUOUS
+                        await app.workers.wait_for_complete()
+                        assert timer._active.is_set()
 
                     # Back to continuous TEXT, then show_loading pauses timer.
                     viewer.view_mode = ViewMode.TEXT
@@ -2295,7 +2312,7 @@ class TestImageSinglePageScrolling:
                         assert viewer._zoom_mode == ZoomMode.FIT_PAGE
                         assert scroll.scroll_x == 0
 
-                        # 6. Mode toggles (TEXT continuous <-> IMAGE single-page) reset scroll cleanly
+                        # 6. Mode toggles (TEXT continuous <-> IMAGE continuous <-> IMAGE single-page)
                         viewer.view_mode = ViewMode.TEXT
                         await app.workers.wait_for_complete()
                         viewer.scroll_mode = ScrollMode.CONTINUOUS
@@ -2306,9 +2323,16 @@ class TestImageSinglePageScrolling:
                         viewer.view_mode = ViewMode.IMAGE
                         await app.workers.wait_for_complete()
                         await pilot.pause()
+                        assert viewer.effective_scroll_mode == ScrollMode.CONTINUOUS
+                        assert viewer.toggle_scroll_mode() is True
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
                         assert viewer.effective_scroll_mode == ScrollMode.PAGINATED
-                        assert viewer.toggle_scroll_mode() is False
                         assert scroll.scroll_x == 0 and scroll.scroll_y == 0
+                        assert viewer.toggle_scroll_mode() is True
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert viewer.effective_scroll_mode == ScrollMode.CONTINUOUS
 
                         viewer.view_mode = ViewMode.TEXT
                         await app.workers.wait_for_complete()
@@ -2488,5 +2512,336 @@ class TestImageSinglePageScrolling:
                         assert img.region.width < width_at_max
                 finally:
                     engine.close()
+
+        asyncio.run(_run())
+
+
+class TestImageContinuousScroll:
+    def test_bidirectional_continuous_image_scroll_zero_cls_eviction_and_natural_aspect(
+        self, tmp_path: Path
+    ) -> None:
+        pdf_path = tmp_path / "img_continuous_bidi.pdf"
+        doc = pymupdf.open()
+        for i in range(20):
+            # Mix landscape page at index 2 to verify per-page aspect ratio sizing
+            w, h = (960, 540) if i == 2 else (600, 850)
+            p = doc.new_page(width=w, height=h)
+            p.insert_text((72, 72), f"Continuous image page {i + 1}")
+        doc.save(str(pdf_path))
+        doc.close()
+
+        async def _run() -> None:
+            app = _ViewerApp()
+            async with app.run_test(size=(70, 32)) as pilot:
+                viewer = app.query_one(PDFViewer)
+                engine = PDFEngine(pdf_path)
+                try:
+                    with (
+                        patch.object(engine, "_render_with_pdf2image", return_value=None),
+                        patch.object(PDFViewer, "_cell_aspect_ratio", return_value=2.0),
+                    ):
+                        viewer.load_pdf(engine)
+                        await app.workers.wait_for_complete()
+                        viewer.view_mode = ViewMode.IMAGE
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+
+                        # Narrow 38x31 box in PAGINATED compresses single page (37 / 62 = 0.597 < 0.706),
+                        # but toggling 'c' into CONTINUOUS disables anisotropic squeeze!
+                        assert viewer._compressed_image_target_aspect(38, 31) is not None
+                        assert viewer.toggle_scroll_mode() is True
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+
+                        scroll = viewer.query_one("#pdf-scroll")
+                        indicator = viewer.query_one(PageIndicator)
+                        assert viewer.scroll_mode == ScrollMode.CONTINUOUS
+                        assert viewer.effective_scroll_mode == ScrollMode.CONTINUOUS
+                        assert indicator.scroll_mode == ScrollMode.CONTINUOUS
+                        assert "[SCROLL]" in indicator.render()
+                        assert viewer._compressed_image_target_aspect(38, 31) is None
+                        assert viewer.query_one("#pdf-image").display is False
+                        assert viewer._loaded_pages == {0, 1, 2, 3}
+
+                        # Natural aspect ratios preserved across portrait & landscape pages
+                        img0 = viewer.query_one("#page-0")
+                        img2 = viewer.query_one("#page-2")
+                        assert img0.image is not None and img2.image is not None
+                        assert abs((img0.image.width / img0.image.height) - (600 / 850)) < 0.02
+                        assert abs((img2.image.width / img2.image.height) - (960 / 540)) < 0.02
+                        assert img2.region.height < img0.region.height
+
+                        # Zero-CLS verification: pre-mounted slot dimensions BEFORE async
+                        # rasterization completes match post-arrival dimensions identically.
+                        viewer._clear_dynamic_pages()
+                        await pilot.pause(0.05)
+                        with engine._cache_lock:
+                            engine._image_cache.clear()
+                            engine._image_cache_bytes = 0
+                        gate_started = asyncio.Event()
+                        gate_release = asyncio.Event()
+                        real_to_thread = asyncio.to_thread
+
+                        async def _gated_render(fn, *args, **kwargs):
+                            gate_started.set()
+                            await gate_release.wait()
+                            return await real_to_thread(fn, *args, **kwargs)
+
+                        with patch(
+                            "aura.widgets.pdf_viewer.asyncio.to_thread",
+                            side_effect=_gated_render,
+                        ):
+                            viewer._load_dynamic_pages(0, 4)
+                            await asyncio.wait_for(gate_started.wait(), timeout=5.0)
+                            await pilot.pause()
+
+                            pre_boxes = {
+                                p: (
+                                    viewer.query_one(f"#sep-{p}").region.y,
+                                    viewer.query_one(f"#page-{p}").region.width,
+                                    viewer.query_one(f"#page-{p}").region.height,
+                                )
+                                for p in range(4)
+                            }
+                            assert all(w > 0 and h > 0 for _, (_, w, h) in pre_boxes.items())
+
+                            gate_release.set()
+                            await app.workers.wait_for_complete()
+                            await pilot.pause()
+
+                        post_boxes = {
+                            p: (
+                                viewer.query_one(f"#sep-{p}").region.y,
+                                viewer.query_one(f"#page-{p}").region.width,
+                                viewer.query_one(f"#page-{p}").region.height,
+                            )
+                            for p in range(4)
+                        }
+                        assert post_boxes == pre_boxes
+
+                        # Continuous downward scroll 0 -> 14: tracks current_page, preloads, and evicts top pages
+                        seen_down: list[int] = [viewer.current_page]
+                        for _ in range(90):
+                            viewer.scroll_half_page(1)
+                            await pilot.pause()
+                            await app.workers.wait_for_complete()
+                            await pilot.pause()
+                            if viewer.current_page != seen_down[-1]:
+                                seen_down.append(viewer.current_page)
+                            if viewer.current_page >= 14:
+                                break
+
+                        assert viewer.current_page >= 14
+                        assert seen_down[:6] == [0, 1, 2, 3, 4, 5]
+                        assert len(viewer._loaded_pages) <= viewer._IMAGE_MAX_LOADED_PAGES
+                        assert 5 <= min(viewer._loaded_pages) <= viewer.current_page - 4
+                        assert not viewer.query("#page-0")
+
+                        # Continuous upward scroll back 14 -> 0: preloads smoothly with zero ceiling & zero jump
+                        while viewer.current_page > 0 or scroll.scroll_y > 0:
+                            cur_before = viewer.current_page
+                            anchor_sep = viewer.query_one(f"#sep-{cur_before}")
+                            old_min = min(viewer._loaded_pages)
+                            viewer.scroll_half_page(-1)
+                            await pilot.pause()
+                            y_after_step = anchor_sep.region.y
+                            await app.workers.wait_for_complete()
+                            await pilot.pause()
+                            if min(viewer._loaded_pages) < old_min and anchor_sep.parent is scroll:
+                                # Prepending pages above must keep anchor_sep at exact same screen row
+                                assert anchor_sep.region.y == y_after_step
+                            if viewer.current_page == 0 and scroll.scroll_y == 0:
+                                break
+
+                        assert viewer.current_page == 0
+                        assert 0 in viewer._loaded_pages
+                        assert scroll.scroll_y == 0
+
+                        # Jump to near end and scroll to absolute bottom -> current_page reaches final page 19
+                        viewer.go_to_page(18)
+                        await pilot.pause(0.08)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert viewer.current_page == 18
+                        scroll.scroll_end(animate=False, immediate=True)
+                        await pilot.pause()
+                        viewer._check_scroll()
+                        await pilot.pause()
+                        assert viewer.current_page == 19
+                finally:
+                    engine.close()
+
+        asyncio.run(_run())
+
+    def test_continuous_image_zoom_fit_pan_resize_navigation_and_close_race(
+        self, tmp_path: Path
+    ) -> None:
+        pdf_path = tmp_path / "img_continuous_zoom_nav.pdf"
+        doc = pymupdf.open()
+        for i in range(10):
+            p = doc.new_page(width=600, height=850)
+            p.insert_text((72, 72), f"Zoom nav page {i + 1}")
+        doc.save(str(pdf_path))
+        doc.close()
+
+        pdf_path_b = tmp_path / "doc_b.pdf"
+        doc_b = pymupdf.open()
+        for i in range(3):
+            p = doc_b.new_page(width=600, height=850)
+            p.insert_text((72, 72), f"Second doc page {i + 1}")
+        doc_b.save(str(pdf_path_b))
+        doc_b.close()
+
+        async def _run() -> None:
+            app = _ViewerApp()
+            async with app.run_test(size=(100, 28)) as pilot:
+                viewer = app.query_one(PDFViewer)
+                engine = PDFEngine(pdf_path)
+                engine_b: PDFEngine | None = None
+                try:
+                    with (
+                        patch.object(engine, "_render_with_pdf2image", return_value=None),
+                        patch.object(PDFViewer, "_cell_aspect_ratio", return_value=2.0),
+                    ):
+                        viewer.load_pdf(engine, initial_page=3)
+                        await app.workers.wait_for_complete()
+                        viewer.view_mode = ViewMode.IMAGE
+                        await app.workers.wait_for_complete()
+                        assert viewer.toggle_scroll_mode() is True
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+
+                        scroll = viewer.query_one("#pdf-scroll")
+                        indicator = viewer.query_one(PageIndicator)
+                        assert viewer.current_page == 3
+                        # Entering continuous mid-document preloads page 2 above so upward scroll works immediately
+                        assert 2 in viewer._loaded_pages and 3 in viewer._loaded_pages
+                        assert scroll.scroll_y > 0
+
+                        # Toggle 'f' FIT-P -> FIT-W while on page 3 keeps current_page == 3
+                        viewer.toggle_fit_mode()
+                        await _wait_for_zoom_flush(pilot, viewer)
+                        assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
+                        assert indicator.zoom_label == "FIT-W"
+                        assert viewer.current_page == 3
+                        assert scroll.max_scroll_x == 0
+
+                        # Scroll 40% into page 3, then zoom '+' to 150% -> preserves page 3 & enables pan
+                        viewer.scroll_lines(12)
+                        await pilot.pause()
+                        assert viewer.current_page == 3
+                        for _ in range(10):
+                            viewer.zoom_in()
+                        await _wait_for_zoom_flush(pilot, viewer)
+                        assert viewer._zoom_mode == ZoomMode.CUSTOM
+                        assert viewer._zoom_scale == 1.5
+                        assert indicator.zoom_label == "150%"
+                        assert viewer.current_page == 3
+                        assert scroll.styles.align_horizontal == "left"
+                        assert scroll.max_scroll_x > 20
+
+                        viewer.scroll_horizontal(16)
+                        await pilot.pause()
+                        assert scroll.scroll_x == 16
+                        viewer.scroll_horizontal(-8)
+                        await pilot.pause()
+                        assert scroll.scroll_x == 8
+
+                        # Resize terminal wider -> immediate reflow + debounced resolution upgrade preserves page 3
+                        await pilot.resize_terminal(130, 34)
+                        await pilot.pause(0.25)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert viewer.current_page == 3
+                        assert viewer._last_continuous_render_width == 1300
+                        img3 = viewer.query_one("#page-3")
+                        assert img3.image is not None and img3.image.width == 1300
+
+                        # 'f' back to FIT-P on page 3 resets scroll_x=0 WITHOUT jumping back to page 0!
+                        viewer.toggle_fit_mode()
+                        await _wait_for_zoom_flush(pilot, viewer)
+                        assert viewer._zoom_mode == ZoomMode.FIT_PAGE
+                        assert scroll.scroll_x == 0
+                        assert viewer.current_page == 3
+
+                        # Navigation: next_page, prev_page, go_to_page, G, gg, jump_back/forward
+                        viewer.next_page()
+                        await pilot.pause(0.08)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert viewer.current_page == 4
+
+                        viewer.prev_page()
+                        await pilot.pause(0.08)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert viewer.current_page == 3
+
+                        viewer.last_page()
+                        await pilot.pause(0.08)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert viewer.current_page == 9
+
+                        viewer.first_page()
+                        await pilot.pause(0.08)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert viewer.current_page == 0
+
+                        assert viewer.jump_back() is True
+                        await pilot.pause(0.08)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert viewer.current_page == 9
+
+                        assert viewer.jump_forward() is True
+                        await pilot.pause(0.08)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert viewer.current_page == 0
+
+                        # Race guard: switching document while continuous image worker is in flight
+                        engine_b = PDFEngine(pdf_path_b)
+                        with patch.object(engine_b, "_render_with_pdf2image", return_value=None):
+                            viewer._sync_scroll_timer(active=False)
+                            viewer._stop_timers()
+                            await app.workers.wait_for_complete()
+                            viewer._clear_dynamic_pages()
+                            await pilot.pause(0.05)
+
+                            started = asyncio.Event()
+                            release = asyncio.Event()
+                            real_to_thread = asyncio.to_thread
+
+                            async def _slow_thread(fn, *args, **kwargs):
+                                if not started.is_set():
+                                    started.set()
+                                    await release.wait()
+                                return await real_to_thread(fn, *args, **kwargs)
+
+                            with engine._cache_lock:
+                                engine._image_cache.clear()
+                                engine._image_cache_bytes = 0
+                            with patch(
+                                "aura.widgets.pdf_viewer.asyncio.to_thread",
+                                side_effect=_slow_thread,
+                            ):
+                                viewer._load_dynamic_pages(4, 8)
+                                await asyncio.wait_for(started.wait(), timeout=5.0)
+                                # Load new PDF (closes old engine while worker is in flight)
+                                viewer.show_loading("Switching...")
+                                viewer.load_pdf(engine_b, initial_page=0)
+                                release.set()
+                                await app.workers.wait_for_complete()
+                                await pilot.pause()
+
+                            assert viewer.engine is engine_b
+                            assert viewer._loaded_pages == {0, 1, 2}
+                            assert all(p < 3 for p in viewer._page_widgets)
+                finally:
+                    engine.close()
+                    if engine_b is not None:
+                        engine_b.close()
 
         asyncio.run(_run())

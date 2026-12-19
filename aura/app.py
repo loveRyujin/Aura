@@ -1663,7 +1663,7 @@ class AuraApp(App):
     def action_toggle_scroll(self) -> None:
         if not self.query_one(PDFViewer).toggle_scroll_mode():
             self.notify(
-                "Continuous scroll is only available in single-page text view.",
+                "Continuous scroll is only available in single-page layout (press d for single page).",
                 severity="information",
             )
 

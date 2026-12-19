@@ -471,11 +471,18 @@ def make_optimized_image_class(
                 with contextlib.suppress(Exception):
                     self._flush_retired_ids()
 
-            def on_unmount(self) -> None:
+            def release_resources(self) -> None:
+                """Immediately retire GPU texture and release PIL reference upon eviction."""
                 immediate = not is_tgp_sync_mode()
                 _cleanup_widget_renderable(self, immediate=immediate)
                 with contextlib.suppress(Exception):
                     self._flush_retired_ids(immediate=immediate)
+                self._image = None
+                self._image_width = 0
+                self._image_height = 0
+
+            def on_unmount(self) -> None:
+                self.release_resources()
 
         _FastTGPImage.__name__ = f"FastTGP{base_cls.__name__}"
         return cast("type[_BaseImageWidget]", _FastTGPImage)
@@ -517,7 +524,7 @@ def make_optimized_image_class(
                 if crop.width <= 0 or crop.height <= 0:
                     return []
                 try:
-                    if not self.image or not self.screen.is_active:
+                    if not self.screen.is_active:
                         return []
                     geom = self.screen.find_widget(self)
                     visible_region = geom.visible_region
@@ -528,6 +535,10 @@ def make_optimized_image_class(
 
                 clear_style = self._get_clear_style()
                 clear_segment = Segment(" " * crop.width, style=clear_style)
+                if not self.image:
+                    return [
+                        Strip([clear_segment], cell_length=crop.width) for _ in range(crop.height)
+                    ]
                 expected_crop = Region(
                     visible_region.x - geom.region.x,
                     visible_region.y - geom.region.y,
@@ -676,6 +687,16 @@ def make_optimized_image_class(
                     return
                 yield _OptimizedSixelImpl(self.image, self._sixel_options)
 
+            def release_resources(self) -> None:
+                """Immediately release cached scaled PIL and Sixel buffers upon eviction."""
+                for impl in self.query(_OptimizedSixelImpl):
+                    impl.clear_caches()
+                    impl.image = None
+                _cleanup_widget_renderable(self)
+                self._image = None
+                self._image_width = 0
+                self._image_height = 0
+
             def on_unmount(self) -> None:
                 for impl in self.query(_OptimizedSixelImpl):
                     impl.clear_caches()
@@ -697,6 +718,14 @@ def make_optimized_image_class(
                 return self._renderable
             self._cached_render_key = key
             return super().render()
+
+        def release_resources(self) -> None:
+            """Immediately release cached renderable and PIL reference upon eviction."""
+            self._cached_render_key = None
+            _cleanup_widget_renderable(self)
+            self._image = None
+            self._image_width = 0
+            self._image_height = 0
 
         def on_unmount(self) -> None:
             self._cached_render_key = None

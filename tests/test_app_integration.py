@@ -2404,3 +2404,162 @@ class TestAuraAppIntegration:
                         assert scroll.scroll_x == 0 and scroll.scroll_y == 0
 
         asyncio.run(_run())
+
+    def test_image_continuous_scroll_mode_transitions_zoom_pan_and_spread_toast(
+        self, isolated_aura_env: Path
+    ):
+        from textual.events import MouseScrollDown
+
+        pdf_path = _create_sample_pdf(isolated_aura_env / "img_continuous_e2e.pdf", pages=6)
+        config = AppConfig(
+            ai=AIConfig(provider="openai", model="gpt-4o-mini", api_key="sk"),
+            embedding=EmbeddingConfig(dimension=3),
+            ui=UIConfig(default_layout="single", image_fit="fit-page", spread_min_width=110),
+        )
+
+        async def _run():
+            with (
+                patch(
+                    "aura.rag.RAGService.get_index_status",
+                    return_value=SimpleNamespace(
+                        exists=True, ready=True, stale=False, chunk_count=6
+                    ),
+                ),
+                patch.object(PDFViewer, "_cell_aspect_ratio", return_value=2.0),
+            ):
+                app = AuraApp(file_path=pdf_path, config=config)
+                async with app.run_test(size=(130, 30)) as pilot:
+                    if app._open_worker:
+                        await app._open_worker.wait()
+                    await app.workers.wait_for_complete()
+                    await pilot.pause()
+
+                    viewer = app.query_one(PDFViewer)
+                    scroll = viewer.query_one("#pdf-scroll")
+                    indicator = viewer.query_one(PageIndicator)
+                    sidebar = app.query_one(AISidebar)
+
+                    with patch.object(viewer.engine, "_render_with_pdf2image", return_value=None):
+                        # 1. Switch to IMAGE ('v'), then press 'c' -> enters CONTINUOUS with NO rejection toast
+                        await pilot.press("v")
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert viewer.view_mode == ViewMode.IMAGE
+                        assert viewer.effective_scroll_mode == ScrollMode.PAGINATED
+
+                        with patch.object(app, "notify") as spy_notify:
+                            await pilot.press("c")
+                            await app.workers.wait_for_complete()
+                            await pilot.pause()
+                            spy_notify.assert_not_called()
+
+                        assert viewer.scroll_mode == ScrollMode.CONTINUOUS
+                        assert viewer.effective_scroll_mode == ScrollMode.CONTINUOUS
+                        assert indicator.scroll_mode == ScrollMode.CONTINUOUS
+                        assert "[SCROLL]" in indicator.render()
+                        assert "[c]scroll" in indicator.render()
+
+                        # 2. Scroll across pages with pagedown / ctrl+d / wheel -> updates current_page & header
+                        await pilot.press("pagedown")
+                        await pilot.pause()
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert viewer.current_page >= 1
+                        assert f"p.{viewer.current_page + 1}/6" in app.sub_title
+
+                        scroll.post_message(
+                            MouseScrollDown(
+                                widget=scroll,
+                                x=10,
+                                y=10,
+                                delta_x=0,
+                                delta_y=5,
+                                button=0,
+                                shift=False,
+                                meta=False,
+                                ctrl=False,
+                                screen_x=10,
+                                screen_y=11,
+                            )
+                        )
+                        await pilot.press("pagedown")
+                        await pilot.pause()
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert viewer.current_page >= 2
+                        mid_page = viewer.current_page
+                        assert f"p.{mid_page + 1}" in str(
+                            sidebar.query_one("#status-line", Label).content
+                        )
+
+                        # 3. Zoom ('f', '+', '-', '0') and pan ('L', 'H') in IMAGE + CONTINUOUS
+                        await pilot.press("f")
+                        await pilot.pause(0.12)
+                        assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
+                        assert viewer.current_page == mid_page
+
+                        for _ in range(6):
+                            await pilot.press("plus")
+                        await pilot.pause(0.12)
+                        assert indicator.zoom_label == "130%"
+                        assert scroll.max_scroll_x > 10
+                        await pilot.press("L")
+                        await pilot.pause()
+                        assert scroll.scroll_x == 8
+                        await pilot.press("H")
+                        await pilot.pause()
+                        assert scroll.scroll_x == 0
+
+                        await pilot.press("0")
+                        await pilot.pause(0.12)
+                        assert viewer._zoom_mode == ZoomMode.FIT_PAGE
+                        assert viewer.current_page == mid_page
+
+                        # 4. 'v' toggles IMAGE CONTINUOUS <-> TEXT CONTINUOUS staying in CONTINUOUS at mid_page
+                        await pilot.press("v")
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert viewer.view_mode == ViewMode.TEXT
+                        assert viewer.effective_scroll_mode == ScrollMode.CONTINUOUS
+                        assert viewer.current_page == mid_page
+
+                        await pilot.press("v")
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert viewer.view_mode == ViewMode.IMAGE
+                        assert viewer.effective_scroll_mode == ScrollMode.CONTINUOUS
+                        assert viewer.current_page == mid_page
+
+                        # 5. 'd' enters SPREAD -> effective_scroll_mode falls back to PAGINATED;
+                        # pressing 'c' in SPREAD gives single-page layout hint; 'd' back restores CONTINUOUS!
+                        await pilot.press("d")
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert viewer.effective_layout == PageLayout.SPREAD
+                        assert viewer.effective_scroll_mode == ScrollMode.PAGINATED
+
+                        with patch.object(app, "notify") as spy_spread_notify:
+                            await pilot.press("c")
+                            await pilot.pause()
+                            spy_spread_notify.assert_called_once()
+                            msg = spy_spread_notify.call_args.args[0]
+                            assert "single-page layout" in msg
+                            assert "text view" not in msg
+
+                        await pilot.press("d")
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert viewer.effective_layout == PageLayout.SINGLE
+                        assert viewer.effective_scroll_mode == ScrollMode.CONTINUOUS
+
+                        # 6. 'c' toggles IMAGE CONTINUOUS -> IMAGE PAGINATED seamlessly at current_page
+                        cur_before_paginated = viewer.current_page
+                        await pilot.press("c")
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert viewer.scroll_mode == ScrollMode.PAGINATED
+                        assert viewer.effective_scroll_mode == ScrollMode.PAGINATED
+                        assert viewer.current_page == cur_before_paginated
+                        assert viewer.query_one("#pdf-image").display is True
+
+        asyncio.run(_run())

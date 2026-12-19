@@ -264,7 +264,7 @@ class PageIndicator(Static):
         else:
             zoom = f" {self.zoom_label}" if self.zoom_label else ""
             mode_label = f"{_renderer_label()}{zoom}"
-            hint = "[v]view [d]spread [f]fit"
+            hint = "[v]view [d]spread [c]scroll [f]fit"
         scroll_label = "SCROLL" if self.scroll_mode == ScrollMode.CONTINUOUS else "PAGE"
         layout_part = f"  [{self.layout_label}]" if self.layout_label else ""
         bookmark_label = "  BM" if self.bookmarked else ""
@@ -309,6 +309,13 @@ class _ReaderScrollContainer(ScrollableContainer):
 
     def clear_pre_resize_ratios(self) -> None:
         self._pre_resize_scroll_ratios = None
+
+    def watch_scroll_y(self, old_value: float, new_value: float) -> None:
+        super().watch_scroll_y(old_value, new_value)
+        if round(old_value) != round(new_value):
+            parent = self.parent
+            if isinstance(parent, PDFViewer):
+                parent._on_container_scrolled()
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         # Keep Left/Right arrow keys bound to reader page-turning (use H/L or Shift+Left/Right to pan).
@@ -432,10 +439,12 @@ class PDFViewer(Widget):
     Supports single-page and book-spread layouts (toggled with ``d``),
     readable centered TEXT column widths / IMAGE fit & zoom controls
     (``+``/``-``/``0``/``f``), intra-page vertical & horizontal scrolling
-    in single-page IMAGE mode, and continuous scroll for single-page TEXT (``c``).
+    in single-page IMAGE mode, and continuous scroll for single-page TEXT & IMAGE (``c``).
     """
 
     _LOAD_AHEAD = 5
+    _IMAGE_LOAD_AHEAD = 3
+    _IMAGE_MAX_LOADED_PAGES = 12
     _MAX_JUMP_HISTORY = 100
     _MIN_ZOOM = 0.2
     _MAX_ZOOM = 2.0
@@ -473,7 +482,8 @@ class PDFViewer(Widget):
         scrollbar-background-active: $background;
     }
     PDFViewer #pdf-content,
-    PDFViewer .page-markdown {
+    PDFViewer .page-markdown,
+    PDFViewer .page-image {
         background: $surface;
     }
     PDFViewer #pdf-spread {
@@ -536,10 +546,14 @@ class PDFViewer(Widget):
         self._engine: PDFEngine | None = None
         self._loaded_pages: set[int] = set()
         self._loading_pages: set[int] = set()
-        self._page_widgets: dict[int, tuple[Static, Markdown]] = {}
+        self._page_widgets: dict[int, tuple[Static, Widget]] = {}
+        self._page_cell_sizes: dict[int, tuple[int, int]] = {}
         self._pending_removals: list[tuple[AwaitRemove, tuple[Widget, ...]]] = []
         self._pending_refresh_events: list[asyncio.Event] = []
         self._pending_scroll_target: int | None = None
+        self._pinned_scroll_target: tuple[int, int] | None = None
+        self._compensating_scroll: bool = False
+        self._scroll_check_scheduled: bool = False
         self._pending_render: bool = False
         self._render_seq: int = 0
         self._text_render_seq: int = 0
@@ -548,6 +562,8 @@ class PDFViewer(Widget):
         self._image_render_pending: bool = False
         self._image_render_worker_token: int = 0
         self._scroll_load_seq: int = 0
+        self._continuous_res_seq: int = 0
+        self._last_continuous_render_width: int = 0
         self._resize_timer: Timer | None = None
         self._prefetch_timer: Timer | None = None
         self._prefetch_in_flight: bool = False
@@ -617,6 +633,10 @@ class PDFViewer(Widget):
         self._image_render_worker_token += 1
         self._image_render_in_flight = False
         self._image_render_pending = False
+        self._scroll_load_seq += 1
+        self._continuous_res_seq += 1
+        for pair in list(self._page_widgets.values()):
+            self._release_dynamic_widget(pair[1])
         if self._scroll_timer is not None:
             self._scroll_timer.stop()
             self._scroll_timer = None
@@ -742,10 +762,9 @@ class PDFViewer(Widget):
 
     @property
     def effective_scroll_mode(self) -> ScrollMode:
-        """Actual scroll mode (continuous scrolling only applies to single-page TEXT)."""
+        """Actual scroll mode (continuous scrolling applies to single-page TEXT and IMAGE)."""
         if (
             self.scroll_mode == ScrollMode.CONTINUOUS
-            and self.view_mode == ViewMode.TEXT
             and self.effective_layout == PageLayout.SINGLE
         ):
             return ScrollMode.CONTINUOUS
@@ -908,9 +927,10 @@ class PDFViewer(Widget):
     def _resolve_image_dimensions(self, img_w: int = 0, img_h: int = 0) -> tuple[int, int]:
         if img_w > 0 and img_h > 0:
             return (img_w, img_h)
-        last_w, last_h = self._last_image_size
-        if last_w > 0 and last_h > 0:
-            return (last_w, last_h)
+        if self.effective_scroll_mode != ScrollMode.CONTINUOUS:
+            last_w, last_h = self._last_image_size
+            if last_w > 0 and last_h > 0:
+                return (last_w, last_h)
         if self._engine and self._engine.page_count > 0:
             visible = self.get_visible_pages()
             if visible:
@@ -920,6 +940,20 @@ class PDFViewer(Widget):
                 except Exception:
                     pass
         return (0, 0)
+
+    def _get_active_image_widget(self) -> Widget | None:
+        if (
+            self.view_mode == ViewMode.IMAGE
+            and self.effective_scroll_mode == ScrollMode.CONTINUOUS
+        ):
+            pair = self._page_widgets.get(self.current_page)
+            if pair is not None and pair[1].parent is not None:
+                return pair[1]
+            return None
+        try:
+            return self.query_one("#pdf-image", TIImage)
+        except Exception:
+            return None
 
     @staticmethod
     def _cell_aspect_ratio() -> float:
@@ -978,14 +1012,13 @@ class PDFViewer(Widget):
         if cols <= 0 or self._image_fit_page_binds_width(avail_cols or cols, rows):
             return 1.0
         if self._zoom_mode == ZoomMode.FIT_PAGE:
-            try:
-                rendered_w = self.query_one("#pdf-image", TIImage).region.width
+            active_img = self._get_active_image_widget()
+            if active_img is not None:
+                rendered_w = active_img.region.width
                 if avail_cols > 0 and rendered_w >= avail_cols:
                     return 1.0
                 if rendered_w > 0:
                     return min(1.0, max(0.05, rendered_w / cols))
-            except Exception:
-                pass
         rw, rh = self._resolve_image_dimensions()
         if rw > 0 and rh > 0 and rows > 0:
             est_w = rows * (rw / rh) * self._get_cell_aspect_ratio()
@@ -1028,6 +1061,7 @@ class PDFViewer(Widget):
         """Return target width/height ratio for horizontally compressed 1P/2P IMAGE view."""
         if (
             self.view_mode != ViewMode.IMAGE
+            or self.effective_scroll_mode == ScrollMode.CONTINUOUS
             or self._zoom_mode not in (ZoomMode.FIT_PAGE, ZoomMode.FIT_WIDTH)
             or cols <= 0
             or rows <= 0
@@ -1067,12 +1101,9 @@ class PDFViewer(Widget):
             return 1.0
         if self._zoom_mode == ZoomMode.FIT_PAGE:
             return self._fit_page_width_ratio()
-        try:
-            rendered_w = self.query_one("#pdf-image", TIImage).region.width
-            if rendered_w > 0:
-                return rendered_w / cols
-        except Exception:
-            pass
+        active_img = self._get_active_image_widget()
+        if active_img is not None and active_img.region.width > 0:
+            return active_img.region.width / cols
         rw, rh = self._resolve_image_dimensions()
         if rw > 0 and rh > 0 and rows > 0:
             return (rows * (rw / rh) * self._get_cell_aspect_ratio()) / cols
@@ -1308,6 +1339,284 @@ class PDFViewer(Widget):
             scroll.styles.align_horizontal = "center"
         return (resolved_w, resolved_h)
 
+    def _continuous_load_ahead(self) -> int:
+        return self._IMAGE_LOAD_AHEAD if self.view_mode == ViewMode.IMAGE else self._LOAD_AHEAD
+
+    def _compute_continuous_page_cell_size(
+        self,
+        page_num: int,
+        cols: int,
+        rows: int,
+        content_cols: int,
+    ) -> tuple[int, int]:
+        """Compute deterministic (width, height) cell box for *page_num* in IMAGE+CONTINUOUS."""
+        nat_ar = 0.707
+        if self._engine and 0 <= page_num < self._engine.page_count:
+            with suppress(Exception):
+                nat_ar = max(0.05, float(self._engine.get_page_aspect_ratio(page_num)))
+        rw = max(1, round(nat_ar * 10000))
+        rh = 10000
+        avail_cols = content_cols if content_cols > 0 else (cols if cols > 0 else 80)
+        avail_rows = max(1, min(rows if rows > 0 else 24, self._MAX_TGP_CELLS))
+
+        if self._zoom_mode == ZoomMode.FIT_PAGE:
+            if self._image_fit_page_binds_width(avail_cols, avail_rows, rw, rh):
+                target_cols = self._clamp_image_cols(avail_cols, rw, rh)
+                est_h = self._estimate_image_rows(target_cols, rw, rh)
+                target_rows = est_h if isinstance(est_h, int) else avail_rows
+            else:
+                raw_cols = max(
+                    1,
+                    round(avail_rows * (rw / rh) * self._get_cell_aspect_ratio()),
+                )
+                if content_cols > 0:
+                    raw_cols = min(content_cols, raw_cols)
+                target_cols = self._clamp_image_cols(raw_cols, rw, rh)
+                target_rows = avail_rows
+        elif self._zoom_mode == ZoomMode.FIT_HEIGHT:
+            if (
+                cols > 0
+                and rows > 0
+                and self._image_fit_page_binds_width(avail_cols, rows, rw, rh)
+            ):
+                h_rows = max(1, min(rows - 1, self._MAX_TGP_CELLS))
+                raw_cols = max(
+                    cols + 1,
+                    int(round(h_rows * (rw / rh) * self._get_cell_aspect_ratio())),
+                )
+                target_cols = self._clamp_image_cols(raw_cols, rw, rh)
+                est_h = self._estimate_image_rows(target_cols, rw, rh)
+                target_rows = est_h if isinstance(est_h, int) else h_rows
+            else:
+                raw_cols = max(
+                    1,
+                    round(avail_rows * (rw / rh) * self._get_cell_aspect_ratio()),
+                )
+                if content_cols > 0:
+                    raw_cols = min(content_cols, raw_cols)
+                target_cols = self._clamp_image_cols(raw_cols, rw, rh)
+                target_rows = avail_rows
+        elif self._zoom_mode == ZoomMode.CUSTOM:
+            base_cols = cols if cols > 0 else 80
+            clamped_scale = max(self._MIN_ZOOM, min(self._MAX_ZOOM, self._zoom_scale))
+            if clamped_scale > 1.0 + 1e-6:
+                raw_cols = max(avail_cols + 1, int(round(base_cols * clamped_scale)))
+            else:
+                raw_cols = max(20, int(round(base_cols * clamped_scale)))
+                if content_cols > 0:
+                    raw_cols = min(content_cols, raw_cols)
+            target_cols = self._clamp_image_cols(raw_cols, rw, rh)
+            est_h = self._estimate_image_rows(target_cols, rw, rh)
+            target_rows = est_h if isinstance(est_h, int) else avail_rows
+        else:
+            target_cols = self._clamp_image_cols(avail_cols, rw, rh)
+            est_h = self._estimate_image_rows(target_cols, rw, rh)
+            target_rows = est_h if isinstance(est_h, int) else avail_rows
+        return (max(1, target_cols), max(1, target_rows))
+
+    def _sync_continuous_image_alignment(self, scroll: Widget, cols: int) -> None:
+        content_cols = self._stable_image_cols(cols, scroll) if cols > 0 else 0
+        avail_for_align = content_cols if content_cols > 0 else cols
+        max_w = max((size[0] for size in self._page_cell_sizes.values()), default=0)
+        overflows_x = avail_for_align > 0 and max_w > avail_for_align
+        scroll.styles.align_horizontal = "left" if overflows_x else "center"
+        sep_w: int | str = max(avail_for_align, max_w) if avail_for_align > 0 else "1fr"
+        for sep_widget, _ in self._page_widgets.values():
+            sep_widget.styles.width = sep_w
+
+    def _reflow_continuous_images(
+        self,
+        cols: int,
+        rows: int = 0,
+        *,
+        ratio_x: float | None = None,
+    ) -> None:
+        """Resize all mounted continuous image widgets while preserving current page anchor."""
+        if not self._loaded_pages:
+            return
+        try:
+            scroll = self.query_one("#pdf-scroll")
+        except Exception:
+            return
+        if rows <= 0:
+            rows = scroll.size.height
+        scroll.styles.scrollbar_gutter = "stable"
+        content_cols = self._stable_image_cols(cols, scroll) if cols > 0 else 0
+        if ratio_x is None:
+            ratio_x, _ = self._capture_scroll_ratios(scroll)
+
+        ordered = sorted(self._loaded_pages)
+        anchor_page = self.current_page if self.current_page in self._loaded_pages else ordered[0]
+        old_heights: dict[int, int] = {}
+        for p in ordered:
+            if p in self._page_cell_sizes:
+                old_heights[p] = self._page_cell_sizes[p][1]
+            elif p in self._page_widgets:
+                old_heights[p] = max(1, self._page_widgets[p][1].outer_size.height)
+        old_block_top = sum(
+            2 + old_heights[p] for p in ordered if p < anchor_page and p in old_heights
+        )
+        old_block_h = 2 + old_heights.get(anchor_page, 24)
+        old_scroll_y = scroll.scroll_y
+        if old_scroll_y <= 0 and anchor_page == ordered[0]:
+            block_frac = 0.0
+        else:
+            block_frac = min(1.0, max(0.0, (old_scroll_y - old_block_top) / max(1, old_block_h)))
+
+        for p in ordered:
+            w_p, h_p = self._compute_continuous_page_cell_size(p, cols, rows, content_cols)
+            self._page_cell_sizes[p] = (w_p, h_p)
+            pair = self._page_widgets.get(p)
+            if pair is not None:
+                pair[1].styles.width = w_p
+                pair[1].styles.height = h_p
+
+        self._sync_continuous_image_alignment(scroll, cols)
+
+        max_new_w = max(
+            (self._page_cell_sizes[p][0] for p in ordered if p in self._page_cell_sizes),
+            default=0,
+        )
+        total_new_h = sum(
+            2 + self._page_cell_sizes[p][1] for p in ordered if p in self._page_cell_sizes
+        )
+        new_block_top = sum(
+            2 + self._page_cell_sizes[p][1]
+            for p in ordered
+            if p < anchor_page and p in self._page_cell_sizes
+        )
+        new_block_h = 2 + self._page_cell_sizes.get(anchor_page, (0, 24))[1]
+
+        vp_cols = cols if cols > 0 else scroll.size.width
+        vp_rows = rows if rows > 0 else scroll.size.height
+        avail_w = self._stable_image_cols(vp_cols, scroll) if vp_cols > 0 else 0
+        has_h_scroll = avail_w > 0 and max_new_w > avail_w
+        sb_h = (
+            int(getattr(scroll.styles, "scrollbar_size_horizontal", 1) or 0) if has_h_scroll else 0
+        )
+        avail_h = max(1, vp_rows - sb_h) if vp_rows > 0 else 0
+        new_max_x = max(0, max_new_w - avail_w) if avail_w > 0 else 0
+        new_max_y = max(0, total_new_h - avail_h) if avail_h > 0 else 0
+        target_x = 0 if self._zoom_mode == ZoomMode.FIT_PAGE else round(ratio_x * new_max_x)
+        target_y = min(new_max_y, max(0, round(new_block_top + block_frac * new_block_h)))
+
+        self._compensating_scroll = True
+        try:
+            if isinstance(scroll, _ReaderScrollContainer):
+                scroll.clear_pre_resize_ratios()
+            cur_region = scroll.scrollable_content_region
+            scroll.virtual_size = Size(
+                max(avail_w, max_new_w, cur_region.width + target_x),
+                max(avail_h, total_new_h, cur_region.height + target_y),
+            )
+            scroll._refresh_scrollbars()
+            scroll.scroll_to(
+                x=target_x,
+                y=target_y,
+                animate=False,
+                force=True,
+                immediate=True,
+            )
+            if (
+                self._pinned_scroll_target is not None
+                and self._pinned_scroll_target[0] == anchor_page
+            ):
+                self._pinned_scroll_target = (anchor_page, round(scroll.scroll_y))
+        finally:
+            self._compensating_scroll = False
+
+    def _refresh_continuous_image_resolutions(self, cols: int) -> None:
+        """Re-rasterize mounted continuous image pages when viewport pixel width changes."""
+        engine = self._engine
+        if (
+            not engine
+            or getattr(engine, "_closed", False)
+            or engine.page_count <= 0
+            or self.view_mode != ViewMode.IMAGE
+            or self.effective_scroll_mode != ScrollMode.CONTINUOUS
+            or not self._loaded_pages
+        ):
+            return
+        app = self._get_app()
+        if app is None:
+            return
+        render_width = self._get_image_render_width(spread=False, cols=cols)
+        if render_width == self._last_continuous_render_width:
+            self._last_image_width = cols
+            return
+        self._continuous_res_seq += 1
+        res_seq = self._continuous_res_seq
+        load_seq = self._scroll_load_seq
+        anchor = self.current_page
+        pages = sorted(self._loaded_pages, key=lambda p: (abs(p - anchor), p))
+        app.run_worker(
+            cast(
+                Any,
+                partial(
+                    self._refresh_continuous_image_resolutions_async,
+                    engine,
+                    pages,
+                    render_width,
+                    cols,
+                    load_seq,
+                    res_seq,
+                ),
+            ),
+            exclusive=True,
+            group="pdf-continuous-res",
+        )
+
+    async def _refresh_continuous_image_resolutions_async(
+        self,
+        engine: PDFEngine,
+        pages: list[int],
+        render_width: int,
+        cols: int,
+        load_seq: int,
+        res_seq: int,
+    ) -> None:
+        preencode = bool(getattr(TIImage, "is_fast_tgp", False))
+
+        def _render_one(page_num: int) -> Any:
+            img = engine.render_page_image(page_num, render_width)
+            if preencode and isinstance(img, PILImage.Image):
+                encode_pil_png_base64(img)
+            return img
+
+        for p in pages:
+            if (
+                res_seq != self._continuous_res_seq
+                or self._is_continuous_load_stale(engine, load_seq, ViewMode.IMAGE)
+            ):
+                return
+            pair = self._page_widgets.get(p)
+            if pair is None or pair[1].parent is None:
+                continue
+            try:
+                if engine.is_image_cached(p, render_width):
+                    pil_img = _render_one(p)
+                else:
+                    pil_img = await asyncio.to_thread(_render_one, p)
+            except Exception:
+                if self._engine is not engine or getattr(engine, "_closed", False):
+                    return
+                raise
+            if (
+                res_seq != self._continuous_res_seq
+                or self._is_continuous_load_stale(engine, load_seq, ViewMode.IMAGE)
+            ):
+                return
+            pair = self._page_widgets.get(p)
+            if pair is not None and pair[1].parent is not None:
+                cast(Any, pair[1]).image = pil_img
+        if (
+            res_seq == self._continuous_res_seq
+            and not self._is_continuous_load_stale(engine, load_seq, ViewMode.IMAGE)
+        ):
+            self._last_image_width = cols
+            self._last_continuous_render_width = render_width
+            self._prefetch_adjacent()
+
     def _sync_indicators(self) -> None:
         if not self.is_mounted:
             return
@@ -1337,15 +1646,7 @@ class PDFViewer(Widget):
             indicator.end_page = -1
         indicator.total = total
         indicator.mode = self.view_mode
-        indicator.scroll_mode = (
-            ScrollMode.CONTINUOUS
-            if (
-                self.scroll_mode == ScrollMode.CONTINUOUS
-                and self.view_mode == ViewMode.TEXT
-                and not is_spread
-            )
-            else ScrollMode.PAGINATED
-        )
+        indicator.scroll_mode = self.effective_scroll_mode
 
         if self.page_layout == PageLayout.SINGLE:
             indicator.layout_label = "1P"
@@ -1422,6 +1723,32 @@ class PDFViewer(Widget):
         ratio_x, ratio_y = (
             pre_ratios if pre_ratios is not None else self._capture_scroll_ratios(scroll)
         )
+        if self.effective_scroll_mode == ScrollMode.CONTINUOUS:
+            if new_width == self._last_image_width:
+                self._pending_resize_width = 0
+                stale_timer = self._resize_timer is not None
+                if stale_timer and self._resize_timer is not None:
+                    self._resize_timer.stop()
+                    self._resize_timer = None
+                height_changed = target_rows > 0 and target_rows != self._last_viewport_height
+                if height_changed:
+                    self._last_viewport_height = target_rows
+                if stale_timer or height_changed or zoom_clamped:
+                    self._reflow_continuous_images(target_cols, target_rows, ratio_x=ratio_x)
+                return
+
+            self._last_viewport_height = target_rows
+            self._pending_resize_width = target_cols
+            self._reflow_continuous_images(target_cols, target_rows, ratio_x=ratio_x)
+            if self._resize_timer is None:
+                delay = (
+                    self._TGP_RESIZE_THROTTLE
+                    if getattr(TIImage, "is_fast_tgp", False)
+                    else 0.15
+                )
+                self._resize_timer = self.set_timer(delay, self._on_resize_debounced)
+            return
+
         if new_width == self._last_image_width and desired_aspect == self._last_image_aspect:
             self._pending_resize_width = 0
             stale_timer = self._resize_timer is not None
@@ -1476,6 +1803,11 @@ class PDFViewer(Widget):
             return
         vp_cols, vp_rows = self._viewport_dimensions()
         cols = pending_width or vp_cols
+        if self.effective_scroll_mode == ScrollMode.CONTINUOUS:
+            if cols <= 0 or cols == self._last_image_width:
+                return
+            self._refresh_continuous_image_resolutions(cols)
+            return
         cur_aspect = self._compressed_image_target_aspect(cols, vp_rows)
         if cols <= 0 or (
             cols == self._last_image_width and cur_aspect == self._last_image_aspect
@@ -1550,10 +1882,12 @@ class PDFViewer(Widget):
         self._doc_spread_aspect_ratio = None
         self._doc_spread_ar_engine = None
         self._last_image_width = 0
+        self._last_continuous_render_width = 0
         self._last_viewport_height = 0
         self._last_image_size = (0, 0)
         self._last_image_aspect = None
         self._last_rendered_pages = ()
+        self._pinned_scroll_target = None
         self._reset_scroll_on_image_render = True
         self._back_stack.clear()
         self._forward_stack.clear()
@@ -1634,8 +1968,8 @@ class PDFViewer(Widget):
             self.view_mode = ViewMode.TEXT
 
     def toggle_scroll_mode(self) -> bool:
-        """Toggle paginated vs continuous scroll when in single-page TEXT mode."""
-        if self.view_mode == ViewMode.IMAGE or self.effective_layout == PageLayout.SPREAD:
+        """Toggle paginated vs continuous scroll when in single-page layout."""
+        if self.effective_layout == PageLayout.SPREAD:
             return False
         if self.scroll_mode == ScrollMode.PAGINATED:
             self.scroll_mode = ScrollMode.CONTINUOUS
@@ -1686,7 +2020,7 @@ class PDFViewer(Widget):
 
         self._pending_render = False
         self._render_seq += 1
-        if self.view_mode != ViewMode.IMAGE:
+        if self.view_mode != ViewMode.IMAGE or self.effective_scroll_mode != ScrollMode.PAGINATED:
             self._image_render_seq += 1
             self._image_render_pending = False
         if self.view_mode != ViewMode.TEXT or self.effective_scroll_mode != ScrollMode.PAGINATED:
@@ -1717,7 +2051,20 @@ class PDFViewer(Widget):
             scroll.scroll_home(animate=False)
             return
 
-        if self.view_mode == ViewMode.IMAGE:
+        if self.effective_scroll_mode == ScrollMode.CONTINUOUS:
+            self._sync_scroll_timer(active=True)
+            self._hide_image_widget()
+            spread_widget.display = False
+            md_widget.display = False
+            ahead = self._continuous_load_ahead()
+            end = min(self.current_page + ahead + 1, self._engine.page_count)
+            if self.current_page > 0:
+                start = max(0, self.current_page - 1)
+                self._load_dynamic_pages(start, end, scroll_to=self.current_page)
+            else:
+                self._load_dynamic_pages(0, end)
+                scroll.scroll_home(animate=False, force=True, immediate=True)
+        elif self.view_mode == ViewMode.IMAGE:
             self._sync_scroll_timer(active=False)
             self._reset_scroll_on_image_render = True
             md_widget.display = False
@@ -1725,17 +2072,9 @@ class PDFViewer(Widget):
             img_widget.display = True
             self._schedule_image_render()
             scroll.scroll_home(animate=False, force=True, immediate=True)
-        elif self.effective_scroll_mode == ScrollMode.PAGINATED:
+        else:
             self._sync_scroll_timer(active=False)
             self._show_paginated_page()
-        else:
-            self._sync_scroll_timer(active=True)
-            self._hide_image_widget()
-            spread_widget.display = False
-            md_widget.display = False
-            end = min(self.current_page + self._LOAD_AHEAD + 1, self._engine.page_count)
-            self._load_dynamic_pages(self.current_page, end)
-            scroll.scroll_home(animate=False)
 
     # ── Paginated helpers ────────────────────────────────────────
 
@@ -1814,6 +2153,20 @@ class PDFViewer(Widget):
 
     # ── Continuous-mode helpers ──────────────────────────────────
 
+    @staticmethod
+    def _release_dynamic_widget(widget: Widget) -> None:
+        release = getattr(widget, "release_resources", None)
+        if callable(release):
+            with suppress(Exception):
+                release()
+
+    def _pin_scroll_page(self, page: int) -> None:
+        try:
+            scroll = self.query_one("#pdf-scroll")
+            self._pinned_scroll_target = (page, round(scroll.scroll_y))
+        except Exception:
+            self._pinned_scroll_target = None
+
     def _clear_dynamic_pages(self) -> None:
         """Remove all dynamically mounted sep / page widgets."""
         scroll = self.query_one("#pdf-scroll")
@@ -1822,18 +2175,23 @@ class PDFViewer(Widget):
             self.query_one("#pdf-spread"),
             self.query_one("#pdf-image", TIImage),
         }
-        self._remove_dynamic_widgets(
-            [child for child in list(scroll.children) if child not in keep]
-        )
+        to_remove = [child for child in list(scroll.children) if child not in keep]
+        for child in to_remove:
+            self._release_dynamic_widget(child)
+        self._remove_dynamic_widgets(to_remove)
         self._loaded_pages.clear()
         self._loading_pages.clear()
         self._page_widgets.clear()
+        self._page_cell_sizes.clear()
         self._pending_scroll_target = None
+        self._pinned_scroll_target = None
+        self._last_continuous_render_width = 0
         self._scroll_load_seq += 1
+        self._continuous_res_seq += 1
         self._wake_refresh_waiters()
 
     def _load_dynamic_pages(self, start: int, end: int, scroll_to: int | None = None) -> None:
-        """Load and mount Markdown widgets for pages [start, end) asynchronously."""
+        """Load and mount page widgets for pages [start, end) asynchronously."""
         engine = self._engine
         if not engine or getattr(engine, "_closed", False) or engine.page_count <= 0:
             return
@@ -1852,18 +2210,28 @@ class PDFViewer(Widget):
             if scroll_to is not None and scroll_to in self._loaded_pages:
                 pair = self._page_widgets.get(scroll_to)
                 if pair is not None and pair[0].parent is not None:
-                    pair[0].scroll_visible(top=True, animate=False)
+                    self._compensating_scroll = True
+                    try:
+                        pair[0].scroll_visible(top=True, animate=False, immediate=True)
+                        self._pin_scroll_page(scroll_to)
+                    finally:
+                        self._compensating_scroll = False
             return
 
         self._loading_pages.update(pages_to_load)
         if scroll_to is not None:
             self._pending_scroll_target = scroll_to
         seq = self._scroll_load_seq
+        worker_fn = (
+            self._load_dynamic_image_pages_async
+            if self.view_mode == ViewMode.IMAGE
+            else self._load_dynamic_pages_async
+        )
         app.run_worker(
             cast(
                 Any,
                 partial(
-                    self._load_dynamic_pages_async,
+                    worker_fn,
                     engine,
                     pages_to_load,
                     seq,
@@ -1874,13 +2242,18 @@ class PDFViewer(Widget):
             group="pdf-continuous",
         )
 
-    def _is_continuous_load_stale(self, engine: PDFEngine, seq: int) -> bool:
+    def _is_continuous_load_stale(
+        self,
+        engine: PDFEngine,
+        seq: int,
+        mode: ViewMode = ViewMode.TEXT,
+    ) -> bool:
         return (
             seq != self._scroll_load_seq
             or self._engine is not engine
             or getattr(engine, "_closed", False)
             or not self.is_mounted
-            or self.view_mode != ViewMode.TEXT
+            or self.view_mode != mode
             or self.effective_scroll_mode != ScrollMode.CONTINUOUS
         )
 
@@ -2075,7 +2448,12 @@ class PDFViewer(Widget):
                     if seq == self._scroll_load_seq and self.is_mounted:
                         pair = self._page_widgets.get(target)
                         if pair is not None and pair[0].parent is not None:
-                            pair[0].scroll_visible(top=True, animate=False, immediate=True)
+                            self._compensating_scroll = True
+                            try:
+                                pair[0].scroll_visible(top=True, animate=False, immediate=True)
+                                self._pin_scroll_page(target)
+                            finally:
+                                self._compensating_scroll = False
 
                 if not await self._run_after_refresh(_scroll_later):
                     if self._pending_scroll_target == scroll_to:
@@ -2085,6 +2463,277 @@ class PDFViewer(Widget):
 
         if not self._is_continuous_load_stale(engine, seq):
             self._prefetch_adjacent()
+
+    async def _load_dynamic_image_pages_async(
+        self,
+        engine: PDFEngine,
+        pages_to_load: list[int],
+        seq: int,
+        scroll_to: int | None = None,
+    ) -> None:
+        """Mount zero-CLS pre-sized TIImage slots immediately, then rasterize off-thread."""
+        try:
+            while self._pending_removals:
+                rem, batch = self._pending_removals.pop(0)
+                if any(w.parent is not None for w in batch):
+                    await rem
+
+            if self._is_continuous_load_stale(engine, seq, ViewMode.IMAGE):
+                if scroll_to is not None and self._pending_scroll_target == scroll_to:
+                    self._pending_scroll_target = None
+                return
+
+            if any(p not in getattr(engine, "_aspect_cache", {}) for p in pages_to_load):
+
+                def _warm_aspects() -> None:
+                    for p in pages_to_load:
+                        if (
+                            seq != self._scroll_load_seq
+                            or self._engine is not engine
+                            or getattr(engine, "_closed", False)
+                        ):
+                            return
+                        engine.get_page_aspect_ratio(p)
+
+                await asyncio.to_thread(_warm_aspects)
+                if self._is_continuous_load_stale(engine, seq, ViewMode.IMAGE):
+                    if scroll_to is not None and self._pending_scroll_target == scroll_to:
+                        self._pending_scroll_target = None
+                    return
+
+            scroll = self.query_one("#pdf-scroll")
+            img_anchor_sentinel = self.query_one("#pdf-image", TIImage)
+            cols, rows = self._viewport_dimensions()
+            if rows <= 0:
+                rows = scroll.size.height
+            content_cols = self._stable_image_cols(cols, scroll) if cols > 0 else 0
+            render_width = self._get_image_render_width(spread=False, cols=cols)
+            preencode = bool(getattr(TIImage, "is_fast_tgp", False))
+            total_pages = engine.page_count
+
+            unloaded = [p for p in sorted(pages_to_load) if p not in self._loaded_pages]
+            mounted_all: list[int] = []
+            if unloaded:
+                existing_pages = sorted(self._loaded_pages)
+                grouped: list[tuple[int | None, list[int]]] = []
+                for p in unloaded:
+                    anchor_page = next((ep for ep in existing_pages if ep > p), None)
+                    if grouped and grouped[-1][0] == anchor_page:
+                        grouped[-1][1].append(p)
+                    else:
+                        grouped.append((anchor_page, [p]))
+
+                for anchor_page, group_pages in grouped:
+                    if self._is_continuous_load_stale(engine, seq, ViewMode.IMAGE):
+                        return
+                    anchor_widget: Widget | None = None
+                    before_widget: Widget = img_anchor_sentinel
+                    is_prepend = False
+                    if anchor_page is not None:
+                        pair = self._page_widgets.get(anchor_page)
+                        if pair is not None and pair[0].parent is scroll:
+                            anchor_widget = pair[0]
+                            before_widget = pair[0]
+                            is_prepend = anchor_page <= self.current_page or (
+                                bool(existing_pages) and group_pages[0] < existing_pages[0]
+                            )
+
+                    mounted_group: list[int] = []
+                    batch_widgets: list[Widget] = []
+                    for p in group_pages:
+                        if p in self._loaded_pages:
+                            continue
+                        w_p, h_p = self._compute_continuous_page_cell_size(
+                            p, cols, rows, content_cols
+                        )
+                        cached_img: Any = None
+                        if engine.is_image_cached(p, render_width):
+                            cached_img = engine.render_page_image(p, render_width)
+                            if preencode and isinstance(cached_img, PILImage.Image):
+                                encode_pil_png_base64(cached_img)
+                        sep_w = Static(
+                            f"── Page {p + 1} / {total_pages} ──",
+                            id=f"sep-{p}",
+                            classes="page-sep",
+                        )
+                        sep_w.styles.height = 1
+                        img_w = TIImage(
+                            cached_img,
+                            id=f"page-{p}",
+                            classes="page-image",
+                        )
+                        img_w.styles.width = w_p
+                        img_w.styles.height = h_p
+                        self._loaded_pages.add(p)
+                        self._page_widgets[p] = (sep_w, img_w)
+                        self._page_cell_sizes[p] = (w_p, h_p)
+                        mounted_group.append(p)
+                        mounted_all.append(p)
+                        batch_widgets.extend((sep_w, img_w))
+
+                    if not batch_widgets:
+                        continue
+
+                    self._sync_continuous_image_alignment(scroll, cols)
+                    added_height = (
+                        sum(2 + self._page_cell_sizes[p][1] for p in mounted_group)
+                        if (is_prepend and anchor_widget is not None)
+                        else 0
+                    )
+                    app = self._get_app()
+                    batch_ctx = app.batch_update() if app is not None else nullcontext()
+                    with batch_ctx:
+                        await scroll.mount_all(batch_widgets, before=before_widget)
+                        if self._is_continuous_load_stale(engine, seq, ViewMode.IMAGE):
+                            for w in batch_widgets:
+                                self._release_dynamic_widget(w)
+                            self._remove_dynamic_widgets(batch_widgets)
+                            batch_set = set(batch_widgets)
+                            for p in mounted_group:
+                                pair = self._page_widgets.get(p)
+                                if pair is not None and pair[0] in batch_set:
+                                    self._page_widgets.pop(p, None)
+                                    self._page_cell_sizes.pop(p, None)
+                                    self._loaded_pages.discard(p)
+                            return
+                        if added_height > 0:
+                            self._compensating_scroll = True
+                            try:
+                                cur_vs = scroll.virtual_size
+                                cur_reg = scroll.scrollable_content_region
+                                new_y = scroll.scroll_y + added_height
+                                scroll.virtual_size = Size(
+                                    max(cur_vs.width, cur_reg.width),
+                                    max(
+                                        cur_vs.height + added_height,
+                                        int(cur_reg.height + new_y),
+                                    ),
+                                )
+                                scroll._refresh_scrollbars()
+                                scroll.scroll_to(
+                                    y=new_y,
+                                    animate=False,
+                                    force=True,
+                                    immediate=True,
+                                )
+                            finally:
+                                self._compensating_scroll = False
+
+            if cols > 0:
+                self._last_image_width = cols
+                self._last_continuous_render_width = render_width
+                if rows > 0:
+                    self._last_viewport_height = rows
+
+            if scroll_to is not None:
+                if scroll_to in self._loaded_pages:
+                    ordered_now = sorted(self._loaded_pages)
+                    est_top = (
+                        0
+                        if (ordered_now and scroll_to == ordered_now[0])
+                        else 1
+                        + sum(
+                            2 + self._page_cell_sizes[p][1]
+                            for p in ordered_now
+                            if p < scroll_to and p in self._page_cell_sizes
+                        )
+                    )
+                    total_h = sum(
+                        2 + self._page_cell_sizes[p][1]
+                        for p in ordered_now
+                        if p in self._page_cell_sizes
+                    )
+                    self._compensating_scroll = True
+                    try:
+                        cur_reg = scroll.scrollable_content_region
+                        scroll.virtual_size = Size(
+                            max(scroll.virtual_size.width, cur_reg.width),
+                            max(total_h, cur_reg.height + est_top),
+                        )
+                        scroll._refresh_scrollbars()
+                        scroll.scroll_to(
+                            y=max(0, min(max(0, total_h - max(1, rows)), est_top)),
+                            animate=False,
+                            force=True,
+                            immediate=True,
+                        )
+                        self._pin_scroll_page(scroll_to)
+                    finally:
+                        self._compensating_scroll = False
+
+                    def _scroll_img_later(target: int = scroll_to) -> None:
+                        if self._pending_scroll_target == target:
+                            self._pending_scroll_target = None
+                        if seq == self._scroll_load_seq and self.is_mounted:
+                            pair = self._page_widgets.get(target)
+                            if pair is not None and pair[0].parent is not None:
+                                self._compensating_scroll = True
+                                try:
+                                    pair[0].scroll_visible(top=True, animate=False, immediate=True)
+                                    self._pin_scroll_page(target)
+                                finally:
+                                    self._compensating_scroll = False
+
+                    if not await self._run_after_refresh(_scroll_img_later):
+                        if self._pending_scroll_target == scroll_to:
+                            self._pending_scroll_target = None
+                elif self._pending_scroll_target == scroll_to:
+                    self._pending_scroll_target = None
+
+            anchor = scroll_to if scroll_to is not None else self.current_page
+            uncached_pages = sorted(
+                (
+                    p
+                    for p in mounted_all
+                    if p in self._page_widgets
+                    and getattr(self._page_widgets[p][1], "image", None) is None
+                ),
+                key=lambda p: (abs(p - anchor), p),
+            )
+
+            def _render_single(page_num: int, rw: int) -> Any:
+                img = engine.render_page_image(page_num, rw)
+                if preencode and isinstance(img, PILImage.Image):
+                    encode_pil_png_base64(img)
+                return img
+
+            for p in uncached_pages:
+                if self._is_continuous_load_stale(engine, seq, ViewMode.IMAGE):
+                    return
+                pair = self._page_widgets.get(p)
+                if pair is None or pair[1].parent is None:
+                    continue
+                cur_cols, _ = self._viewport_dimensions()
+                cur_rw = self._get_image_render_width(
+                    spread=False, cols=cur_cols if cur_cols > 0 else cols
+                )
+                try:
+                    pil_img = await asyncio.to_thread(_render_single, p, cur_rw)
+                except Exception:
+                    if self._engine is not engine or getattr(engine, "_closed", False):
+                        return
+                    raise
+                if self._is_continuous_load_stale(engine, seq, ViewMode.IMAGE):
+                    return
+                pair = self._page_widgets.get(p)
+                if pair is not None and pair[1].parent is not None:
+                    cast(Any, pair[1]).image = pil_img
+                    if cur_cols > 0:
+                        self._last_image_width = cur_cols
+                        self._last_continuous_render_width = cur_rw
+
+            self._evict_far_pages()
+            if not self._is_continuous_load_stale(engine, seq, ViewMode.IMAGE):
+                self._prefetch_adjacent()
+        except Exception:
+            if scroll_to is not None and self._pending_scroll_target == scroll_to:
+                self._pending_scroll_target = None
+            if self._engine is not engine or getattr(engine, "_closed", False):
+                return
+            raise
+        finally:
+            if seq == self._scroll_load_seq:
+                self._loading_pages.difference_update(pages_to_load)
 
     async def _compensate_prepend_scroll_async(
         self,
@@ -2104,11 +2753,15 @@ class PDFViewer(Widget):
                 else:
                     added_height = self._widgets_layout_height(batch)
                 if added_height > 0:
-                    scroll.scroll_to(
-                        y=scroll.scroll_y + added_height,
-                        animate=False,
-                        immediate=True,
-                    )
+                    self._compensating_scroll = True
+                    try:
+                        scroll.scroll_to(
+                            y=scroll.scroll_y + added_height,
+                            animate=False,
+                            immediate=True,
+                        )
+                    finally:
+                        self._compensating_scroll = False
 
         await self._run_after_refresh(_compensate)
 
@@ -2141,64 +2794,104 @@ class PDFViewer(Widget):
         self._pending_removals.append((scroll.remove_children(batch), batch))
 
     def _evict_far_pages(self) -> None:
-        """Evict dynamically mounted pages outside [current_page - 10, current_page + 15]."""
-        if len(self._loaded_pages) <= 30:
+        """Evict dynamically mounted pages outside the active continuous window."""
+        is_image = self.view_mode == ViewMode.IMAGE
+        max_window = self._IMAGE_MAX_LOADED_PAGES if is_image else 30
+        if len(self._loaded_pages) <= max_window:
             return
-        min_keep = self.current_page - 10
-        max_keep = self.current_page + 15
+        min_keep = self.current_page - (4 if is_image else 10)
+        max_keep = self.current_page + (6 if is_image else 15)
         to_evict = sorted(p for p in self._loaded_pages if p < min_keep or p > max_keep)
         if not to_evict:
             return
         widgets: list[Widget] = []
         top_removed: list[Widget] = []
+        top_image_fallback_height = 0
         for p in to_evict:
             pair = self._page_widgets.pop(p, None)
+            cell_size = self._page_cell_sizes.pop(p, None)
             if pair is not None:
                 widgets.extend(pair)
                 if p < self.current_page:
                     top_removed.extend(pair)
+                    if cell_size is not None:
+                        top_image_fallback_height += 2 + cell_size[1]
             self._loaded_pages.discard(p)
         if top_removed or widgets:
             app = self._get_app()
             batch_ctx = app.batch_update() if app is not None else nullcontext()
             with batch_ctx:
-                removed_height = self._widgets_layout_height(top_removed) if top_removed else 0
-                # remove_children() detaches asynchronously; hide now so any frame
-                # painted before the prune completes already excludes these widgets
-                # and matches the compensated scroll offset.
+                measured_top = self._widgets_layout_height(top_removed) if top_removed else 0
+                removed_height = (
+                    measured_top
+                    if measured_top > 0
+                    else (top_image_fallback_height if is_image else 0)
+                )
+                # remove_children() detaches asynchronously; hide and release graphics
+                # resources now so any frame painted before prune completes excludes
+                # these widgets and frees GPU/PIL memory immediately.
                 for w in widgets:
+                    self._release_dynamic_widget(w)
                     w.display = False
                 if removed_height > 0:
                     try:
                         scroll = self.query_one("#pdf-scroll")
-                        scroll.scroll_to(
-                            y=max(0.0, scroll.scroll_y - removed_height),
-                            animate=False,
-                            immediate=True,
-                        )
+                        self._compensating_scroll = True
+                        try:
+                            scroll.scroll_to(
+                                y=max(0.0, scroll.scroll_y - removed_height),
+                                animate=False,
+                                immediate=True,
+                            )
+                            if self._pinned_scroll_target is not None:
+                                self._pinned_scroll_target = (
+                                    self._pinned_scroll_target[0],
+                                    round(scroll.scroll_y),
+                                )
+                        finally:
+                            self._compensating_scroll = False
                     except NoMatches:
                         pass
                 self._remove_dynamic_widgets(widgets)
 
     # ── Scroll-driven page loading (CONTINUOUS only) ─────────────
 
+    def _on_container_scrolled(self) -> None:
+        if (
+            self._compensating_scroll
+            or self._scroll_check_scheduled
+            or not self.is_mounted
+            or self.effective_scroll_mode != ScrollMode.CONTINUOUS
+            or self._scroll_timer is None
+            or self._scroll_timer._task is None
+            or not self._scroll_timer._active.is_set()
+        ):
+            return
+        self._scroll_check_scheduled = True
+        if not self.call_after_refresh(self._run_scheduled_scroll_check):
+            self._scroll_check_scheduled = False
+
+    def _run_scheduled_scroll_check(self) -> None:
+        self._scroll_check_scheduled = False
+        self._check_scroll()
+
     def _check_scroll(self) -> None:
-        """Periodic: track visible page, load-ahead at both ends, and evict far pages."""
+        """Track visible page, load-ahead at both ends, and evict far pages."""
         try:
             if (
                 not self.is_mounted
                 or not self._engine
                 or self._engine.page_count <= 0
-                or self.view_mode != ViewMode.TEXT
                 or self.effective_scroll_mode != ScrollMode.CONTINUOUS
                 or not self._loaded_pages
             ):
                 return
 
+            is_image = self.view_mode == ViewMode.IMAGE
             if (
                 not self._pending_render
                 and self._pending_scroll_target is None
-                and not self._loading_pages
+                and (is_image or not self._loading_pages)
             ):
                 self._update_visible_page()
 
@@ -2206,24 +2899,41 @@ class PDFViewer(Widget):
             if self._pending_scroll_target is None:
                 min_loaded = min(self._loaded_pages)
                 max_loaded = max(self._loaded_pages)
+                ahead = self._continuous_load_ahead()
+                if is_image:
+                    margin = max(24, scroll.size.height * 2)
+                    need_down = (
+                        scroll.max_scroll_y - scroll.scroll_y <= margin
+                        or self.current_page >= max_loaded - 1
+                    )
+                    need_up = self.current_page <= min_loaded + 1 or (
+                        self.current_page <= min_loaded + 2 and scroll.scroll_y <= margin
+                    )
+                else:
+                    need_down = (
+                        scroll.max_scroll_y > 0 and scroll.scroll_y >= scroll.max_scroll_y * 0.7
+                    )
+                    need_up = self.current_page <= min_loaded + 3 and scroll.scroll_y <= max(
+                        12, scroll.size.height
+                    )
+
                 if (
-                    scroll.max_scroll_y > 0
-                    and scroll.scroll_y >= scroll.max_scroll_y * 0.7
+                    need_down
                     and max_loaded < self._engine.page_count - 1
                     and not any(p >= max_loaded for p in self._loading_pages)
                 ):
                     next_end = min(
-                        max_loaded + self._LOAD_AHEAD + 1,
+                        max_loaded + ahead + 1,
                         self._engine.page_count,
                     )
                     self._load_dynamic_pages(max_loaded + 1, next_end)
 
                 if (
-                    scroll.scroll_y <= 5
+                    need_up
                     and min_loaded > 0
                     and not any(p <= min_loaded for p in self._loading_pages)
                 ):
-                    prev_start = max(0, min_loaded - self._LOAD_AHEAD)
+                    prev_start = max(0, min_loaded - ahead)
                     self._load_dynamic_pages(prev_start, min_loaded)
 
             if not self._loading_pages:
@@ -2232,23 +2942,57 @@ class PDFViewer(Widget):
             return
 
     def _update_visible_page(self) -> None:
-        """Determine which page is at the top of the viewport."""
-        if not self._loaded_pages:
+        """Determine which page is currently active in the continuous viewport."""
+        if not self._loaded_pages or not self._engine:
             return
         scroll = self.query_one("#pdf-scroll")
-        viewport_top = scroll.region.y
+        if scroll.region.height <= 0:
+            return
 
-        best = min(self._loaded_pages)
-        for p in sorted(self._loaded_pages):
+        if self._pinned_scroll_target is not None:
+            pinned_page, pinned_y = self._pinned_scroll_target
+            if pinned_page in self._loaded_pages and round(scroll.scroll_y) == pinned_y:
+                if self.current_page != pinned_page:
+                    self.current_page = pinned_page
+                return
+            self._pinned_scroll_target = None
+
+        viewport_top = scroll.region.y
+        ordered = sorted(self._loaded_pages)
+        last_doc_page = self._engine.page_count - 1
+        if (
+            ordered[-1] == last_doc_page
+            and scroll.max_scroll_y > 0
+            and scroll.scroll_y >= scroll.max_scroll_y - 1
+        ):
+            last_pair = self._page_widgets.get(last_doc_page)
+            if (
+                last_pair is not None
+                and last_pair[0].region.height > 0
+                and last_pair[0].region.y < scroll.region.bottom
+            ):
+                if self.current_page != last_doc_page:
+                    self.current_page = last_doc_page
+                return
+
+        if self.view_mode == ViewMode.IMAGE and scroll.scroll_y > 0:
+            threshold = viewport_top + min(8, max(2, scroll.region.height // 4))
+        else:
+            threshold = viewport_top + 2
+
+        best = ordered[0]
+        saw_laid_out = False
+        for p in ordered:
             pair = self._page_widgets.get(p)
-            if pair is None:
+            if pair is None or pair[0].region.height <= 0:
                 continue
-            if pair[0].region.y <= viewport_top + 2:
+            saw_laid_out = True
+            if pair[0].region.y <= threshold:
                 best = p
             else:
                 break
 
-        if best != self.current_page:
+        if saw_laid_out and best != self.current_page:
             self.current_page = best
 
     # ── Image & spread rendering ─────────────────────────────────
@@ -2354,6 +3098,7 @@ class PDFViewer(Widget):
                 seq != self._image_render_seq
                 or self._engine is not engine
                 or self.view_mode != ViewMode.IMAGE
+                or self.effective_scroll_mode != ScrollMode.PAGINATED
                 or self.get_visible_pages() != visible
             ):
                 return
@@ -2420,6 +3165,7 @@ class PDFViewer(Widget):
                     and not getattr(self._engine, "_closed", False)
                     and self._engine.page_count > 0
                     and self.view_mode == ViewMode.IMAGE
+                    and self.effective_scroll_mode == ScrollMode.PAGINATED
                     and (follow_app := self._get_app()) is not None
                 ):
                     follow_app.call_later(self._flush_pending_image_render)
@@ -2433,6 +3179,7 @@ class PDFViewer(Widget):
         if (
             self._image_render_in_flight
             or self.view_mode != ViewMode.IMAGE
+            or self.effective_scroll_mode != ScrollMode.PAGINATED
             or self._engine is None
             or getattr(self._engine, "_closed", False)
             or self._engine.page_count <= 0
@@ -2517,13 +3264,13 @@ class PDFViewer(Widget):
         if self._get_app() is None:
             return
 
-        if self.view_mode == ViewMode.IMAGE:
+        if self.effective_scroll_mode == ScrollMode.CONTINUOUS:
+            self._scroll_to_loaded_page(self.current_page)
+        elif self.view_mode == ViewMode.IMAGE:
             self._schedule_image_render()
             self.query_one("#pdf-scroll").scroll_home(animate=False, force=True, immediate=True)
-        elif self.effective_scroll_mode == ScrollMode.PAGINATED:
-            self._show_paginated_page()
         else:
-            self._scroll_to_loaded_page(self.current_page)
+            self._show_paginated_page()
 
     # ── Cooperative prefetch ─────────────────────────────────────
 
@@ -2573,9 +3320,7 @@ class PDFViewer(Widget):
 
         eff_layout = self.effective_layout
         is_continuous = (
-            mode == ViewMode.TEXT
-            and self.scroll_mode == ScrollMode.CONTINUOUS
-            and eff_layout == PageLayout.SINGLE
+            self.scroll_mode == ScrollMode.CONTINUOUS and eff_layout == PageLayout.SINGLE
         )
 
         if mode == ViewMode.IMAGE:
@@ -2632,12 +3377,24 @@ class PDFViewer(Widget):
                             return
                 return
 
-            page = self.current_page
-            img_candidates = [
-                p
-                for offset in (1, -1, 2, -2, 3, -3)
-                if 0 <= (p := page + offset) < total
-            ][: max(0, max_cached - 1)]
+            if is_continuous and self._loaded_pages:
+                min_l = min(self._loaded_pages)
+                max_l = max(self._loaded_pages)
+                raw_candidates = [max_l + 1, min_l - 1, max_l + 2, min_l - 2]
+                img_candidates = [
+                    p
+                    for p in raw_candidates
+                    if 0 <= p < total
+                    and p not in self._loaded_pages
+                    and p not in self._loading_pages
+                ][: max(0, max_cached - len(self._loaded_pages) - 1)]
+            else:
+                page = self.current_page
+                img_candidates = [
+                    p
+                    for offset in (1, -1, 2, -2, 3, -3)
+                    if 0 <= (p := page + offset) < total
+                ][: max(0, max_cached - 1)]
             for p in img_candidates:
                 rw, ta = self._image_render_params((p,), cols, rows)
                 cached = (
@@ -2907,7 +3664,9 @@ class PDFViewer(Widget):
     def first_page(self) -> None:
         if not self._engine or self._engine.page_count <= 0:
             return
-        if self.current_page == 0:
+        if self.current_page == 0 and (
+            self.effective_scroll_mode != ScrollMode.CONTINUOUS or 0 in self._loaded_pages
+        ):
             scroll = self.query_one("#pdf-scroll")
             if isinstance(scroll, _ReaderScrollContainer):
                 scroll.clear_pre_resize_ratios()
@@ -2916,6 +3675,7 @@ class PDFViewer(Widget):
                 immediate=True,
                 x_axis=scroll.scroll_y == 0,
             )
+            self._pin_scroll_page(0)
             return
         self.go_to_page(0)
 
@@ -2923,7 +3683,9 @@ class PDFViewer(Widget):
         if not self._engine or self._engine.page_count <= 0:
             return
         target = self._spread_anchor(self._engine.page_count - 1)
-        if self.current_page == target:
+        if self.current_page == target and (
+            self.effective_scroll_mode != ScrollMode.CONTINUOUS or target in self._loaded_pages
+        ):
             scroll = self.query_one("#pdf-scroll")
             if isinstance(scroll, _ReaderScrollContainer):
                 scroll.clear_pre_resize_ratios()
@@ -2932,6 +3694,7 @@ class PDFViewer(Widget):
                 immediate=True,
                 x_axis=scroll.is_vertical_scroll_end,
             )
+            self._pin_scroll_page(target)
             return
         self.go_to_page(target)
 
@@ -3011,6 +3774,17 @@ class PDFViewer(Widget):
             or self.view_mode != ViewMode.IMAGE
             or not self.is_mounted
         ):
+            return
+        if self.effective_scroll_mode == ScrollMode.CONTINUOUS:
+            cols, rows = self._viewport_dimensions()
+            app = self._get_app()
+            if app is not None:
+                with app.batch_update():
+                    self._reflow_continuous_images(cols, rows)
+                    with suppress(Exception):
+                        self.query_one("#pdf-scroll").refresh()
+            else:
+                self._reflow_continuous_images(cols, rows)
             return
         try:
             img_widget = self.query_one("#pdf-image", TIImage)
@@ -3214,14 +3988,47 @@ class PDFViewer(Widget):
         if page not in self._loaded_pages:
             self._clear_dynamic_pages()
             self.query_one("#pdf-content", Markdown).display = False
-            start = max(0, page - 1)
-            end = min(page + self._LOAD_AHEAD + 1, self._engine.page_count)
+            self._hide_image_widget()
+            scroll = self.query_one("#pdf-scroll")
+            self._compensating_scroll = True
+            try:
+                scroll.scroll_to(y=0, animate=False, force=True, immediate=True)
+            finally:
+                self._compensating_scroll = False
+            back_pad = 2 if self.view_mode == ViewMode.IMAGE else 1
+            ahead = self._continuous_load_ahead()
+            start = max(0, page - back_pad)
+            end = min(page + ahead + 1, self._engine.page_count)
             self._load_dynamic_pages(start, end, scroll_to=page)
             return
 
         pair = self._page_widgets.get(page)
         if pair is not None and pair[0].parent is not None:
-            pair[0].scroll_visible(top=True, animate=False)
+            self._compensating_scroll = True
+            try:
+                pair[0].scroll_visible(top=True, animate=False, immediate=True)
+                self._pin_scroll_page(page)
+            finally:
+                self._compensating_scroll = False
+        if self.view_mode == ViewMode.IMAGE:
+            min_loaded = min(self._loaded_pages)
+            max_loaded = max(self._loaded_pages)
+            ahead = self._continuous_load_ahead()
+            if (
+                page >= max_loaded - 1
+                and max_loaded < self._engine.page_count - 1
+                and not any(p >= max_loaded for p in self._loading_pages)
+            ):
+                self._load_dynamic_pages(
+                    max_loaded + 1,
+                    min(max_loaded + ahead + 1, self._engine.page_count),
+                )
+            elif (
+                page <= min_loaded + 1
+                and min_loaded > 0
+                and not any(p <= min_loaded for p in self._loading_pages)
+            ):
+                self._load_dynamic_pages(max(0, min_loaded - ahead), min_loaded)
         self._prefetch_adjacent()
 
     def get_current_text(self) -> str:
