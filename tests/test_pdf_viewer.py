@@ -54,6 +54,13 @@ class _ViewerApp(App):
         yield PDFViewer()
 
 
+async def _wait_for_zoom_flush(pilot, viewer: PDFViewer, timeout: float = 2.0) -> None:
+    deadline = asyncio.get_running_loop().time() + timeout
+    while viewer._zoom_timer is not None and asyncio.get_running_loop().time() < deadline:
+        await pilot.pause(0.02)
+    await pilot.pause()
+
+
 class TestPDFViewerZeroPage:
     def test_zero_page_engine_shows_empty_state_safely(self) -> None:
         calls: list[int] = []
@@ -390,19 +397,19 @@ class TestPDFViewerNarrowZoomAndJumpHistory:
 
                         # Switch to FIT-W and step smoothly down by 5% until snapping back to FIT-P
                         viewer.toggle_fit_mode()
-                        await pilot.pause(0.1)
+                        await _wait_for_zoom_flush(pilot, viewer)
                         assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
 
                         for expected_scale in (0.95, 0.9, 0.85, 0.8, 0.75, 0.7, 0.65):
                             viewer.zoom_out()
-                            await pilot.pause(0.1)
+                            await _wait_for_zoom_flush(pilot, viewer)
                             assert viewer._zoom_scale == expected_scale
                             expected_cols = min(48, int(round(50 * expected_scale)))
                             assert img_widget.styles.width.value == expected_cols
 
                         # Next step falls below FIT-P (~0.64) -> snaps cleanly back to FIT-P
                         viewer.zoom_out()
-                        await pilot.pause(0.1)
+                        await _wait_for_zoom_flush(pilot, viewer)
                         assert viewer._zoom_mode == ZoomMode.FIT_PAGE
                         assert img_widget.region.width == fit_p_width
 
@@ -639,6 +646,11 @@ class TestPhase1ReadableWidthAndImageFit:
                         await pilot.pause()
                         assert viewer._zoom_mode == ZoomMode.FIT_PAGE
 
+                        # Drain/stop background page-1 prefetch so spy_render only observes zoom.
+                        viewer._stop_timers()
+                        await app.workers.wait_for_complete()
+                        viewer._stop_timers()
+
                         # Smooth 5% CSS/TGP zoom_in from portrait FIT-P to FIT-W (zero re-rasterization)
                         with patch.object(
                             engine,
@@ -660,13 +672,13 @@ class TestPhase1ReadableWidthAndImageFit:
                                 0.95,
                             ):
                                 viewer.zoom_in()
-                                await pilot.pause(0.1)
+                                await _wait_for_zoom_flush(pilot, viewer)
                                 assert viewer._zoom_mode == ZoomMode.CUSTOM
                                 assert viewer._zoom_scale == expected_scale
                                 assert img.region.width > prev_w
                                 prev_w = img.region.width
                             viewer.zoom_in()
-                            await pilot.pause(0.1)
+                            await _wait_for_zoom_flush(pilot, viewer)
                             assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
                             assert indicator.zoom_label == "FIT-W"
                             assert spy_render.call_count == 0
@@ -674,7 +686,7 @@ class TestPhase1ReadableWidthAndImageFit:
                         # Repeated '+' beyond FIT-W stays bounded cleanly with zero crash
                         for _ in range(15):
                             viewer.zoom_in()
-                        await pilot.pause(0.1)
+                        await _wait_for_zoom_flush(pilot, viewer)
                         assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
 
                         # TGP 290-cell safety clamp protects oversized viewports vertically & horizontally
@@ -687,12 +699,12 @@ class TestPhase1ReadableWidthAndImageFit:
 
                         # 'f' toggles cleanly between FIT-W and FIT-P
                         viewer.toggle_fit_mode()
-                        await pilot.pause(0.1)
+                        await _wait_for_zoom_flush(pilot, viewer)
                         assert viewer._zoom_mode == ZoomMode.FIT_PAGE
                         assert indicator.zoom_label == "FIT-P"
 
                         viewer.toggle_fit_mode()
-                        await pilot.pause(0.1)
+                        await _wait_for_zoom_flush(pilot, viewer)
                         assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
 
                         # Ultra-wide panorama fits width in FIT-P and supports FIT-H panning
@@ -747,10 +759,11 @@ class TestPhase1ReadableWidthAndImageFit:
                         ) as spy_styles:
                             for _ in range(14):
                                 viewer.zoom_in()
-                                await pilot.pause(0.001)
                             # Indicator updates immediately while style flush waits for debounce
+                            assert spy_styles.call_count == 0
+                            assert viewer._zoom_timer is not None
                             assert viewer.query_one(PageIndicator).zoom_label == "FIT-W"
-                            await pilot.pause(0.12)
+                            await _wait_for_zoom_flush(pilot, viewer)
                             assert spy_styles.call_count == 1
                 finally:
                     engine.close()
@@ -990,20 +1003,21 @@ class TestPhase2SpreadLayout:
 
                         # Narrow to 95 cols (< TEXT 110, >= IMAGE 75): keeps SPREAD, keeps full vertical height,
                         # and shrinks horizontally immediately without overflow
-                        viewer.styles.width = 95
-                        await pilot.pause(0.02)
-                        assert viewer._resize_timer is not None
-                        assert viewer.effective_layout == PageLayout.SPREAD
-                        assert viewer.get_visible_pages() == (1, 2)
-                        assert scroll.max_scroll_x == 0
-                        assert scroll.max_scroll_y == 0
-                        assert img_widget.region.width == 94
-                        assert img_widget.region.height == scroll.size.height == 44
+                        with patch.object(viewer, "_TGP_RESIZE_THROTTLE", 10.0):
+                            viewer.styles.width = 95
+                            await pilot.pause()
+                            assert viewer._resize_timer is not None
+                            assert viewer.effective_layout == PageLayout.SPREAD
+                            assert viewer.get_visible_pages() == (1, 2)
+                            assert scroll.max_scroll_x == 0
+                            assert scroll.max_scroll_y == 0
+                            assert img_widget.region.width == 94
+                            assert img_widget.region.height == scroll.size.height == 44
 
-                        # Quick widen back before 0.15s debounce cancels stale timer & restores width
-                        viewer.styles.width = "1fr"
-                        await pilot.pause(0.02)
-                        assert viewer._resize_timer is None
+                            # Quick widen back before resize throttle fires cancels stale timer & restores width
+                            viewer.styles.width = "1fr"
+                            await pilot.pause()
+                            assert viewer._resize_timer is None
                         await pilot.pause(0.2)
                         await app.workers.wait_for_complete()
                         assert viewer._last_image_width == 140
@@ -1556,7 +1570,8 @@ class TestAuditOptimizationGuardrails:
                         assert viewer._prefetch_timer is not None
 
                     # Let the chained timer warm page 1 cleanly.
-                    await pilot.pause(0.08)
+                    await pilot.pause(0.15)
+                    await pilot.pause()
                     await app.workers.wait_for_complete()
                     assert engine.is_page_cached(1)
                 finally:

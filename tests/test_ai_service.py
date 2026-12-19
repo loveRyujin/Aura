@@ -1076,7 +1076,7 @@ class TestAuditAIOptimizations:
                 sidebar.begin_ai_response("model/[v1]")
                 line = "Paragraph text with [brackets] and trailing \\\n"
                 sidebar.append_ai_token(line * 45)  # ~2070 chars
-                await asyncio.sleep(0.06)
+                await asyncio.sleep(0.12)
                 await pilot.pause()
 
                 stream_bubbles = list(sidebar.query(_StreamingBubble))
@@ -1112,7 +1112,7 @@ class TestAuditAIOptimizations:
                 # Extreme unbroken single line (>8 KB) falls back to splitting without hanging
                 sidebar.begin_ai_response("model")
                 sidebar.append_ai_token(("word " * 2000).strip())  # ~10 KB, no '\n'
-                await asyncio.sleep(0.06)
+                await asyncio.sleep(0.12)
                 await pilot.pause()
                 sb_extreme = sidebar.query_one(_StreamingBubble)
                 assert len(list(sb_extreme.query(Static))) >= 2

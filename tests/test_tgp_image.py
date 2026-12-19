@@ -298,10 +298,19 @@ class TestFastTGPImage:
                             await pilot.pause()
                             assert len(batches) == 1
 
+                            async def _wait_zoom_flush(timeout: float = 2.0) -> None:
+                                deadline = asyncio.get_running_loop().time() + timeout
+                                while (
+                                    viewer._zoom_timer is not None
+                                    and asyncio.get_running_loop().time() < deadline
+                                ):
+                                    await pilot.pause(0.01)
+                                await pilot.pause()
+
                             # FIT-P -> FIT-W settles in 1 placement update with scrollbar reserved (119 cols, max_scroll_x == 0)
                             batches.clear()
                             viewer.toggle_fit_mode()
-                            await pilot.pause(0.06)
+                            await _wait_zoom_flush()
                             scroll = viewer.query_one("#pdf-scroll")
                             assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
                             assert scroll.max_scroll_x == 0
@@ -315,7 +324,7 @@ class TestFastTGPImage:
                             batches.clear()
                             for _ in range(4):
                                 viewer.zoom_out()
-                                await pilot.pause(0.04)
+                                await _wait_zoom_flush()
                             all_cmds = [_parse_tgp_cmd(s) for batch in batches for s in batch]
                             assert all_cmds
                             assert all(p.get("a") != "t" for p, _ in all_cmds)
@@ -454,7 +463,13 @@ class TestFastTGPImage:
                                 prev_state = (img.region.x, img.region.width, img.region.height)
                                 frames.clear()
                                 action()
-                                await pilot.pause(0.05)
+                                deadline = asyncio.get_running_loop().time() + 2.0
+                                while (
+                                    viewer._zoom_timer is not None
+                                    and asyncio.get_running_loop().time() < deadline
+                                ):
+                                    await pilot.pause(0.01)
+                                await pilot.pause()
                                 target_state = (img.region.x, img.region.width, img.region.height)
                                 assert target_state != prev_state
                                 changed = [

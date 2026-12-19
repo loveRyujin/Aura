@@ -266,7 +266,7 @@ class TestAuraAppIntegration:
                         if app._open_worker:
                             await app._open_worker.wait()
                         await pilot.pause()
-                        await asyncio.sleep(0.05)
+                        await app.workers.wait_for_complete()
                         await pilot.pause()
 
                         sidebar = app.query_one(AISidebar)
@@ -288,7 +288,7 @@ class TestAuraAppIntegration:
                         ai_input.value = "/summary"
                         sidebar._handle_input_submit()
                         await pilot.pause()
-                        await asyncio.sleep(0.05)
+                        await app.workers.wait_for_complete()
                         await pilot.pause()
 
                         assert len(captured_calls) == 1
@@ -321,7 +321,8 @@ class TestAuraAppIntegration:
                     search_input = app.screen.query_one("#search-input", Input)
                     search_input.value = "page_3"
                     await pilot.press("enter")
-                    await asyncio.sleep(0.1)
+                    await pilot.pause()
+                    await app.workers.wait_for_complete()
                     await pilot.pause()
 
                     results_lv = app.screen.query_one("#search-results", ListView)
@@ -451,9 +452,10 @@ class TestAuraAppIntegration:
                     await pilot.pause()
                     assert viewer.current_page == 5
 
-                    await pilot.press("g")
-                    await pilot.press("g")
-                    await pilot.pause()
+                    with patch("aura.app._G_CHORD_TIMEOUT", 60.0):
+                        await pilot.press("g")
+                        await pilot.press("g")
+                        await pilot.pause()
                     assert viewer.current_page == 0
 
                     # Jump history Ctrl+o / Ctrl+i
@@ -467,7 +469,7 @@ class TestAuraAppIntegration:
 
                     # Single g opens GoToPageScreen after chord timeout
                     await pilot.press("g")
-                    await asyncio.sleep(0.3)
+                    await asyncio.sleep(0.4)
                     await pilot.pause()
                     assert isinstance(app.screen, GoToPageScreen)
                     await pilot.press("escape")
@@ -520,7 +522,8 @@ class TestAuraAppIntegration:
                     # Invalid regex reports error without crashing
                     search_input.value = "[bad"
                     await pilot.press("enter")
-                    await asyncio.sleep(0.1)
+                    await pilot.pause()
+                    await app.workers.wait_for_complete()
                     await pilot.pause()
                     err_label = app.screen.query_one("#no-results", Label)
                     assert err_label.display is True
@@ -529,7 +532,8 @@ class TestAuraAppIntegration:
                     # Valid case-sensitive regex matches only pages 1 and 3 (not lowercase page 2)
                     search_input.value = r"Match_\d+"
                     await pilot.press("enter")
-                    await asyncio.sleep(0.1)
+                    await pilot.pause()
+                    await app.workers.wait_for_complete()
                     await pilot.pause()
 
                     results_lv = app.screen.query_one("#search-results", ListView)
@@ -722,7 +726,8 @@ class TestAuraAppIntegration:
                         await pilot.pause()
                         ai_input.value = "Where is page_4?"
                         sidebar._handle_input_submit()
-                        await asyncio.sleep(0.05)
+                        await pilot.pause()
+                        await app.workers.wait_for_complete()
                         await pilot.pause()
 
                         assert "Book chunk from page four" in calls[-1]["rag_context"]
@@ -746,7 +751,8 @@ class TestAuraAppIntegration:
                         sidebar.action_cycle_scope()
                         ai_input.value = "Summarize section"
                         sidebar._handle_input_submit()
-                        await asyncio.sleep(0.05)
+                        await pilot.pause()
+                        await app.workers.wait_for_complete()
                         await pilot.pause()
                         assert "page_1" in calls[-1]["page_context"]
                         assert "page_2" in calls[-1]["page_context"]
@@ -757,7 +763,8 @@ class TestAuraAppIntegration:
                         # /vision renders current page image and sends data URL
                         ai_input.value = "/vision explain diagram"
                         sidebar._handle_input_submit()
-                        await asyncio.sleep(0.08)
+                        await pilot.pause()
+                        await app.workers.wait_for_complete()
                         await pilot.pause()
                         assert calls[-1]["kwargs"]["image_data_url"].startswith(
                             "data:image/png;base64,"
@@ -879,7 +886,8 @@ class TestAuraAppIntegration:
                     ai_input = sidebar.query_one("#ai-input", ChatInput)
                     ai_input.value = "Summarize page 1"
                     sidebar._handle_input_submit()
-                    await asyncio.sleep(0.08)
+                    await pilot.pause()
+                    await app.workers.wait_for_complete()
                     await pilot.pause()
 
                     pin_chip = sidebar.query_one(PinChip)
@@ -1008,7 +1016,8 @@ class TestAuraAppIntegration:
                     ai_input = sidebar.query_one("#ai-input", ChatInput)
                     ai_input.value = "/vision inspect chart"
                     sidebar._handle_input_submit()
-                    await asyncio.sleep(0.05)
+                    await pilot.pause()
+                    await app.workers.wait_for_complete()
                     await pilot.pause()
                     err_bubbles = [b for b in sidebar.query(".error-msg")]
                     assert len(err_bubbles) == 1
@@ -1697,6 +1706,7 @@ class TestAuraAppIntegration:
                         exists=True, ready=True, stale=False, chunk_count=4
                     ),
                 ),
+                patch("aura.app._PROGRESS_SAVE_DELAY", 60.0),
             ):
                 app = AuraApp(file_path=pdf_path, config=config)
                 async with app.run_test() as pilot:

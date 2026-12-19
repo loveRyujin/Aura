@@ -413,6 +413,7 @@ class TestPDFViewerAsyncAndEviction:
                         viewer.on_resize(Resize(Size(100, 30), Size(100, 30), Size(100, 30)))
                         viewer.on_resize(Resize(Size(120, 30), Size(120, 30), Size(120, 30)))
                         await pilot.pause(0.25)
+                        await pilot.pause()
                         mock_sched.assert_called_once()
                     engine.close()
 
@@ -431,7 +432,10 @@ class TestPDFViewerAsyncAndEviction:
                 await app.workers.wait_for_complete()
 
                 viewer.scroll_mode = ScrollMode.CONTINUOUS
+                if viewer._scroll_timer is not None:
+                    viewer._scroll_timer.stop()
                 await app.workers.wait_for_complete()
+                await pilot.pause()
                 assert viewer._loaded_pages == {0, 1, 2, 3, 4, 5}
 
                 # Load pages up to 34 while current_page moves to 22 -> triggers eviction.
@@ -452,7 +456,9 @@ class TestPDFViewerAsyncAndEviction:
                 # go_to_page to an uncached far page (e.g. 0, which was evicted) reloads cleanly.
                 viewer.go_to_page(0)
                 await pilot.pause(0.1)
+                await pilot.pause()
                 await app.workers.wait_for_complete()
+                await pilot.pause()
                 assert 0 in viewer._loaded_pages
                 assert viewer.query("#sep-0")
 
