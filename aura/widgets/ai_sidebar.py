@@ -10,7 +10,7 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.content import Content
 from textual.css.query import NoMatches
-from textual.events import Key, MouseDown, MouseMove, MouseUp
+from textual.events import Click, Key, MouseDown, MouseMove, MouseUp, Resize
 from textual.message import Message
 from textual.timer import Timer
 from textual.widget import Widget
@@ -27,7 +27,7 @@ from aura.ai_service import (
 )
 from aura.markup import escape_markup as _escape_markup
 from aura.rag import RetrievedChunk
-from aura.session import ChatSession, SessionSummary
+from aura.session import ChatSession, SessionSummary, display_session_title
 
 MIN_WIDTH = 30
 MAX_WIDTH_RATIO = 0.7
@@ -408,14 +408,15 @@ class CitationBar(Widget):
 
 
 class _ToolbarButton(Static):
-    """Clickable compact button inside #ai-toolbar."""
+    """Clickable compact button inside sidebar headers and toolbars."""
 
     class Pressed(Message):
         def __init__(self, button_id: str | None) -> None:
             super().__init__()
             self.button_id = button_id
 
-    def on_click(self) -> None:
+    def on_click(self, event: Click) -> None:
+        event.stop()
         self.post_message(self.Pressed(self.id))
 
 
@@ -571,7 +572,7 @@ class SessionItem(Static):
     def __init__(self, session: ChatSession | SessionSummary, is_active: bool = False) -> None:
         super().__init__()
         self._session_id = session.id
-        self._title = session.title
+        self._title = display_session_title(session.title, session.book_path)
         self._message_count = (
             session.message_count if isinstance(session, SessionSummary) else len(session.messages)
         )
@@ -660,7 +661,7 @@ class AISidebar(Widget):
     DEFAULT_CSS = """
     AISidebar {
         width: 50;
-        dock: right;
+        height: 100%;
         layout: horizontal;
     }
     AISidebar.hidden {
@@ -672,27 +673,57 @@ class AISidebar(Widget):
         layout: vertical;
     }
 
-    AISidebar #session-bar {
+    AISidebar #session-header {
         height: 1;
+        width: 100%;
         padding: 0 1;
         background: $primary-background;
         color: $text;
     }
+    AISidebar #session-bar {
+        width: 1fr;
+        height: 1;
+        padding: 0;
+        background: transparent;
+        color: $text;
+        text-wrap: nowrap;
+        text-overflow: ellipsis;
+    }
+    AISidebar #session-actions {
+        width: auto;
+        height: 1;
+        margin-left: 1;
+    }
+    AISidebar .session-action {
+        width: auto;
+        height: 1;
+        margin-left: 1;
+        color: $text-muted;
+        text-wrap: nowrap;
+    }
+    AISidebar .session-action:hover {
+        color: $accent;
+        text-style: bold;
+    }
 
     AISidebar #ai-toolbar {
         height: 1;
+        width: 100%;
         padding: 0 1;
         background: $surface-darken-1;
         color: $text-muted;
     }
     AISidebar #scope-btn {
         width: auto;
-        margin-right: 2;
+        margin-right: 1;
         color: $accent;
+        text-wrap: nowrap;
     }
     AISidebar #model-btn {
         width: 1fr;
         color: $text-muted;
+        text-wrap: nowrap;
+        text-overflow: ellipsis;
     }
     AISidebar #scope-btn:hover,
     AISidebar #model-btn:hover {
@@ -838,7 +869,12 @@ class AISidebar(Widget):
     def compose(self) -> ComposeResult:
         yield SidebarDragHandle()
         with Widget(id="sidebar-body"):
-            yield Label("Session ▾  [Ctrl+N] new", id="session-bar")
+            with Horizontal(id="session-header"):
+                yield Label("Chat 1 ▾", id="session-bar")
+                with Horizontal(id="session-actions"):
+                    yield _ToolbarButton("+New", id="session-new-btn", classes="session-action")
+                    yield _ToolbarButton("Rename", id="session-rename-btn", classes="session-action")
+                    yield _ToolbarButton("Del", id="session-del-btn", classes="session-action")
             with Horizontal(id="ai-toolbar"):
                 yield _ToolbarButton("Scope: Book [^S]", id="scope-btn")
                 yield _ToolbarButton("Model: AI [^T]", id="model-btn")
@@ -881,6 +917,10 @@ class AISidebar(Widget):
         max_width = int(screen_width * MAX_WIDTH_RATIO)
         new_width = max(MIN_WIDTH, min(event.width, max_width))
         self.styles.width = new_width
+
+    def on_resize(self, _event: Resize) -> None:
+        with suppress(NoMatches):
+            self.query_one("#session-actions").display = self.size.width >= 38
 
     # ── Input handling ───────────────────────────────────────────
 
@@ -958,6 +998,12 @@ class AISidebar(Widget):
             self.action_cycle_scope()
         elif event.button_id == "model-btn":
             self.action_switch_model()
+        elif event.button_id == "session-new-btn":
+            self.action_new_session()
+        elif event.button_id == "session-rename-btn":
+            self.action_rename_session()
+        elif event.button_id == "session-del-btn":
+            self.action_delete_session()
 
     # ── Quick prompts ────────────────────────────────────────────
 
@@ -972,10 +1018,11 @@ class AISidebar(Widget):
     # ── Session picker ───────────────────────────────────────────
 
     def update_session_bar(self, session: ChatSession | None) -> None:
-        title = _escape_markup(session.title[:25]) if session else "No session"
-        self.query_one("#session-bar", Label).update(
-            f"{title} ▾  [dim][Ctrl+N] new [Ctrl+R] rename [Ctrl+D] delete[/]"
+        raw_title = (
+            display_session_title(session.title, session.book_path) if session else "No session"
         )
+        title = _escape_markup(raw_title[:80])
+        self.query_one("#session-bar", Label).update(f"{title} ▾")
 
     def refresh_session_list(
         self,
@@ -1004,8 +1051,8 @@ class AISidebar(Widget):
         self.post_message(self.SessionSwitched(event.session_id))
 
     def on_click(self, event) -> None:
-        label = self.query_one("#session-bar", Label)
-        if label.region.contains_point(event.screen_offset):
+        bar = self.query_one("#session-bar", Label)
+        if bar.region.contains_point(event.screen_offset):
             self.toggle_session_list()
 
     # ── Chat display ─────────────────────────────────────────────

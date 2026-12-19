@@ -603,6 +603,9 @@ class TestAISidebar:
                     messages=[ChatMessage(role="user", content=evil)],
                 )
                 sidebar.update_session_bar(session)
+                await pilot.pause()
+                sbar = sidebar.query_one("#session-bar", Label)
+                assert sbar.region.right <= sidebar.region.right
                 item = SessionItem(session, is_active=True)
                 rendered = item.render()
                 assert "\\[bold red]" in rendered

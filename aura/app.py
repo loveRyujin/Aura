@@ -6,15 +6,20 @@ import asyncio
 import sys
 import threading
 from collections.abc import Callable, Coroutine, Sequence
+from contextlib import suppress
 from functools import partial
 from pathlib import Path
 from typing import Any, cast
 
+from rich.cells import cell_len
 from rich.color import Color
 from rich.segment import Segment, Segments
 from rich.style import Style
 from textual.app import App, ComposeResult
 from textual.binding import Binding
+from textual.containers import Horizontal
+from textual.css.query import NoMatches
+from textual.events import Resize
 from textual.scrollbar import ScrollBar, ScrollBarRender
 from textual.theme import Theme
 from textual.timer import Timer
@@ -66,6 +71,24 @@ _G_CHORD_TIMEOUT = 0.22
 
 def _normalize_path(path: Path | str) -> Path:
     return Path(normalize_path(path))
+
+
+def _truncate_display_width(text: str, max_cells: int) -> str:
+    """Truncate *text* so its terminal cell width is at most *max_cells*."""
+    if max_cells <= 0 or cell_len(text) <= max_cells:
+        return text
+    if max_cells == 1:
+        return "…"
+    kept: list[str] = []
+    used = 0
+    limit = max_cells - 1
+    for ch in text:
+        w = cell_len(ch)
+        if used + w > limit:
+            break
+        kept.append(ch)
+        used += w
+    return "".join(kept).rstrip() + "…"
 
 
 _DEFAULT_SCROLLBAR_BACK = Color.parse("#555555")
@@ -209,9 +232,10 @@ class AuraApp(App):
 
     def compose(self) -> ComposeResult:
         yield Header()
-        yield TOCPanel()
-        yield PDFViewer()
-        yield AISidebar()
+        with Horizontal(id="main-body"):
+            yield TOCPanel()
+            yield PDFViewer()
+            yield AISidebar()
         yield Footer()
 
     def _apply_ui_config(self) -> None:
@@ -406,9 +430,10 @@ class AuraApp(App):
                 viewer = self.query_one(PDFViewer)
                 viewer.restore_state()
                 if viewer.engine:
-                    self.sub_title = (
-                        f"{viewer.engine.filename}  "
-                        f"p.{viewer.current_page + 1}/{viewer.engine.page_count}"
+                    label = viewer.get_visible_page_label() or f"p.{viewer.current_page + 1}"
+                    self.sub_title = self._format_header_subtitle(
+                        viewer.engine.filename,
+                        f"{label}/{viewer.engine.page_count}",
                     )
                 else:
                     self.sub_title = ""
@@ -517,6 +542,16 @@ class AuraApp(App):
             token_usage=self._ai_service.session_usage,
         )
 
+    def _format_header_subtitle(self, filename: str, page_part: str) -> str:
+        if self.size.width <= 0:
+            return f"{filename}  {page_part}"
+        overhead = cell_len(self.TITLE) + 21
+        max_sub = max(12, self.size.width - overhead)
+        max_name = max_sub - cell_len(page_part) - 2
+        if max_name >= 6:
+            return f"{_truncate_display_width(filename, max_name)}  {page_part}"
+        return page_part
+
     def _sync_viewer_header(self) -> None:
         viewer = self.query_one(PDFViewer)
         if not viewer.engine:
@@ -524,10 +559,19 @@ class AuraApp(App):
         visible = viewer.get_visible_pages()
         page = visible[0] if visible else viewer.current_page
         label = viewer.get_visible_page_label() or f"p.{page + 1}"
-        self.sub_title = f"{viewer.engine.filename}  {label}/{viewer.engine.page_count}"
+        self.sub_title = self._format_header_subtitle(
+            viewer.engine.filename,
+            f"{label}/{viewer.engine.page_count}",
+        )
         self._update_ai_location()
         self._update_bookmark_indicator()
         self._update_sidebar_context()
+
+    def on_resize(self, _event: Resize) -> None:
+        if not self.is_running:
+            return
+        with suppress(NoMatches):
+            self._sync_viewer_header()
 
     def on_pdfviewer_page_changed(self, event: PDFViewer.PageChanged) -> None:
         viewer = self.query_one(PDFViewer)
@@ -1579,7 +1623,7 @@ class AuraApp(App):
         viewer.toggle_layout()
         if viewer.page_layout == PageLayout.SPREAD and viewer.effective_layout == PageLayout.SINGLE:
             self.notify(
-                f"Spread layout enabled (requires ≥{viewer._spread_min_width} columns; "
+                f"Spread layout enabled (requires ≥{viewer.effective_spread_min_width} columns; "
                 "using single page until widened).",
                 severity="information",
             )

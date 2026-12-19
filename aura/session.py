@@ -61,6 +61,16 @@ class ChatSession:
         self.updated_at = datetime.now(UTC).isoformat()
 
 
+def display_session_title(title: str, book_path: str = "") -> str:
+    """Return a clean session title without falling back to the book filename."""
+    clean = title.strip()
+    if book_path:
+        legacy_stem = Path(_normalize_path(book_path)).stem[:40]
+        if clean == legacy_stem:
+            return "AI Chat"
+    return title or "New Chat"
+
+
 def _book_hash(book_path: str) -> str:
     normalized = _normalize_path(book_path)
     return hashlib.md5(normalized.encode()).hexdigest()[:8]
@@ -111,9 +121,17 @@ class SessionManager:
 
     def create_session(self, book_path: str = "", title: str = "") -> ChatSession:
         normalized_path = _normalize_path(book_path)
-        if not title and normalized_path:
-            title = Path(normalized_path).stem[:40]
-        title = title or "New Chat"
+        if not title:
+            if normalized_path:
+                existing_titles = {
+                    s.title for s in self.list_session_summaries(normalized_path, limit=200)
+                }
+                idx = 1
+                while f"Chat {idx}" in existing_titles:
+                    idx += 1
+                title = f"Chat {idx}"
+            else:
+                title = "New Chat"
         session = ChatSession(
             id=uuid.uuid4().hex[:12],
             title=title,

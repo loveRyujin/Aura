@@ -1,7 +1,13 @@
 Screen {
-    layout: horizontal;
+    layout: vertical;
     overflow: hidden hidden;
     scrollbar-size: 1 1;
+}
+
+#main-body {
+    layout: horizontal;
+    width: 1fr;
+    height: 1fr;
 }
 
 * {
@@ -27,6 +33,7 @@ Footer {
 
 PDFViewer {
     width: 1fr;
+    height: 1fr;
 }
 
 Markdown {

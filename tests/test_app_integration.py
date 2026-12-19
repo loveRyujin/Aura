@@ -14,7 +14,8 @@ from unittest.mock import AsyncMock, patch
 import pymupdf
 import pytest
 from PIL import Image
-from textual.widgets import Checkbox, Input, Label, ListView, TextArea
+from textual.geometry import Region
+from textual.widgets import Checkbox, Footer, Header, Input, Label, ListView, TextArea
 
 from aura.ai_service import ContextScope
 from aura.app import AuraApp
@@ -52,6 +53,7 @@ from aura.widgets.pdf_viewer import (
     ZoomMode,
 )
 from aura.widgets.search_dialog import SearchDialog, SearchResult
+from aura.widgets.toc_panel import TOCPanel
 
 
 def _create_sample_pdf(path: Path, pages: int = 4) -> Path:
@@ -1841,5 +1843,234 @@ class TestAuraAppIntegration:
                     assert isinstance(app.screen, ExportNotesScreen)
                     assert app.screen._pinned_qa_count == 1
                     assert app.screen._total_qa_count == 2
+
+        asyncio.run(_run())
+
+    def test_image_spread_stays_compressed_with_ai_sidebar_until_past_ratio(
+        self, isolated_aura_env: Path
+    ):
+        pdf_path = _create_sample_pdf(isolated_aura_env / "img_spread_ai.pdf", pages=4)
+        config = AppConfig(
+            ai=AIConfig(provider="openai", model="gpt-4o-mini", api_key="sk-test"),
+            embedding=EmbeddingConfig(dimension=3),
+            ui=UIConfig(default_layout="spread", spread_min_width=110),
+        )
+
+        async def _run():
+            with (
+                patch(
+                    "aura.rag.RAGService.get_index_status",
+                    return_value=SimpleNamespace(exists=True, ready=True, stale=False, chunk_count=4),
+                ),
+                patch.object(PDFViewer, "_cell_aspect_ratio", return_value=2.0),
+            ):
+                app = AuraApp(file_path=pdf_path, config=config)
+                async with app.run_test(size=(155, 45)) as pilot:
+                    if app._open_worker:
+                        await app._open_worker.wait()
+                    await app.workers.wait_for_complete()
+                    await pilot.pause()
+
+                    viewer = app.query_one(PDFViewer)
+                    sidebar = app.query_one(AISidebar)
+                    scroll = viewer.query_one("#pdf-scroll")
+                    img = viewer.query_one("#pdf-image")
+                    indicator = viewer.query_one(PageIndicator)
+
+                    with patch.object(viewer.engine, "_render_with_pdf2image", return_value=None):
+                        await pilot.press("v")
+                        await pilot.press("l")
+                        await pilot.pause(0.08)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+
+                        assert viewer.view_mode == ViewMode.IMAGE
+                        assert viewer.effective_layout == PageLayout.SPREAD
+                        assert viewer.get_visible_pages() == (1, 2)
+                        natural_ar = img.image.width / img.image.height
+
+                        # Open 50-col AI sidebar -> viewer shrinks 155 -> 105 cols:
+                        # keeps SPREAD, keeps full vertical height (42 rows), and fills 104 cols.
+                        await pilot.press("a")
+                        await pilot.pause(0.03)
+                        assert not sidebar.has_class("hidden")
+                        assert viewer.effective_layout == PageLayout.SPREAD
+                        assert viewer.get_visible_pages() == (1, 2)
+                        assert scroll.max_scroll_x == 0
+                        assert scroll.max_scroll_y == 0
+                        assert img.region.width == 104
+                        assert img.region.height == scroll.size.height == 42
+
+                        await pilot.pause(0.25)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert viewer.effective_layout == PageLayout.SPREAD
+                        assert img.region.width == 104
+                        assert img.region.height == scroll.size.height == 42
+                        assert scroll.max_scroll_x == 0
+                        assert scroll.max_scroll_y == 0
+                        assert abs((img.image.width / img.image.height) - (104 / (42 * 2.0))) < 0.02
+                        assert indicator.layout_label == "2P·C"
+                        assert "p.2-3/4" in app.sub_title
+
+                        # Same full-height horizontal compression holds in FIT_WIDTH mode when AI is open
+                        scroll.focus()
+                        await pilot.pause()
+                        await pilot.press("f")
+                        await pilot.pause(0.08)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
+                        assert img.region.width == 104
+                        assert img.region.height == scroll.size.height == 42
+
+                        # Drag AI sidebar wider (105 cols -> 50 cols left): falls back to 2P->1P
+                        # and single page still fills full vertical height (42 rows) + 49 cols.
+                        sidebar.styles.width = 105
+                        await pilot.pause(0.25)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert viewer.effective_layout == PageLayout.SINGLE
+                        assert viewer.get_visible_pages() == (1,)
+                        assert indicator.layout_label == "2P→1P"
+                        assert img.region.width == 49
+                        assert img.region.height == scroll.size.height == 42
+                        assert scroll.max_scroll_x == 0
+                        assert scroll.max_scroll_y == 0
+
+                        # Narrow AI sidebar back to 50 cols: restores 2P spread
+                        sidebar.styles.width = 50
+                        await pilot.pause(0.25)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert viewer.effective_layout == PageLayout.SPREAD
+                        assert viewer.get_visible_pages() == (1, 2)
+                        assert img.region.width == 104
+                        assert img.region.height == scroll.size.height == 42
+
+                        # Close AI sidebar: restores undistorted aspect ratio
+                        app.action_toggle_ai()
+                        await pilot.pause(0.25)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert sidebar.has_class("hidden")
+                        assert viewer.effective_layout == PageLayout.SPREAD
+                        assert abs((img.image.width / img.image.height) - natural_ar) < 0.02
+
+        asyncio.run(_run())
+
+    def test_header_footer_never_occluded_by_sidebars_and_truncates_long_title(
+        self, isolated_aura_env: Path
+    ):
+        long_name = (
+            "Cloud_Native_AI_on_Kubernetes_Operationalizing_Large_Language_Models_"
+            "Roland_Huss_Very_Long_Edition_Title_For_Truncation_2026.pdf"
+        )
+        pdf_path = _create_sample_pdf(isolated_aura_env / long_name, pages=4)
+        config = AppConfig(
+            ai=AIConfig(provider="openai", model="gpt-4o-mini-very-long-model-name", api_key="sk"),
+            embedding=EmbeddingConfig(dimension=3),
+            ui=UIConfig(default_layout="spread", spread_min_width=110),
+        )
+
+        async def _run():
+            with patch(
+                "aura.rag.RAGService.get_index_status",
+                return_value=SimpleNamespace(exists=True, ready=True, stale=False, chunk_count=4),
+            ):
+                app = AuraApp(file_path=pdf_path, config=config)
+                async with app.run_test(size=(155, 45)) as pilot:
+                    if app._open_worker:
+                        await app._open_worker.wait()
+                    await app.workers.wait_for_complete()
+                    await pilot.pause()
+
+                    header = app.query_one(Header)
+                    footer = app.query_one(Footer)
+                    toc = app.query_one(TOCPanel)
+                    sidebar = app.query_one(AISidebar)
+
+                    await pilot.press("l")
+                    await pilot.pause(0.08)
+                    await app.workers.wait_for_complete()
+                    await pilot.pause()
+                    assert "…" in app.sub_title
+                    assert app.sub_title.endswith("p.2-3/4")
+
+                    await pilot.press("t")
+                    await pilot.press("a")
+                    await pilot.pause()
+
+                    # Sidebars stay strictly between Header (row 0) and Footer (row 44)
+                    assert header.region == Region(0, 0, 155, 1)
+                    assert footer.region == Region(0, 44, 155, 1)
+                    assert toc.region.y >= 1
+                    assert toc.region.bottom <= footer.region.y
+                    assert sidebar.region.y >= 1
+                    assert sidebar.region.bottom <= footer.region.y
+
+                    # Widening AI sidebar never steals Header or Footer rows
+                    sidebar.styles.width = 75
+                    await pilot.pause()
+                    assert header.region == Region(0, 0, 155, 1)
+                    assert footer.region == Region(0, 44, 155, 1)
+                    assert sidebar.region.y >= 1
+                    assert sidebar.region.bottom <= footer.region.y
+
+                    # Long book title stays truncated cleanly with current page label intact
+                    assert "…" in app.sub_title
+                    assert app.sub_title.endswith("p.2/4")
+                    header_title_width = header.query_one("HeaderTitle").region.width
+                    assert len(app.TITLE) + 3 + len(app.sub_title) <= header_title_width
+
+                    # Session header, bar, action buttons, and toolbar fit within sidebar width
+                    sidebar.styles.width = 50
+                    await pilot.pause()
+                    shdr = sidebar.query_one("#session-header")
+                    sbar = sidebar.query_one("#session-bar", Label)
+                    actions = sidebar.query_one("#session-actions")
+                    tbar = sidebar.query_one("#ai-toolbar")
+                    model_btn = sidebar.query_one("#model-btn")
+                    assert actions.display is True
+                    assert "Chat 1" in str(sbar.content)
+                    assert "Cloud_Native" not in str(sbar.content)
+                    assert shdr.region.right <= sidebar.region.right
+                    assert sbar.region.right <= sidebar.region.right
+                    assert actions.region.right <= sidebar.region.right
+                    assert tbar.region.right <= sidebar.region.right
+                    assert model_btn.region.right <= sidebar.region.right
+
+                    # Clickable header buttons run session actions without opening dropdown
+                    await pilot.click("#session-new-btn")
+                    await pilot.pause()
+                    assert sidebar._session_list_open is False
+                    assert "Chat 2" in str(sbar.content)
+
+                    await pilot.click("#session-rename-btn")
+                    await pilot.pause()
+                    assert isinstance(app.screen, RenameSessionScreen)
+                    await pilot.press("escape")
+                    await pilot.pause()
+
+                    await pilot.click("#session-del-btn")
+                    await pilot.pause()
+                    assert isinstance(app.screen, ConfirmDeleteScreen)
+                    await pilot.press("escape")
+                    await pilot.pause()
+
+                    # Clicking #session-bar opens the session list dropdown cleanly
+                    await pilot.click("#session-bar")
+                    await pilot.pause()
+                    assert sidebar._session_list_open is True
+                    await pilot.click("#session-bar")
+                    await pilot.pause()
+                    assert sidebar._session_list_open is False
+
+                    # Narrow sidebar to MIN_WIDTH (30) -> action buttons hide and title fits
+                    sidebar.styles.width = 30
+                    await pilot.pause()
+                    assert actions.display is False
+                    assert sbar.region.right <= sidebar.region.right
+                    assert sbar.region.width <= sidebar.region.width
 
         asyncio.run(_run())

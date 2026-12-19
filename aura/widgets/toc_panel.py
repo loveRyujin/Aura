@@ -64,7 +64,7 @@ class TOCPanel(Widget):
     DEFAULT_CSS = """
     TOCPanel {
         width: 30;
-        dock: left;
+        height: 100%;
         padding: 0 0 0 1;
     }
 

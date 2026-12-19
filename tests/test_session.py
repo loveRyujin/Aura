@@ -6,7 +6,14 @@ from pathlib import Path
 
 import pytest
 
-from aura.session import ChatMessage, ChatSession, SessionManager, SessionSummary, _book_hash
+from aura.session import (
+    ChatMessage,
+    ChatSession,
+    SessionManager,
+    SessionSummary,
+    _book_hash,
+    display_session_title,
+)
 from aura.storage import AuraDatabase
 
 
@@ -492,3 +499,34 @@ class TestSessionManagerSQLiteOptimizations:
             assert js_summaries[0].message_count == 1
         finally:
             db.close()
+
+    def test_sequential_chat_default_titles_and_legacy_display_mask(self, tmp_path: Path):
+        book = "/path/to/My_Long_Technical_Book.pdf"
+        for idx, mgr_factory in enumerate(
+            (
+                lambda p: SessionManager(base_dir=p),
+                lambda p: SessionManager(db=AuraDatabase(p / "sessions.db")),
+            )
+        ):
+            mgr = mgr_factory(tmp_path / f"store_{idx}")
+            try:
+                s1 = mgr.create_session(book)
+                s2 = mgr.create_session(book)
+                s3 = mgr.create_session(book)
+                assert [s1.title, s2.title, s3.title] == ["Chat 1", "Chat 2", "Chat 3"]
+                assert "My_Long_Technical_Book" not in s1.title
+
+                # Deleting Chat 1 leaves gap -> next creation reuses Chat 1 without collision
+                mgr.delete_session(s1.id)
+                s_reuse = mgr.create_session(book)
+                assert s_reuse.title == "Chat 1"
+                s4 = mgr.create_session(book)
+                assert s4.title == "Chat 4"
+
+                # Legacy book-stem titles are masked on display, while custom titles remain intact
+                legacy_stem = Path(book).stem[:40]
+                assert display_session_title(legacy_stem, book) == "AI Chat"
+                assert display_session_title("Chapter 3 Notes", book) == "Chapter 3 Notes"
+            finally:
+                if mgr._db is not None:
+                    mgr._db.close()
