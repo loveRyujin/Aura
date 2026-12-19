@@ -153,18 +153,20 @@ class TestFastTGPImage:
                         assert place_p["U"] == "1"
                         assert int(place_p["c"]) == target_w
 
-                    # 4. Page switch deletes old GPU data (d=I) and uploads pil2 once
+                    # 4. Page switch uploads pil2 + places + deletes old GPU data (d=I) in ONE atomic batch
                     batches.clear()
                     img.image = pil2
                     await pilot.pause()
                     assert spy_save.call_count == 1
-                    assert len(batches) == 2  # cleanup(d=I) batch + upload(a=t + a=p) batch
-                    cleanup_p, _ = _parse_tgp_cmd(batches[0][0])
-                    assert cleanup_p == {"a": "d", "d": "I", "i": img_id, "q": "2"}
-                    new_cmds = [_parse_tgp_cmd(s) for s in batches[1]]
-                    assert new_cmds[0][0]["a"] == "t"
-                    new_id = new_cmds[0][0]["i"]
+                    assert len(batches) == 1
+                    swap_cmds = [_parse_tgp_cmd(s) for s in batches[0]]
+                    assert swap_cmds[0][0]["a"] == "t"
+                    new_id = swap_cmds[0][0]["i"]
                     assert new_id != img_id
+                    place_idx = next(idx for idx, (p, _) in enumerate(swap_cmds) if p.get("a") == "p")
+                    assert swap_cmds[place_idx][0]["i"] == new_id
+                    assert swap_cmds[-1][0] == {"a": "d", "d": "I", "i": img_id, "q": "2"}
+                    assert place_idx < len(swap_cmds) - 1
 
                     # 5. Unmount frees active GPU texture cleanly
                     batches.clear()
@@ -172,6 +174,54 @@ class TestFastTGPImage:
                 assert len(batches) == 1
                 unmount_p, _ = _parse_tgp_cmd(batches[0][0])
                 assert unmount_p == {"a": "d", "d": "I", "i": new_id, "q": "2"}
+
+        asyncio.run(_run())
+
+    def test_rapid_double_image_replacement_deletes_old_id_once_with_zero_leaks(self) -> None:
+        FastTGP = make_optimized_image_class(TGPImage)
+        batches: list[list[str]] = []
+
+        def _capture(sequences: list[str], *, immediate: bool = False) -> None:
+            batches.append(list(sequences))
+
+        class _TGPApp(App):
+            CSS = "#s { width: 1fr; height: 1fr; }"
+
+            def compose(self) -> ComposeResult:
+                with ScrollableContainer(id="s"):
+                    yield FastTGP(id="img")
+
+        async def _run() -> None:
+            pil1 = _noisy_rgb_image(120, 170)
+            pil2 = _noisy_rgb_image(120, 170)
+            pil3 = _noisy_rgb_image(120, 170)
+
+            with patch.object(tgp_image_mod, "_write_tgp_sequences", side_effect=_capture):
+                app = _TGPApp()
+                async with app.run_test(size=(100, 30)) as pilot:
+                    img = app.query_one("#img", FastTGP)
+                    img.styles.width = "auto"
+                    img.styles.height = "100%"
+                    img.image = pil1
+                    await pilot.pause()
+                    id1 = _parse_tgp_cmd(batches[0][0])[0]["i"]
+
+                    # Double swap before paint only uploads pil3 and deletes id1 once in same batch
+                    batches.clear()
+                    img.image = pil2
+                    img.image = pil3
+                    await pilot.pause()
+                    assert len(batches) == 1
+                    cmds = [_parse_tgp_cmd(s) for s in batches[0]]
+                    assert cmds[0][0]["a"] == "t"
+                    id3 = cmds[0][0]["i"]
+                    assert id3 != id1
+                    del_cmds = [p for p, _ in cmds if p.get("a") == "d" and p.get("d") == "I"]
+                    assert del_cmds == [{"a": "d", "d": "I", "i": id1, "q": "2"}]
+                    batches.clear()
+
+                assert len(batches) == 1
+                assert _parse_tgp_cmd(batches[0][0])[0] == {"a": "d", "d": "I", "i": id3, "q": "2"}
 
         asyncio.run(_run())
 
