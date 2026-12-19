@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import shutil
@@ -77,8 +78,12 @@ class PDFEngine:
         self._max_image_cache_bytes = max(0, max_image_cache_bytes)
         self._max_spread_cache = 0 if self._max_image_cache == 0 else max(0, max_spread_cache)
         self._cache: OrderedDict[int, str] = OrderedDict()
-        self._image_cache: OrderedDict[tuple[int, int], Any] = OrderedDict()
-        self._spread_cache: OrderedDict[tuple[int, int, int, int], Any] = OrderedDict()
+        self._image_cache: OrderedDict[tuple[int, int] | tuple[int, int, float], Any] = (
+            OrderedDict()
+        )
+        self._spread_cache: OrderedDict[
+            tuple[int, int, int, int] | tuple[int, int, int, int, float], Any
+        ] = OrderedDict()
         self._image_cache_bytes: int = 0
         self._aspect_cache: dict[int, float] = {}
         self._toc_cache: tuple[TOCEntry, ...] | None = None
@@ -308,9 +313,55 @@ class PDFEngine:
             mat = pymupdf.Matrix(zoom, zoom)
             return page.get_pixmap(matrix=mat, alpha=False)
 
-    def render_page_image(self, page_num: int, width: int) -> Any:
+    def _render_page_pixmap_sized(self, page_num: int, width: int, height: int) -> pymupdf.Pixmap:
+        """Rasterize a page directly to exact pixel dimensions (supports anisotropic scaling)."""
+        with self._doc_lock:
+            self._ensure_open()
+            page = self._doc[page_num]
+            page_rect = page.rect
+            zoom_x = width / page_rect.width if page_rect.width > 0 else 1.0
+            zoom_y = height / page_rect.height if page_rect.height > 0 else 1.0
+            mat = pymupdf.Matrix(zoom_x, zoom_y)
+            return page.get_pixmap(matrix=mat, alpha=False)
+
+    @staticmethod
+    def _compose_spread_canvas(
+        left_img: Any,
+        right_img: Any,
+        gutter_px: int,
+    ) -> PILImage.Image:
+        """Composite left and right page images onto a spread canvas with book spine crease."""
+        left_rgb = left_img if left_img.mode == "RGB" else left_img.convert("RGB")
+        right_rgb = right_img if right_img.mode == "RGB" else right_img.convert("RGB")
+        canvas_w = left_rgb.width + gutter_px + right_rgb.width
+        canvas_h = max(left_rgb.height, right_rgb.height)
+        canvas = PILImage.new("RGB", (canvas_w, canvas_h), (30, 32, 38))
+        canvas.paste(left_rgb, (0, (canvas_h - left_rgb.height) // 2))
+        canvas.paste(
+            right_rgb,
+            (left_rgb.width + gutter_px, (canvas_h - right_rgb.height) // 2),
+        )
+        if gutter_px >= 4 and canvas_h > 0:
+            x0 = left_rgb.width + (gutter_px - 2) // 2
+            canvas.paste((18, 20, 24), (x0, 0, x0 + 2, canvas_h))
+        return canvas
+
+    def render_page_image(
+        self,
+        page_num: int,
+        width: int,
+        *,
+        target_aspect: float | None = None,
+    ) -> Any:
         """Rasterize a page to a PIL image (pdf2image first, PyMuPDF fallback)."""
-        cache_key = (page_num, width)
+        aspect_key = (
+            round(target_aspect, 4)
+            if (target_aspect is not None and target_aspect > 0)
+            else None
+        )
+        cache_key: tuple[int, int] | tuple[int, int, float] = (
+            (page_num, width) if aspect_key is None else (page_num, width, aspect_key)
+        )
         with self._cache_lock:
             if self._closed:
                 raise ValueError("document closed")
@@ -318,21 +369,38 @@ class PDFEngine:
                 self._image_cache.move_to_end(cache_key)
                 return self._image_cache[cache_key]
 
-        image = (
-            self._render_with_pdf2image(page_num, width)
-            if self._path.suffix.lower() == ".pdf"
-            else None
-        )
+        image: Any = None
+        if aspect_key is not None:
+            nat_ar = self.get_page_aspect_ratio(page_num)
+            if aspect_key < nat_ar:
+                target_h = max(1, math.ceil(width / nat_ar))
+                target_w = max(2, round(target_h * aspect_key))
+                with self._doc_lock:
+                    self._ensure_open()
+                    with self._cache_lock:
+                        cached = self._image_cache.get(cache_key)
+                        if cached is not None:
+                            self._image_cache.move_to_end(cache_key)
+                            return cached
+                    pix = self._render_page_pixmap_sized(page_num, target_w, target_h)
+                image = PILImage.frombytes("RGB", (pix.width, pix.height), pix.samples_mv)
+
         if image is None:
-            with self._doc_lock:
-                self._ensure_open()
-                with self._cache_lock:
-                    cached = self._image_cache.get(cache_key)
-                    if cached is not None:
-                        self._image_cache.move_to_end(cache_key)
-                        return cached
-                pix = self.render_page_pixmap(page_num, width)
-            image = PILImage.frombytes("RGB", (pix.width, pix.height), pix.samples_mv)
+            image = (
+                self._render_with_pdf2image(page_num, width)
+                if self._path.suffix.lower() == ".pdf"
+                else None
+            )
+            if image is None:
+                with self._doc_lock:
+                    self._ensure_open()
+                    with self._cache_lock:
+                        cached = self._image_cache.get(cache_key)
+                        if cached is not None:
+                            self._image_cache.move_to_end(cache_key)
+                            return cached
+                    pix = self.render_page_pixmap(page_num, width)
+                image = PILImage.frombytes("RGB", (pix.width, pix.height), pix.samples_mv)
 
         with self._cache_lock:
             if not self._closed and self._max_image_cache > 0:
@@ -356,9 +424,22 @@ class PDFEngine:
         right_page: int,
         total_width: int,
         gutter_px: int = 12,
+        *,
+        target_aspect: float | None = None,
     ) -> Any:
         """Compose two adjacent pages side by side with a book spine gutter."""
-        spread_key = (left_page, right_page, total_width, gutter_px)
+        aspect_key = (
+            round(target_aspect, 4)
+            if (target_aspect is not None and target_aspect > 0)
+            else None
+        )
+        base_key = (left_page, right_page, total_width, gutter_px)
+        spread_key: tuple[int, int, int, int] | tuple[int, int, int, int, float] = (
+            base_key
+            if aspect_key is None
+            else (left_page, right_page, total_width, gutter_px, aspect_key)
+        )
+        base_canvas: Any = None
         with self._cache_lock:
             if self._closed:
                 raise ValueError("document closed")
@@ -366,24 +447,41 @@ class PDFEngine:
             if cached is not None:
                 self._spread_cache.move_to_end(spread_key)
                 return cached
+            if aspect_key is not None:
+                base_canvas = self._spread_cache.get(base_key)
 
-        half_width = max(200, (total_width - gutter_px) // 2)
-        left_img = self.render_page_image(left_page, half_width)
-        right_img = self.render_page_image(right_page, half_width)
-        left_rgb = left_img if left_img.mode == "RGB" else left_img.convert("RGB")
-        right_rgb = right_img if right_img.mode == "RGB" else right_img.convert("RGB")
+        canvas: Any = None
+        if aspect_key is not None:
+            half_width = max(200, (total_width - gutter_px) // 2)
+            ar_l = self.get_page_aspect_ratio(left_page)
+            ar_r = self.get_page_aspect_ratio(right_page)
+            h_l = max(1, math.ceil(half_width / ar_l))
+            h_r = max(1, math.ceil(half_width / ar_r))
+            canvas_h = max(h_l, h_r)
+            nat_w = half_width + gutter_px + half_width
+            nat_ar = nat_w / canvas_h if canvas_h > 0 else aspect_key
+            if canvas_h > 0 and aspect_key < nat_ar:
+                target_canvas_w = max(2 + gutter_px, round(canvas_h * aspect_key))
+                pages_w = max(2, target_canvas_w - gutter_px)
+                left_w = max(1, pages_w // 2)
+                right_w = max(1, pages_w - left_w)
+                with self._doc_lock:
+                    self._ensure_open()
+                    pix_l = self._render_page_pixmap_sized(left_page, left_w, h_l)
+                    pix_r = self._render_page_pixmap_sized(right_page, right_w, h_r)
+                left_img = PILImage.frombytes("RGB", (pix_l.width, pix_l.height), pix_l.samples_mv)
+                right_img = PILImage.frombytes(
+                    "RGB", (pix_r.width, pix_r.height), pix_r.samples_mv
+                )
+                canvas = self._compose_spread_canvas(left_img, right_img, gutter_px)
 
-        canvas_w = left_rgb.width + gutter_px + right_rgb.width
-        canvas_h = max(left_rgb.height, right_rgb.height)
-        canvas = PILImage.new("RGB", (canvas_w, canvas_h), (30, 32, 38))
-        canvas.paste(left_rgb, (0, (canvas_h - left_rgb.height) // 2))
-        canvas.paste(
-            right_rgb,
-            (left_rgb.width + gutter_px, (canvas_h - right_rgb.height) // 2),
-        )
-        if gutter_px >= 4 and canvas_h > 0:
-            x0 = left_rgb.width + (gutter_px - 2) // 2
-            canvas.paste((18, 20, 24), (x0, 0, x0 + 2, canvas_h))
+        if canvas is None:
+            if base_canvas is None:
+                half_width = max(200, (total_width - gutter_px) // 2)
+                left_img = self.render_page_image(left_page, half_width)
+                right_img = self.render_page_image(right_page, half_width)
+                base_canvas = self._compose_spread_canvas(left_img, right_img, gutter_px)
+            canvas = base_canvas
 
         with self._cache_lock:
             if not self._closed and self._max_spread_cache > 0:

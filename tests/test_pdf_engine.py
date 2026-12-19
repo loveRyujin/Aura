@@ -865,11 +865,65 @@ class TestPDFEngineSpreadAndAspect:
             # Spine crease pixel in center of gutter
             crease_x = half + (12 - 2) // 2
             assert spread.getpixel((crease_x, spread.height // 2)) == (18, 20, 24)
+
+            # target_aspect compresses width horizontally in a single vector pass (no PIL resize)
+            with patch.object(
+                Image.Image, "resize", autospec=True, side_effect=Image.Image.resize
+            ) as spy_resize:
+                compressed = engine.render_spread_image(
+                    0, 1, total_width=1000, gutter_px=12, target_aspect=1.05
+                )
+            assert spy_resize.call_count == 0
+            assert compressed is not spread
+            assert compressed.height == spread.height
+            assert compressed.width < spread.width
+            assert abs((compressed.width / compressed.height) - 1.05) < 0.01
+            compressed_half = (compressed.width - 12) // 2
+            compressed_crease_x = compressed_half + (12 - 2) // 2
+            assert compressed.getpixel((compressed_crease_x, compressed.height // 2)) == (18, 20, 24)
+            assert (
+                engine.render_spread_image(
+                    0, 1, total_width=1000, gutter_px=12, target_aspect=1.05
+                )
+                is compressed
+            )
+            # Re-requesting natural spread still returns uncompressed cached canvas
+            assert engine.render_spread_image(0, 1, total_width=1000, gutter_px=12) is spread
+
+            # target_aspect wider than natural ratio is ignored (never stretches wider)
+            uncompressed = engine.render_spread_image(
+                0, 1, total_width=1000, gutter_px=12, target_aspect=3.0
+            )
+            assert (uncompressed.width, uncompressed.height) == (spread.width, spread.height)
         finally:
             engine.close()
 
         with pytest.raises(ValueError, match="document closed"):
             engine.get_page_aspect_ratio(0)
+
+    def test_single_page_target_aspect_single_pass_and_cache(self, tmp_path: Path) -> None:
+        pdf_file = _create_pdf(tmp_path / "single_aspect.pdf", ["Page 0", "Page 1"])
+        engine = PDFEngine(pdf_file)
+        try:
+            with patch.object(engine, "_render_with_pdf2image", return_value=None):
+                nat_img = engine.render_page_image(0, 800)
+                with patch.object(
+                    Image.Image, "resize", autospec=True, side_effect=Image.Image.resize
+                ) as spy_resize:
+                    comp_img = engine.render_page_image(0, 800, target_aspect=0.52)
+                assert spy_resize.call_count == 0
+                assert comp_img is not nat_img
+                assert comp_img.height == nat_img.height
+                assert comp_img.width < nat_img.width
+                assert abs((comp_img.width / comp_img.height) - 0.52) < 0.01
+                assert engine.render_page_image(0, 800, target_aspect=0.52) is comp_img
+                assert engine.render_page_image(0, 800) is nat_img
+
+                # target_aspect >= natural ratio is ignored (never stretches wider)
+                wide_img = engine.render_page_image(0, 800, target_aspect=1.2)
+                assert (wide_img.width, wide_img.height) == (nat_img.width, nat_img.height)
+        finally:
+            engine.close()
 
 
 class TestPDFEngineAuditOptimizations:

@@ -14,6 +14,7 @@ import asyncio
 import math
 import os
 import re
+import sys
 from collections.abc import Callable
 from contextlib import nullcontext
 from enum import Enum
@@ -311,6 +312,7 @@ class PDFViewer(Widget):
     _ZOOM_STEP = 0.05
     _ZOOM_DEBOUNCE = 0.08
     _TGP_ZOOM_DEBOUNCE = 0.016
+    _TGP_RESIZE_THROTTLE = 0.05
     _MAX_TGP_CELLS = 290
     _TEXT_WIDTH_MIN_RATIO = 0.5
     _TEXT_WIDTH_MAX_RATIO = 1.0
@@ -321,6 +323,9 @@ class PDFViewer(Widget):
     _SPREAD_TEXT_MIN_RATIO = 0.7
     _SPREAD_COMFORT_MAX_COLS = 180
     _SPREAD_COMFORT_RATIO = 0.9
+    _IMAGE_SPREAD_MIN_RATIO = 0.60
+    _IMAGE_SPREAD_MIN_COLS = 65
+    _SINGLE_IMAGE_MIN_SQUEEZE = 0.65
     _PAN_STEP = 8
 
     DEFAULT_CSS = """
@@ -417,8 +422,10 @@ class PDFViewer(Widget):
         self._scroll_timer: Timer | None = None
         self._zoom_timer: Timer | None = None
         self._last_image_width: int = 0
+        self._pending_resize_width: int = 0
         self._last_viewport_height: int = 0
         self._last_image_size: tuple[int, int] = (0, 0)
+        self._last_image_aspect: float | None = None
         self._last_rendered_pages: tuple[int, ...] = ()
         self._cover_page: bool = True
         self._spread_min_width: int = 110
@@ -484,6 +491,7 @@ class PDFViewer(Widget):
         if self._resize_timer is not None:
             self._resize_timer.stop()
             self._resize_timer = None
+        self._pending_resize_width = 0
         if self._prefetch_timer is not None:
             self._prefetch_timer.stop()
             self._prefetch_timer = None
@@ -513,13 +521,71 @@ class PDFViewer(Widget):
             pass
         return (self.size.width, self.size.height)
 
+    def _natural_visible_aspect_ratio(
+        self, visible: tuple[int, ...] | None = None
+    ) -> float:
+        """Return unscaled natural width/height aspect ratio of visible page(s)."""
+        vis = self.get_visible_pages() if visible is None else visible
+        if self._engine and self._engine.page_count > 0 and vis:
+            try:
+                if len(vis) == 2:
+                    return self._engine.get_page_aspect_ratio(
+                        vis[0]
+                    ) + self._engine.get_page_aspect_ratio(vis[1])
+                return self._engine.get_page_aspect_ratio(vis[0])
+            except Exception:
+                pass
+        return 2.0 * 0.707 if len(vis) == 2 else 0.707
+
+    def _ideal_spread_aspect_ratio(self) -> float:
+        """Return unscaled spread width/height ratio from page metadata."""
+        if self._engine and self._engine.page_count > 0:
+            try:
+                spread = spread_pages_for(
+                    self.current_page,
+                    self._engine.page_count,
+                    cover_page=self._cover_page,
+                )
+                if len(spread) == 2:
+                    return self._engine.get_page_aspect_ratio(
+                        spread[0]
+                    ) + self._engine.get_page_aspect_ratio(spread[1])
+                if spread:
+                    return 2.0 * self._engine.get_page_aspect_ratio(spread[0])
+            except Exception:
+                pass
+        return 2.0 * 0.707
+
+    def _effective_spread_min_width(self, rows: int = 0) -> int:
+        """Return minimum columns before SPREAD falls back to 2P→1P."""
+        if self.view_mode != ViewMode.IMAGE:
+            return self._spread_min_width
+        if rows <= 0:
+            _, rows = self._viewport_dimensions()
+        if rows > 0:
+            ratio_min = math.ceil(
+                rows
+                * self._ideal_spread_aspect_ratio()
+                * self._cell_aspect_ratio()
+                * self._IMAGE_SPREAD_MIN_RATIO
+            )
+            image_min = max(self._IMAGE_SPREAD_MIN_COLS, ratio_min)
+        else:
+            image_min = self._IMAGE_SPREAD_MIN_COLS
+        return min(self._spread_min_width, image_min)
+
+    @property
+    def effective_spread_min_width(self) -> int:
+        """Minimum columns required for SPREAD in the active view mode."""
+        return self._effective_spread_min_width()
+
     @property
     def effective_layout(self) -> PageLayout:
         """Actual layout after responsive narrow-screen fallback."""
         if self.page_layout != PageLayout.SPREAD:
             return PageLayout.SINGLE
-        cols, _ = self._viewport_dimensions()
-        if cols > 0 and cols < self._spread_min_width:
+        cols, rows = self._viewport_dimensions()
+        if cols > 0 and cols < self._effective_spread_min_width(rows):
             return PageLayout.SINGLE
         return PageLayout.SPREAD
 
@@ -687,7 +753,16 @@ class PDFViewer(Widget):
 
     @staticmethod
     def _cell_aspect_ratio() -> float:
-        """Return terminal cell height / width ratio (fallback 2.0)."""
+        """Return exact terminal cell height / width ratio (fallback 2.0)."""
+        try:
+            if sys.__stdout__ and sys.__stdout__.isatty():
+                from textual_image._terminal import get_tiocgwinsz
+
+                rows, cols, px_w, px_h = get_tiocgwinsz()
+                if rows > 0 and cols > 0 and px_w > 0 and px_h > 0:
+                    return (px_h / rows) / (px_w / cols)
+        except Exception:
+            pass
         try:
             from textual_image.widget._base import get_cell_size
 
@@ -754,6 +829,41 @@ class PDFViewer(Widget):
             return cols
         return max(20, cols - sb_v)
 
+    def _compressed_image_target_aspect(
+        self,
+        cols: int,
+        rows: int,
+        *,
+        visible: tuple[int, ...] | None = None,
+    ) -> float | None:
+        """Return target width/height ratio for horizontally compressed 1P/2P IMAGE view."""
+        if (
+            self.view_mode != ViewMode.IMAGE
+            or self._zoom_mode not in (ZoomMode.FIT_PAGE, ZoomMode.FIT_WIDTH)
+            or cols <= 0
+            or rows <= 0
+        ):
+            return None
+        vis = self.get_visible_pages() if visible is None else visible
+        if len(vis) not in (1, 2):
+            return None
+        try:
+            avail_cols = self._stable_image_cols(cols, self.query_one("#pdf-scroll"))
+        except Exception:
+            avail_cols = cols
+        avail_rows = min(rows, self._MAX_TGP_CELLS)
+        if avail_cols <= 0 or avail_rows <= 0:
+            return None
+        box_ar = avail_cols / (avail_rows * self._cell_aspect_ratio())
+        natural_ar = self._natural_visible_aspect_ratio(vis)
+        if len(vis) == 2:
+            if box_ar < natural_ar * 1.02:
+                return round(box_ar, 4)
+            return None
+        if box_ar < natural_ar:
+            return round(max(box_ar, natural_ar * self._SINGLE_IMAGE_MIN_SQUEEZE), 4)
+        return None
+
     def _effective_image_zoom_scale(self) -> float:
         if self._zoom_mode == ZoomMode.CUSTOM:
             return self._zoom_scale
@@ -794,6 +904,22 @@ class PDFViewer(Widget):
 
         scroll.styles.scrollbar_gutter = "stable"
         content_cols = self._stable_image_cols(cols, scroll) if cols > 0 else 0
+
+        compressed_ar = self._compressed_image_target_aspect(cols, rows)
+        if compressed_ar is not None:
+            avail = content_cols or cols
+            avail_rows = min(rows, self._MAX_TGP_CELLS)
+            clamped_cols = min(avail, self._MAX_TGP_CELLS)
+            box_ar = avail / (avail_rows * self._cell_aspect_ratio()) if avail_rows > 0 else compressed_ar
+            img_widget.styles.width = clamped_cols if clamped_cols < avail else "1fr"
+            if compressed_ar <= box_ar + 1e-3:
+                img_widget.styles.height = avail_rows
+            else:
+                img_widget.styles.height = self._estimate_image_rows(
+                    clamped_cols, max(1, round(compressed_ar * 10000)), 10000
+                )
+            scroll.styles.align_horizontal = "center"
+            return
 
         if self._zoom_mode == ZoomMode.FIT_PAGE:
             if self._image_fit_page_binds_width(content_cols or cols, rows, rw, rh):
@@ -878,12 +1004,7 @@ class PDFViewer(Widget):
             return
 
         cols, _ = self._viewport_dimensions()
-        eff_layout = (
-            PageLayout.SPREAD
-            if self.page_layout == PageLayout.SPREAD
-            and not (cols > 0 and cols < self._spread_min_width)
-            else PageLayout.SINGLE
-        )
+        eff_layout = self.effective_layout
         is_spread = eff_layout == PageLayout.SPREAD
         total = self._engine.page_count if self._engine else 0
         if self._engine and total > 0:
@@ -970,28 +1091,50 @@ class PDFViewer(Widget):
         new_height = event.size.height
         if new_width <= 0:
             return
-        if new_width == self._last_image_width:
-            if new_height > 0 and new_height != self._last_viewport_height:
+        vp_cols, vp_rows = self._viewport_dimensions()
+        target_cols = vp_cols if vp_cols == new_width else new_width
+        target_rows = vp_rows if (vp_cols == new_width and vp_rows > 0) else max(1, new_height - 1)
+        desired_aspect = self._compressed_image_target_aspect(target_cols, target_rows)
+        if new_width == self._last_image_width and desired_aspect == self._last_image_aspect:
+            self._pending_resize_width = 0
+            stale_timer = self._resize_timer is not None
+            if stale_timer and self._resize_timer is not None:
+                self._resize_timer.stop()
+                self._resize_timer = None
+            height_changed = new_height > 0 and new_height != self._last_viewport_height
+            if height_changed:
                 self._last_viewport_height = new_height
-                if self._zoom_mode == ZoomMode.FIT_PAGE:
-                    cols, rows = self._viewport_dimensions()
-                    self._apply_image_zoom_styles(cols or new_width, rows or new_height)
+            if stale_timer or (height_changed and self._zoom_mode == ZoomMode.FIT_PAGE):
+                self._apply_image_zoom_styles(target_cols, target_rows)
             return
 
         self._last_viewport_height = new_height
-        if self._resize_timer is not None:
-            self._resize_timer.stop()
-        self._resize_timer = self.set_timer(0.15, lambda w=new_width: self._on_resize_debounced(w))
+        self._pending_resize_width = target_cols
+        self._apply_image_zoom_styles(target_cols, target_rows)
+        if self._resize_timer is None:
+            delay = (
+                self._TGP_RESIZE_THROTTLE
+                if (getattr(TIImage, "is_fast_tgp", False) or desired_aspect is not None)
+                else 0.15
+            )
+            self._resize_timer = self.set_timer(delay, self._on_resize_debounced)
 
-    def _on_resize_debounced(self, width: int) -> None:
+    def _on_resize_debounced(self) -> None:
         self._resize_timer = None
+        pending_width = self._pending_resize_width
+        self._pending_resize_width = 0
         if not self._engine or self.view_mode != ViewMode.IMAGE:
             return
         if self._get_app() is None:
             return
-        if width <= 0 or width == self._last_image_width:
+        vp_cols, vp_rows = self._viewport_dimensions()
+        cols = pending_width or vp_cols
+        cur_aspect = self._compressed_image_target_aspect(cols, vp_rows)
+        if cols <= 0 or (
+            cols == self._last_image_width and cur_aspect == self._last_image_aspect
+        ):
             return
-        self._last_image_width = width
+        self._last_image_width = cols
         self._schedule_image_render()
 
     @property
@@ -1043,6 +1186,7 @@ class PDFViewer(Widget):
         self._last_image_width = 0
         self._last_viewport_height = 0
         self._last_image_size = (0, 0)
+        self._last_image_aspect = None
         self._last_rendered_pages = ()
         self._back_stack.clear()
         self._forward_stack.clear()
@@ -1080,8 +1224,17 @@ class PDFViewer(Widget):
             self.post_message(self.PageChanged(value, total))
 
     def watch_view_mode(self, _value: ViewMode) -> None:
+        new_eff = self.effective_layout
+        layout_changed = new_eff != self._last_effective_layout
+        self._last_effective_layout = new_eff
+        if layout_changed:
+            anchor = self._spread_anchor(self.current_page, layout=new_eff)
+            if anchor != self.current_page:
+                self.current_page = anchor
         if self._engine:
             self._rebuild()
+            if layout_changed:
+                self.post_message(self.LayoutChanged())
         else:
             self._sync_indicators()
 
@@ -1759,14 +1912,31 @@ class PDFViewer(Widget):
 
         cols, rows = self._viewport_dimensions()
         is_spread = len(visible) == 2
+        target_aspect = self._compressed_image_target_aspect(cols, rows, visible=visible)
         render_width = self._get_image_render_width(spread=is_spread)
+        if target_aspect is not None and rows > 0:
+            ideal_cols = round(
+                rows * self._natural_visible_aspect_ratio(visible) * self._cell_aspect_ratio()
+            )
+            cap = 2400 if is_spread else 1600
+            render_width = max(render_width, min(cap, ideal_cols * 16))
         engine = self._engine
 
         def _render_and_prepare() -> Any:
             if is_spread:
-                img = engine.render_spread_image(visible[0], visible[1], render_width)
+                if target_aspect is not None:
+                    img = engine.render_spread_image(
+                        visible[0], visible[1], render_width, target_aspect=target_aspect
+                    )
+                else:
+                    img = engine.render_spread_image(visible[0], visible[1], render_width)
             else:
-                img = engine.render_page_image(visible[0], render_width)
+                if target_aspect is not None:
+                    img = engine.render_page_image(
+                        visible[0], render_width, target_aspect=target_aspect
+                    )
+                else:
+                    img = engine.render_page_image(visible[0], render_width)
             if getattr(TIImage, "is_fast_tgp", False) and isinstance(img, PILImage.Image):
                 encode_pil_png_base64(img)
             return img
@@ -1793,19 +1963,30 @@ class PDFViewer(Widget):
         img_w = getattr(pil_img, "width", 0)
         img_h = getattr(pil_img, "height", 0)
         self._last_image_size = (img_w, img_h)
+        self._last_image_aspect = target_aspect
         self._last_rendered_pages = visible
         if self._zoom_timer is not None:
             self._zoom_timer.stop()
             self._zoom_timer = None
+        app = self._get_app()
         try:
-            self._apply_image_zoom_styles(cols, rows, img_w, img_h)
-            img_widget = self.query_one("#pdf-image", TIImage)
-            img_widget.image = pil_img
-            self.query_one("#pdf-scroll").scroll_home(animate=False)
+            ctx = app.batch_update() if app is not None else nullcontext()
+            with ctx:
+                self._apply_image_zoom_styles(cols, rows, img_w, img_h)
+                img_widget = self.query_one("#pdf-image", TIImage)
+                img_widget.image = pil_img
+                self.query_one("#pdf-scroll").scroll_home(animate=False)
         except Exception:
             if not self.is_mounted:
                 return
             raise
+        cur_cols, cur_rows = self._viewport_dimensions()
+        cur_aspect = self._compressed_image_target_aspect(cur_cols, cur_rows)
+        if cur_cols > 0 and (cur_cols != cols or cur_aspect != target_aspect):
+            if self._resize_timer is None:
+                self._resize_timer = self.set_timer(
+                    self._TGP_RESIZE_THROTTLE, self._on_resize_debounced
+                )
         self._prefetch_adjacent()
 
     async def _render_text_async(self, pages: tuple[int, ...], seq: int) -> None:
@@ -2236,13 +2417,14 @@ class PDFViewer(Widget):
             return
         try:
             img_widget = self.query_one("#pdf-image", TIImage)
+            cols, rows = self._viewport_dimensions()
             if (
                 img_widget.image is not None
                 and self._last_image_size != (0, 0)
                 and self._last_rendered_pages == self.get_visible_pages()
+                and self._compressed_image_target_aspect(cols, rows) == self._last_image_aspect
             ):
                 scroll = self.query_one("#pdf-scroll")
-                cols, rows = self._viewport_dimensions()
                 app = self._get_app()
                 if app is not None:
                     with app.batch_update():

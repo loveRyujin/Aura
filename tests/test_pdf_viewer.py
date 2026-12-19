@@ -11,6 +11,8 @@ import pymupdf
 from PIL import Image as PILImage
 from textual.app import App, ComposeResult
 from textual.containers import ScrollableContainer
+from textual.events import Resize
+from textual.geometry import Size
 from textual.widgets import Markdown, Static
 from textual_image.widget import TGPImage
 
@@ -948,6 +950,289 @@ class TestPhase2SpreadLayout:
                         assert img_widget.image is not None
                         assert img_widget.image.width > img_widget.image.height
                         assert "Pages 2-3/4" in indicator.render()
+                finally:
+                    engine.close()
+
+        asyncio.run(_run())
+
+    def test_image_spread_ratio_fallback_and_immediate_resize(self, tmp_path: Path) -> None:
+        pages = [f"Spread ratio page {i}" for i in range(4)]
+        pdf_file = _create_pdf(tmp_path / "spread_ratio.pdf", pages)
+
+        async def _run() -> None:
+            app = _ViewerApp()
+            async with app.run_test(size=(140, 45)) as pilot:
+                viewer = app.query_one(PDFViewer)
+                viewer.configure_defaults(UIConfig(default_layout="spread", spread_min_width=110))
+                engine = PDFEngine(pdf_file)
+                try:
+                    with (
+                        patch.object(engine, "_render_with_pdf2image", return_value=None),
+                        patch.object(PDFViewer, "_cell_aspect_ratio", return_value=2.0),
+                    ):
+                        viewer.load_pdf(engine)
+                        await app.workers.wait_for_complete()
+                        viewer.view_mode = ViewMode.IMAGE
+                        viewer.go_to_page(1)
+                        await pilot.pause(0.08)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+
+                        scroll = viewer.query_one("#pdf-scroll")
+                        img_widget = viewer.query_one("#pdf-image")
+                        indicator = viewer.query_one(PageIndicator)
+
+                        # At 44 viewport rows, ideal spread ~124 cols -> 60% ratio = 75 cols
+                        assert viewer.effective_spread_min_width == 75
+                        assert viewer.effective_layout == PageLayout.SPREAD
+                        assert viewer.get_visible_pages() == (1, 2)
+                        natural_ar = img_widget.image.width / img_widget.image.height
+
+                        # Narrow to 95 cols (< TEXT 110, >= IMAGE 75): keeps SPREAD, keeps full vertical height,
+                        # and shrinks horizontally immediately without overflow
+                        viewer.styles.width = 95
+                        await pilot.pause(0.02)
+                        assert viewer._resize_timer is not None
+                        assert viewer.effective_layout == PageLayout.SPREAD
+                        assert viewer.get_visible_pages() == (1, 2)
+                        assert scroll.max_scroll_x == 0
+                        assert scroll.max_scroll_y == 0
+                        assert img_widget.region.width == 94
+                        assert img_widget.region.height == scroll.size.height == 44
+
+                        # Quick widen back before 0.15s debounce cancels stale timer & restores width
+                        viewer.styles.width = "1fr"
+                        await pilot.pause(0.02)
+                        assert viewer._resize_timer is None
+                        await pilot.pause(0.2)
+                        await app.workers.wait_for_complete()
+                        assert viewer._last_image_width == 140
+                        assert viewer.effective_layout == PageLayout.SPREAD
+                        assert abs((img_widget.image.width / img_widget.image.height) - natural_ar) < 0.02
+
+                        # Settle at 95 cols -> rendered image preserves full height & compresses horizontally
+                        viewer.styles.width = 95
+                        await pilot.pause(0.25)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert img_widget.region.width == 94
+                        assert img_widget.region.height == scroll.size.height == 44
+                        assert scroll.max_scroll_x == 0
+                        assert scroll.max_scroll_y == 0
+                        expected_ar = 94 / (44 * 2.0)
+                        assert (img_widget.image.width / img_widget.image.height) < natural_ar
+                        assert abs((img_widget.image.width / img_widget.image.height) - expected_ar) < 0.02
+
+                        # Narrow to 70 cols (< 75 ratio threshold): falls back 2P->1P
+                        viewer.styles.width = 70
+                        await pilot.pause(0.2)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert viewer.effective_layout == PageLayout.SINGLE
+                        assert viewer.get_visible_pages() == (1,)
+                        assert indicator.layout_label == "2P→1P"
+
+                        # Widen back to 95 cols: auto-restores SPREAD compressed horizontally at full height
+                        viewer.styles.width = 95
+                        await pilot.pause(0.2)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert viewer.effective_layout == PageLayout.SPREAD
+                        assert viewer.get_visible_pages() == (1, 2)
+                        assert indicator.layout_label == "2P·C"
+                        assert img_widget.region.width == 94
+                        assert img_widget.region.height == scroll.size.height == 44
+
+                        # Tall viewport is still capped at _spread_min_width (110)
+                        assert viewer._effective_spread_min_width(rows=100) == 110
+                        # Short viewport respects 65-col floor unless _spread_min_width is lower
+                        assert viewer._effective_spread_min_width(rows=25) == 65
+                        viewer.configure_defaults(
+                            UIConfig(default_layout="spread", spread_min_width=60)
+                        )
+                        assert viewer._effective_spread_min_width(rows=25) == 60
+                finally:
+                    engine.close()
+
+        asyncio.run(_run())
+
+    def test_view_mode_toggle_at_intermediate_width_updates_spread_layout(
+        self, tmp_path: Path
+    ) -> None:
+        pages = [f"Toggle view page {i}" for i in range(4)]
+        pdf_file = _create_pdf(tmp_path / "toggle_view_spread.pdf", pages)
+        layout_events: list[PDFViewer.LayoutChanged] = []
+
+        class _TrackingViewerApp(App):
+            def compose(self) -> ComposeResult:
+                yield PDFViewer()
+
+            def on_pdfviewer_layout_changed(self, event: PDFViewer.LayoutChanged) -> None:
+                layout_events.append(event)
+
+        async def _run() -> None:
+            app = _TrackingViewerApp()
+            async with app.run_test(size=(95, 35)) as pilot:
+                viewer = app.query_one(PDFViewer)
+                viewer.configure_defaults(UIConfig(default_layout="spread", spread_min_width=110))
+                engine = PDFEngine(pdf_file)
+                try:
+                    with (
+                        patch.object(engine, "_render_with_pdf2image", return_value=None),
+                        patch.object(PDFViewer, "_cell_aspect_ratio", return_value=2.0),
+                    ):
+                        viewer.load_pdf(engine, initial_page=2)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+
+                        indicator = viewer.query_one(PageIndicator)
+                        assert viewer.view_mode == ViewMode.TEXT
+                        assert viewer.effective_layout == PageLayout.SINGLE
+                        assert indicator.layout_label == "2P→1P"
+                        assert viewer.get_visible_pages() == (2,)
+                        layout_events.clear()
+
+                        # Switching to IMAGE at 95 cols activates SPREAD and normalizes anchor
+                        viewer.toggle_view_mode()
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert viewer.effective_layout == PageLayout.SPREAD
+                        assert viewer.current_page == 1
+                        assert viewer.get_visible_pages() == (1, 2)
+                        assert indicator.layout_label == "2P·C"
+                        assert len(layout_events) == 1
+
+                        # Switching back to TEXT returns to 2P->1P cleanly
+                        viewer.toggle_view_mode()
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert viewer.effective_layout == PageLayout.SINGLE
+                        assert indicator.layout_label == "2P→1P"
+                        assert viewer.get_visible_pages() == (1,)
+                        assert len(layout_events) == 2
+                finally:
+                    engine.close()
+
+        asyncio.run(_run())
+
+    def test_exact_cell_aspect_ratio_full_vertical_resolution_and_drag_throttle(
+        self, tmp_path: Path
+    ) -> None:
+        with (
+            patch("sys.__stdout__") as mock_stdout,
+            patch(
+                "textual_image._terminal.get_tiocgwinsz",
+                return_value=(45, 155, 1440, 900),
+            ),
+        ):
+            mock_stdout.isatty.return_value = True
+            ratio = PDFViewer._cell_aspect_ratio()
+            assert abs(ratio - ((900 / 45) / (1440 / 155))) < 1e-6
+
+        pages = [f"Sharp spread page {i}" for i in range(4)]
+        pdf_file = _create_pdf(tmp_path / "sharp_throttle.pdf", pages)
+
+        async def _run() -> None:
+            app = _ViewerApp()
+            async with app.run_test(size=(155, 45)) as pilot:
+                viewer = app.query_one(PDFViewer)
+                viewer.configure_defaults(UIConfig(default_layout="spread", spread_min_width=110))
+                engine = PDFEngine(pdf_file)
+                try:
+                    with (
+                        patch.object(engine, "_render_with_pdf2image", return_value=None),
+                        patch.object(PDFViewer, "_cell_aspect_ratio", return_value=2.0),
+                    ):
+                        viewer.load_pdf(engine)
+                        await app.workers.wait_for_complete()
+                        viewer.view_mode = ViewMode.IMAGE
+                        viewer.go_to_page(1)
+                        await pilot.pause(0.08)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+
+                        # Rapid continuous drag narrowing must not reset/starve throttle timer
+                        viewer.on_resize(Resize(Size(120, 45), Size(120, 45), Size(120, 45)))
+                        first_timer = viewer._resize_timer
+                        assert first_timer is not None
+                        viewer.on_resize(Resize(Size(108, 45), Size(108, 45), Size(108, 45)))
+                        assert viewer._resize_timer is first_timer
+                        if viewer._resize_timer is not None:
+                            viewer._resize_timer.stop()
+                            viewer._resize_timer = None
+                        viewer._pending_resize_width = 0
+
+                        viewer.styles.width = 95
+                        await pilot.pause(0.1)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+
+                        img_widget = viewer.query_one("#pdf-image")
+                        assert viewer._last_image_width == 95
+                        assert img_widget.region.width == 94
+                        assert img_widget.region.height == 44
+                        # Full vertical resolution preserved despite narrowed horizontal columns
+                        assert img_widget.image is not None
+                        assert img_widget.image.height >= 1200
+                finally:
+                    engine.close()
+
+        asyncio.run(_run())
+
+    def test_single_page_vertical_fill_on_narrow_column_and_squeeze_floor(
+        self, tmp_path: Path
+    ) -> None:
+        pages = [f"Narrow 1P page {i}" for i in range(4)]
+        pdf_file = _create_pdf(tmp_path / "narrow_1p.pdf", pages)
+
+        async def _run() -> None:
+            app = _ViewerApp()
+            async with app.run_test(size=(140, 45)) as pilot:
+                viewer = app.query_one(PDFViewer)
+                viewer.configure_defaults(UIConfig(default_layout="spread", spread_min_width=110))
+                engine = PDFEngine(pdf_file)
+                try:
+                    with (
+                        patch.object(engine, "_render_with_pdf2image", return_value=None),
+                        patch.object(PDFViewer, "_cell_aspect_ratio", return_value=2.0),
+                    ):
+                        viewer.load_pdf(engine)
+                        await app.workers.wait_for_complete()
+                        viewer.view_mode = ViewMode.IMAGE
+                        viewer.go_to_page(1)
+                        await pilot.pause(0.08)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+
+                        scroll = viewer.query_one("#pdf-scroll")
+                        img_widget = viewer.query_one("#pdf-image")
+                        natural_ar = engine.get_page_aspect_ratio(1)
+
+                        # Narrow to 50 cols (2P->1P fallback, within 65% floor):
+                        # fills 100% vertical height and 49 horizontal cols cleanly.
+                        viewer.styles.width = 50
+                        await pilot.pause(0.1)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert viewer.effective_layout == PageLayout.SINGLE
+                        assert img_widget.region.width == 49
+                        assert img_widget.region.height == scroll.size.height == 44
+                        assert scroll.max_scroll_y == 0
+                        assert img_widget.image is not None
+                        assert img_widget.image.height >= 1100
+                        expected_ar = 49 / (44 * 2.0)
+                        assert abs((img_widget.image.width / img_widget.image.height) - expected_ar) < 0.02
+
+                        # Squeeze extremely narrow (30 cols, past 65% floor):
+                        # caps horizontal squeeze at 65% of natural aspect ratio smoothly.
+                        viewer.styles.width = 30
+                        await pilot.pause(0.1)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert img_widget.region.width == 29
+                        assert img_widget.region.height < scroll.size.height
+                        floor_ar = natural_ar * viewer._SINGLE_IMAGE_MIN_SQUEEZE
+                        assert abs((img_widget.image.width / img_widget.image.height) - floor_ar) < 0.02
                 finally:
                     engine.close()
 
