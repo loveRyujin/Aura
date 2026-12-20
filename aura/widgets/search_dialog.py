@@ -7,9 +7,11 @@ from dataclasses import dataclass
 
 from rich.text import Text
 from textual.app import ComposeResult
+from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.message import Message
 from textual.screen import ModalScreen
+from textual.timer import Timer
 from textual.widgets import Checkbox, Input, Label, ListItem, ListView
 
 from aura.markup import escape_markup as _escape_markup
@@ -101,8 +103,23 @@ class SearchResult(ListItem):
         return self._rendered
 
 
+class _SearchInput(Input):
+    """Search query input that hands focus to the results list on Down arrow."""
+
+    BINDINGS = [
+        Binding("down", "focus_results", "Results", show=False),
+    ]
+
+    def action_focus_results(self) -> None:
+        dialog = next((a for a in self.ancestors if isinstance(a, SearchDialog)), None)
+        if dialog is not None:
+            dialog.focus_results()
+
+
 class SearchDialog(ModalScreen[SearchSelection | None]):
     """Modal search dialog that returns a SearchSelection."""
+
+    _LIVE_DEBOUNCE_SECONDS = 0.18
 
     DEFAULT_CSS = """
     SearchDialog {
@@ -129,12 +146,17 @@ class SearchDialog(ModalScreen[SearchSelection | None]):
 
     SearchDialog #search-options {
         height: auto;
-        margin-bottom: 1;
+        margin-bottom: 0;
     }
 
     SearchDialog #search-options Checkbox {
         width: auto;
         margin-right: 2;
+    }
+
+    SearchDialog #search-status {
+        height: 1;
+        color: $text-muted;
     }
 
     SearchDialog ListView {
@@ -147,7 +169,7 @@ class SearchDialog(ModalScreen[SearchSelection | None]):
 
     SearchDialog #no-results {
         color: $text-muted;
-        padding: 1 0;
+        padding: 0 0 1 0;
     }
     """
 
@@ -158,6 +180,28 @@ class SearchDialog(ModalScreen[SearchSelection | None]):
     ]
 
     class SearchRequested(Message):
+        """Emitted immediately when Enter submits a search query."""
+
+        def __init__(
+            self,
+            query: str,
+            *,
+            case_sensitive: bool = False,
+            regex: bool = False,
+            request_id: int = 0,
+        ) -> None:
+            super().__init__()
+            self.query = query
+            self.case_sensitive = case_sensitive
+            self.regex = regex
+            self.request_id = request_id
+
+    # Alias for callers referencing SearchDialog.SearchSubmitted.
+    SearchSubmitted = SearchRequested
+
+    class LiveQueryChanged(Message):
+        """Emitted after a short debounce while typing in #search-input."""
+
         def __init__(
             self,
             query: str,
@@ -186,11 +230,13 @@ class SearchDialog(ModalScreen[SearchSelection | None]):
         self._last_query = initial_query
         self._last_results: list[tuple[int, str]] = []
         self._request_id: int = 0
+        self._searching: bool = False
+        self._debounce_timer: Timer | None = None
 
     def compose(self) -> ComposeResult:
         with Vertical(id="search-container"):
             yield Label("Search in Document", id="search-title")
-            yield Input(
+            yield _SearchInput(
                 value=self._initial_query,
                 placeholder="Type to search...",
                 id="search-input",
@@ -206,15 +252,25 @@ class SearchDialog(ModalScreen[SearchSelection | None]):
                     value=self._regex,
                     id="opt-regex",
                 )
+            yield Label("", id="search-status")
             yield Label("", id="no-results")
             yield ListView(id="search-results")
 
     def on_mount(self) -> None:
         self.query_one("#search-results", ListView).display = False
+        self.query_one("#no-results", Label).display = False
         input_widget = self.query_one("#search-input", Input)
         input_widget.focus()
         if self._initial_query:
             input_widget.action_end()
+
+    def on_unmount(self) -> None:
+        self._cancel_debounce()
+
+    def _cancel_debounce(self) -> None:
+        if self._debounce_timer is not None:
+            self._debounce_timer.stop()
+            self._debounce_timer = None
 
     def _clear_results(self) -> None:
         lv = self.query_one("#search-results", ListView)
@@ -222,9 +278,59 @@ class SearchDialog(ModalScreen[SearchSelection | None]):
             lv.clear()
         lv.display = False
         self._last_results = []
+        self._searching = False
+        self.query_one("#search-status", Label).update("")
         self.query_one("#no-results", Label).display = False
 
+    def set_searching(self, searching: bool = True) -> None:
+        """Show or clear the ``Searching...`` progress status label."""
+        self._searching = searching
+        status = self.query_one("#search-status", Label)
+        if searching:
+            self.query_one("#no-results", Label).display = False
+            status.update("Searching...")
+        elif str(status.content) == "Searching...":
+            status.update("")
+
+    def focus_results(self) -> None:
+        """Move focus from the search input into the results ListView if visible."""
+        lv = self.query_one("#search-results", ListView)
+        if lv.display and lv.children:
+            lv.focus()
+            if lv.index is None:
+                lv.index = 0
+
+    def _emit_live_query(self) -> None:
+        self._debounce_timer = None
+        if not self.is_mounted:
+            return
+        query = self.query_one("#search-input", Input).value.strip()
+        if query == "":
+            self._last_query = ""
+            self._request_id += 1
+            self.set_searching(False)
+            self.post_message(
+                self.LiveQueryChanged(
+                    "",
+                    case_sensitive=self._case_sensitive,
+                    regex=self._regex,
+                    request_id=self._request_id,
+                )
+            )
+        elif len(query) >= 2:
+            self._last_query = query
+            self._request_id += 1
+            self.post_message(
+                self.LiveQueryChanged(
+                    query,
+                    case_sensitive=self._case_sensitive,
+                    regex=self._regex,
+                    request_id=self._request_id,
+                )
+            )
+
     def _submit_search(self) -> None:
+        self._cancel_debounce()
         query = self.query_one("#search-input", Input).value.strip()
         if not query:
             return
@@ -241,7 +347,17 @@ class SearchDialog(ModalScreen[SearchSelection | None]):
 
     def on_input_changed(self, event: Input.Changed) -> None:
         if event.input.id == "search-input":
+            self._cancel_debounce()
             self._clear_results()
+            stripped = event.value.strip()
+            if stripped == "" and self._request_id > 0:
+                # Invalidate any in-flight search immediately when input is cleared.
+                self._request_id += 1
+            if stripped == "" or len(stripped) >= 2:
+                self._debounce_timer = self.set_timer(
+                    self._LIVE_DEBOUNCE_SECONDS,
+                    self._emit_live_query,
+                )
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         if event.input.id == "search-input":
@@ -254,6 +370,7 @@ class SearchDialog(ModalScreen[SearchSelection | None]):
             self._regex = event.value
         else:
             return
+        self._cancel_debounce()
         self._clear_results()
         if self.query_one("#search-input", Input).value.strip():
             self._submit_search()
@@ -266,27 +383,31 @@ class SearchDialog(ModalScreen[SearchSelection | None]):
         cb = self.query_one("#opt-regex", Checkbox)
         cb.value = not cb.value
 
-    def show_results(
+    def set_results(
         self,
         results: list[tuple[int, str]],
         *,
         request_id: int | None = None,
     ) -> None:
+        """Populate search results and update the ``#search-status`` summary."""
         if request_id is not None and request_id != self._request_id:
             return
+        self._searching = False
         lv = self.query_one("#search-results", ListView)
+        status = self.query_one("#search-status", Label)
         no_results = self.query_one("#no-results", Label)
         if lv.children:
             lv.clear()
         self._last_results = list(results)
+        no_results.display = False
 
         if not results:
-            no_results.update("No results found.")
-            no_results.display = True
+            status.update("No matches found")
             lv.display = False
             return
 
-        no_results.display = False
+        count = len(results)
+        status.update("1 match" if count == 1 else f"{count} matches")
         lv.display = True
         pattern = _compile_search_pattern(
             self._last_query,
@@ -304,6 +425,15 @@ class SearchDialog(ModalScreen[SearchSelection | None]):
             )
             for page, snippet in results
         )
+
+    def show_results(
+        self,
+        results: list[tuple[int, str]],
+        *,
+        request_id: int | None = None,
+    ) -> None:
+        """Backward-compatible alias for :meth:`set_results`."""
+        self.set_results(results, request_id=request_id)
 
     def show_error(
         self,
@@ -332,4 +462,5 @@ class SearchDialog(ModalScreen[SearchSelection | None]):
             )
 
     def action_cancel(self) -> None:
+        self._cancel_debounce()
         self.dismiss(None)
