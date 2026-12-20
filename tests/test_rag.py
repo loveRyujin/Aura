@@ -553,6 +553,156 @@ class TestRAGService:
             assert rag.has_index(str(book_path)) is False
             rag.close()
 
+    def test_real_pdf_cjk_and_compound_retrieval_preserves_clean_chunk_text(self):
+        import pymupdf
+
+        from aura.pdf_engine import PDFEngine
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pdf_path = Path(tmpdir) / "bilingual_paper.pdf"
+            doc = pymupdf.open()
+
+            p0 = doc.new_page()
+            p0.insert_textbox(
+                pymupdf.Rect(50, 50, 520, 220),
+                "第一章介绍大语言模型与交叉熵损失函数在预训练阶段的作用。",
+                fontname="china-s",
+            )
+            p1 = doc.new_page()
+            p1.insert_textbox(
+                pymupdf.Rect(50, 50, 520, 220),
+                "Transformer架构的核心是自注意力机制，可结合 gpt-4o-mini 与 sqlite_vec.load 检索。",
+                fontname="china-s",
+            )
+            p2 = doc.new_page()
+            p2.insert_textbox(
+                pymupdf.Rect(50, 50, 520, 220),
+                "English appendix discusses self-atten-\ntion and back-\npropagation optimization.",
+            )
+            doc.set_toc([[1, "第一章", 1], [1, "第二章", 2], [1, "Appendix", 3]])
+            doc.save(str(pdf_path))
+            doc.close()
+
+            cfg = EmbeddingConfig(dimension=3, chunk_size=512, chunk_overlap=64)
+            rag = RAGService(cfg)
+            rag._embedder = FakeEmbedder(3)
+            rag._db_path = lambda _: Path(tmpdir) / "bilingual.db"
+
+            engine = PDFEngine(pdf_path)
+            try:
+                indexed = asyncio.run(rag.build_index(engine, str(pdf_path)))
+                assert indexed == 3
+                assert rag.get_index_status(str(pdf_path)).ready is True
+
+                # Hybrid retrieval with uniform vectors relies on FTS5 RRF ranking
+                zh_hits = asyncio.run(rag.retrieve("什么是自注意力机制？", str(pdf_path), top_k=2))
+                assert len(zh_hits) >= 1
+                assert zh_hits[0].page_num == 1
+                assert "自注意力机制" in zh_hits[0].text
+                # Clean human-readable text without leaked bigram space tokens
+                assert "自注 注意" not in zh_hits[0].text
+
+                # Offline FTS fallback when embedder fails
+                class _OfflineEmbedder(FakeEmbedder):
+                    async def embed_query(self, text: str) -> list[float]:
+                        raise RuntimeError("offline")
+
+                rag._embedder = _OfflineEmbedder(3)
+                hits_2char = asyncio.run(rag.retrieve("模型", str(pdf_path), top_k=2))
+                assert len(hits_2char) == 1
+                assert hits_2char[0].page_num == 0
+
+                hits_code = asyncio.run(
+                    rag.retrieve("How is sqlite_vec.load used with gpt-4o-mini?", str(pdf_path))
+                )
+                assert len(hits_code) >= 1
+                assert hits_code[0].page_num == 1
+
+                hits_dehyph = asyncio.run(rag.retrieve("backpropagation", str(pdf_path)))
+                assert len(hits_dehyph) == 1
+                assert hits_dehyph[0].page_num == 2
+                assert "backpropagation" in hits_dehyph[0].text
+
+                formatted = RAGService.format_context(zh_hits[:1])
+                assert "--- p.2, 第二章 ---" in formatted
+                assert "自注 注意" not in formatted
+            finally:
+                engine.close()
+                rag.close()
+
+    def test_legacy_v020_index_marks_stale_for_chunker_upgrade_and_fts_auto_heals(self):
+        import numpy as np
+        import sqlite_vec as _sqlite_vec
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            book_path = Path(tmpdir) / "book.pdf"
+            book_path.write_text("placeholder")
+            db_path = Path(tmpdir) / "legacy_rag.db"
+            mtime = str(book_path.stat().st_mtime_ns)
+
+            # Simulate a v0.2.0 cached DB (has v0.2.0 metadata keys, no chunker_version, old FTS)
+            raw = sqlite3.connect(str(db_path))
+            raw.enable_load_extension(True)
+            _sqlite_vec.load(raw)
+            raw.enable_load_extension(False)
+            raw.execute("CREATE TABLE metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            raw.execute(
+                "CREATE TABLE chunks ("
+                "  id INTEGER PRIMARY KEY, page INTEGER NOT NULL, section TEXT NOT NULL,"
+                "  text TEXT NOT NULL, chunk_index INTEGER NOT NULL)"
+            )
+            raw.execute("CREATE VIRTUAL TABLE vec_chunks USING vec0(embedding float[3])")
+            raw.execute(
+                "CREATE VIRTUAL TABLE chunks_fts USING fts5(text, section, tokenize='unicode61')"
+            )
+            legacy_zh = "旧版缓存中的自注意力机制与大语言模型章节。"
+            raw.execute(
+                "INSERT INTO chunks VALUES (0, 0, 'Intro', ?, 0)",
+                (legacy_zh,),
+            )
+            raw.execute(
+                "INSERT INTO vec_chunks (rowid, embedding) VALUES (0, ?)",
+                (np.array([1.0, 0.0, 0.0], dtype=np.float32),),
+            )
+            raw.execute("INSERT INTO chunks_fts VALUES (?, 'Intro')", (legacy_zh,))
+            cfg = EmbeddingConfig(dimension=3)
+            raw.executemany(
+                "INSERT INTO metadata VALUES (?, ?)",
+                [
+                    ("embedding_model", cfg.resolved_model),
+                    ("embedding_dimension", "3"),
+                    ("chunk_size", str(cfg.chunk_size)),
+                    ("chunk_overlap", str(cfg.chunk_overlap)),
+                    ("file_mtime", mtime),
+                    ("chunk_count", "1"),
+                ],
+            )
+            raw.commit()
+            raw.close()
+
+            rag = RAGService(cfg)
+            rag._embedder = FakeEmbedder(3)
+            rag._db_path = lambda _: db_path
+
+            # Missing chunker_version marks legacy index stale so online runs rebuild cleanly
+            status = rag.get_index_status(str(book_path))
+            assert status.exists is True
+            assert status.ready is False
+            assert status.stale is True
+
+            # Even before rebuild (e.g. offline), VectorStore auto-upgraded chunks_fts for CJK!
+            pre_rebuild_hits = asyncio.run(rag.retrieve("什么是自注意力机制？", str(book_path)))
+            assert len(pre_rebuild_hits) == 1
+            assert pre_rebuild_hits[0].text == legacy_zh
+
+            # Rebuilding updates chunker_version and marks index ready
+            rebuilt = asyncio.run(rag.build_index(FakeEngine(book_path), str(book_path)))
+            assert rebuilt > 0
+            post_status = rag.get_index_status(str(book_path))
+            assert post_status.ready is True
+            assert post_status.stale is False
+            rag.close()
+
 
 class TestEmbeddingService:
     def test_ollama_omits_dimensions_kwarg_while_openai_includes_it(self, monkeypatch):
