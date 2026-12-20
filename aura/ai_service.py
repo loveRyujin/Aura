@@ -6,13 +6,13 @@ import asyncio
 import base64
 import io
 import re
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
 from aura.config import AIConfig
-from aura.session import ChatMessage, ChatSession
+from aura.session import ChatMessage, ChatSession, serialize_message_sources
 
 _litellm_acompletion: Callable[..., Awaitable[Any]] | None = None
 
@@ -307,6 +307,19 @@ _COMPRESS_PROMPT = (
 )
 
 _RECENT_ROUNDS = 3
+_COMPRESS_THRESHOLD_ROUNDS = 5
+_CANCELLED_SUFFIX = "\n\n*[Cancelled]*"
+
+
+def _pinned_message_indices(messages: Sequence[ChatMessage]) -> set[int]:
+    """Return indices of pinned assistant answers and their preceding user prompts."""
+    keep_indices: set[int] = set()
+    for idx, msg in enumerate(messages):
+        if msg.role == "assistant" and msg.pinned:
+            keep_indices.add(idx)
+            if idx > 0 and messages[idx - 1].role == "user":
+                keep_indices.add(idx - 1)
+    return keep_indices
 
 
 # ── AI Service ───────────────────────────────────────────────────
@@ -389,21 +402,32 @@ class AIService:
         page_context: str = "",
         image_data_url: str = "",
         page_context_label: str = "",
+        *,
+        sources: Sequence[Any] | None = None,
     ) -> AsyncIterator[str]:
         """Stream an AI response token by token."""
-        target_session = self._session
-        messages = self._build_messages(
-            user_input,
-            rag_context=rag_context,
-            page_context=page_context,
-            page_context_label=page_context_label,
-        )
-        prompt_chars = sum(len(m.content) for m in messages)
+        async with self._compress_lock:
+            target_session = self._session
+            messages = self._build_messages(
+                user_input,
+                rag_context=rag_context,
+                page_context=page_context,
+                page_context_label=page_context_label,
+            )
+            prompt_chars = sum(len(m.content) for m in messages)
 
-        user_msg: ChatMessage | None = None
-        if target_session is not None:
-            user_msg = ChatMessage(role="user", content=user_input)
-            target_session.messages.append(user_msg)
+            user_msg: ChatMessage | None = None
+            if target_session is not None:
+                user_msg = ChatMessage(role="user", content=user_input)
+                target_session.messages.append(user_msg)
+
+        def _rollback_user_msg() -> None:
+            if target_session is None or user_msg is None:
+                return
+            for idx in range(len(target_session.messages) - 1, -1, -1):
+                if target_session.messages[idx] is user_msg:
+                    target_session.messages.pop(idx)
+                    break
 
         api_messages: list[dict[str, Any]] = [
             {"role": m.role, "content": m.content} for m in messages
@@ -454,53 +478,124 @@ class AIService:
                 if delta:
                     full_response.append(delta)
                     yield delta
-        except (Exception, asyncio.CancelledError):
-            if (
-                target_session is not None
-                and user_msg is not None
-                and target_session.messages
-                and target_session.messages[-1] is user_msg
-            ):
-                target_session.messages.pop()
+        except asyncio.CancelledError:
+            partial_text = "".join(full_response)
+            async with self._compress_lock:
+                if partial_text and target_session is not None and self._session is target_session:
+                    assistant_msg = ChatMessage(
+                        role="assistant",
+                        content=f"{partial_text}{_CANCELLED_SUFFIX}",
+                        sources=serialize_message_sources(sources),
+                    )
+                    target_session.messages.append(assistant_msg)
+                    self._rounds_since_compress += 1
+                    if captured_usage is not None:
+                        turn_usage = captured_usage
+                    else:
+                        est_prompt = max(1, prompt_chars // 4)
+                        est_completion = max(1, len(partial_text) // 4)
+                        turn_usage = TokenUsage(
+                            prompt_tokens=est_prompt,
+                            completion_tokens=est_completion,
+                            total_tokens=est_prompt + est_completion,
+                            estimated=True,
+                        )
+                    self._last_usage = turn_usage
+                    self._session_usage.add(turn_usage)
+                else:
+                    _rollback_user_msg()
+            raise
+        except Exception:
+            async with self._compress_lock:
+                _rollback_user_msg()
             raise
 
         assistant_text = "".join(full_response)
-        assistant_msg = ChatMessage(role="assistant", content=assistant_text)
-        if target_session is not None and self._session is target_session:
-            target_session.messages.append(assistant_msg)
-            self._rounds_since_compress += 1
+        assistant_msg = ChatMessage(
+            role="assistant",
+            content=assistant_text,
+            sources=serialize_message_sources(sources),
+        )
+        async with self._compress_lock:
+            if target_session is not None and self._session is target_session:
+                target_session.messages.append(assistant_msg)
+                self._rounds_since_compress += 1
 
-        if captured_usage is not None:
-            turn_usage = captured_usage
-        else:
-            est_prompt = max(1, prompt_chars // 4)
-            est_completion = max(1, len(assistant_text) // 4) if assistant_text else 0
-            turn_usage = TokenUsage(
-                prompt_tokens=est_prompt,
-                completion_tokens=est_completion,
-                total_tokens=est_prompt + est_completion,
-                estimated=True,
-            )
-        if target_session is None or self._session is target_session:
-            self._last_usage = turn_usage
-            self._session_usage.add(turn_usage)
+            if captured_usage is not None:
+                turn_usage = captured_usage
+            else:
+                est_prompt = max(1, prompt_chars // 4)
+                est_completion = max(1, len(assistant_text) // 4) if assistant_text else 0
+                turn_usage = TokenUsage(
+                    prompt_tokens=est_prompt,
+                    completion_tokens=est_completion,
+                    total_tokens=est_prompt + est_completion,
+                    estimated=True,
+                )
+            if target_session is None or self._session is target_session:
+                self._last_usage = turn_usage
+                self._session_usage.add(turn_usage)
 
     # ── Context compression ──────────────────────────────────────
 
     async def maybe_compress(self) -> bool:
-        """Compress history if it exceeds the threshold."""
+        """Compress history if unsummarized/unpinned rounds reach threshold."""
         async with self._compress_lock:
             session = self._session
             if not session:
                 return False
+
+            completed_len = len(session.messages)
+            while completed_len > 0 and session.messages[completed_len - 1].role == "user":
+                completed_len -= 1
+
             keep = _RECENT_ROUNDS * 2
-            if len(session.messages) <= keep or self._rounds_since_compress < 5:
+            if completed_len <= keep:
                 return False
 
-            older_count = len(session.messages) - keep
-            older = session.messages[:older_count]
-            conversation_text = "\n".join(f"{m.role}: {m.content}" for m in older)
-            if session.compressed_summary.strip():
+            completed = session.messages[:completed_len]
+            all_pinned = _pinned_message_indices(completed)
+            unpinned_msg_count = completed_len - len(all_pinned)
+            unpinned_assistant_count = sum(
+                1
+                for idx, msg in enumerate(completed)
+                if idx not in all_pinned and msg.role == "assistant"
+            )
+            unpinned_rounds = max(unpinned_assistant_count, unpinned_msg_count // 2)
+            total_rounds = completed_len // 2
+            has_summary = bool(session.compressed_summary.strip())
+
+            should_compress = (
+                unpinned_rounds >= _COMPRESS_THRESHOLD_ROUNDS
+                or self._rounds_since_compress >= _COMPRESS_THRESHOLD_ROUNDS
+                or (not has_summary and total_rounds >= _COMPRESS_THRESHOLD_ROUNDS)
+            )
+            if not should_compress:
+                return False
+
+            older_count = completed_len - keep
+            if (
+                older_count > 0
+                and completed[older_count].role == "assistant"
+                and completed[older_count - 1].role == "user"
+            ):
+                older_count -= 1
+            if older_count <= 0:
+                return False
+
+            older = completed[:older_count]
+            keep_indices = _pinned_message_indices(older)
+            if len(keep_indices) >= len(older):
+                return False
+
+            if has_summary:
+                first_unpinned = next(idx for idx in range(len(older)) if idx not in keep_indices)
+                to_summarize = older[first_unpinned:]
+            else:
+                to_summarize = older
+
+            conversation_text = "\n".join(f"{m.role}: {m.content}" for m in to_summarize)
+            if has_summary:
                 conversation_text = (
                     f"Previous summary:\n{session.compressed_summary}\n\n{conversation_text}"
                 )
@@ -523,15 +618,12 @@ class AIService:
             except Exception:
                 return False
 
+            if not summary.strip():
+                return False
+
             if self._session is not session or len(session.messages) < older_count:
                 return False
 
-            keep_indices: set[int] = set()
-            for idx, msg in enumerate(older):
-                if msg.role == "assistant" and msg.pinned:
-                    keep_indices.add(idx)
-                    if idx > 0 and older[idx - 1].role == "user":
-                        keep_indices.add(idx - 1)
             preserved_pinned = [older[idx] for idx in sorted(keep_indices)]
 
             session.compressed_summary = summary
@@ -596,9 +688,8 @@ class AIService:
                 )
             )
 
-        keep = _RECENT_ROUNDS * 2
-        recent = self.history[-keep:] if self.history else []
-        messages.extend(recent)
+        if self.history:
+            messages.extend(self.history)
 
         if page_context:
             m = self._metadata

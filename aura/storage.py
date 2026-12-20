@@ -113,7 +113,8 @@ class AuraDatabase:
                 position INTEGER NOT NULL,
                 role TEXT NOT NULL,
                 content TEXT NOT NULL,
-                pinned INTEGER NOT NULL DEFAULT 0
+                pinned INTEGER NOT NULL DEFAULT 0,
+                sources_json TEXT NOT NULL DEFAULT '[]'
             );
 
             CREATE INDEX IF NOT EXISTS idx_session_messages_sid
@@ -127,6 +128,13 @@ class AuraDatabase:
             );
             """
         )
+        msg_cols = {
+            str(row[1]) for row in conn.execute("PRAGMA table_info(session_messages)").fetchall()
+        }
+        if "sources_json" not in msg_cols:
+            conn.execute(
+                "ALTER TABLE session_messages ADD COLUMN sources_json TEXT NOT NULL DEFAULT '[]'"
+            )
         conn.commit()
 
     def _set_meta(self, conn: sqlite3.Connection, key: str, value: str) -> None:
@@ -248,11 +256,20 @@ class AuraDatabase:
                         role = str(msg.get("role", "user"))
                         content = str(msg.get("content", ""))
                         pinned = 1 if msg.get("pinned", False) else 0
+                        raw_sources = msg.get("sources", [])
+                        sources_json = (
+                            json.dumps(
+                                [s for s in raw_sources if isinstance(s, dict)],
+                                ensure_ascii=False,
+                            )
+                            if isinstance(raw_sources, list)
+                            else "[]"
+                        )
                         conn.execute(
                             "INSERT INTO session_messages "
-                            "(session_id, position, role, content, pinned) "
-                            "VALUES (?, ?, ?, ?, ?)",
-                            (sid, idx, role, content, pinned),
+                            "(session_id, position, role, content, pinned, sources_json) "
+                            "VALUES (?, ?, ?, ?, ?, ?)",
+                            (sid, idx, role, content, pinned, sources_json),
                         )
         return imported
 

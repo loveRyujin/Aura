@@ -5,10 +5,11 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from aura.paths import atomic_write_json as _atomic_write_json
 from aura.paths import normalize_path as _normalize_path
@@ -21,11 +22,64 @@ if TYPE_CHECKING:
 _SESSION_COLUMNS = "id, title, book_path, compressed_summary, current_page, created_at, updated_at"
 
 
+def serialize_message_sources(sources: Sequence[Any] | None) -> list[dict[str, Any]]:
+    """Convert RetrievedChunk objects or source dicts into JSON-serializable dicts."""
+    if not sources:
+        return []
+    out: list[dict[str, Any]] = []
+    for item in sources:
+        if isinstance(item, dict):
+            raw_text = item.get("text", "")
+            raw_page = item.get("page_num")
+            raw_section = item.get("section", "")
+            raw_distance = item.get("distance", 0.0)
+        else:
+            raw_text = getattr(item, "text", "")
+            raw_page = getattr(item, "page_num", None)
+            raw_section = getattr(item, "section", "")
+            raw_distance = getattr(item, "distance", 0.0)
+        if raw_page is None:
+            continue
+        try:
+            page_num = int(raw_page)
+        except (TypeError, ValueError):
+            continue
+        try:
+            distance = float(raw_distance)
+        except (TypeError, ValueError):
+            distance = 0.0
+        out.append(
+            {
+                "page_num": page_num,
+                "section": str(raw_section or ""),
+                "text": str(raw_text or ""),
+                "distance": distance,
+            }
+        )
+    return out
+
+
+def _parse_sources_json(raw: Any) -> list[dict[str, Any]]:
+    if not raw:
+        return []
+    if isinstance(raw, list):
+        return serialize_message_sources(raw)
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except Exception:
+            return []
+        if isinstance(parsed, list):
+            return serialize_message_sources(parsed)
+    return []
+
+
 @dataclass
 class ChatMessage:
     role: str
     content: str
     pinned: bool = False
+    sources: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -144,7 +198,7 @@ class SessionManager:
 
     def _load_messages_sql(self, conn: sqlite3.Connection, session_id: str) -> list[ChatMessage]:
         rows = conn.execute(
-            "SELECT role, content, pinned FROM session_messages "
+            "SELECT role, content, pinned, sources_json FROM session_messages "
             "WHERE session_id = ? ORDER BY position ASC, id ASC",
             (session_id,),
         ).fetchall()
@@ -153,6 +207,7 @@ class SessionManager:
                 role=str(r["role"]),
                 content=str(r["content"]),
                 pinned=bool(r["pinned"]),
+                sources=_parse_sources_json(r["sources_json"]),
             )
             for r in rows
         ]
@@ -205,8 +260,8 @@ class SessionManager:
         if session.messages:
             conn.executemany(
                 "INSERT INTO session_messages "
-                "(session_id, position, role, content, pinned) "
-                "VALUES (?, ?, ?, ?, ?)",
+                "(session_id, position, role, content, pinned, sources_json) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
                 [
                     (
                         session.id,
@@ -214,6 +269,10 @@ class SessionManager:
                         msg.role,
                         msg.content,
                         1 if msg.pinned else 0,
+                        json.dumps(
+                            serialize_message_sources(msg.sources),
+                            ensure_ascii=False,
+                        ),
                     )
                     for idx, msg in enumerate(session.messages)
                 ],
@@ -232,7 +291,7 @@ class SessionManager:
                     if not rows:
                         return []
                     msg_rows = conn.execute(
-                        "SELECT m.session_id, m.role, m.content, m.pinned "
+                        "SELECT m.session_id, m.role, m.content, m.pinned, m.sources_json "
                         "FROM session_messages m "
                         "JOIN sessions s ON s.id = m.session_id "
                         "ORDER BY m.session_id, m.position ASC, m.id ASC"
@@ -246,7 +305,7 @@ class SessionManager:
                     if not rows:
                         return []
                     msg_rows = conn.execute(
-                        "SELECT m.session_id, m.role, m.content, m.pinned "
+                        "SELECT m.session_id, m.role, m.content, m.pinned, m.sources_json "
                         "FROM session_messages m "
                         "JOIN sessions s ON s.id = m.session_id "
                         "WHERE s.book_path = ? "
@@ -261,6 +320,7 @@ class SessionManager:
                             role=str(r["role"]),
                             content=str(r["content"]),
                             pinned=bool(r["pinned"]),
+                            sources=_parse_sources_json(r["sources_json"]),
                         )
                     )
                 return [
@@ -442,6 +502,9 @@ class SessionManager:
                     conn.commit()
             return
 
+        for msg in session.messages:
+            if msg.sources:
+                msg.sources = serialize_message_sources(msg.sources)
         h = _book_hash(session.book_path) if session.book_path else "global"
         fp = self._base_dir / f"{h}_{session.id}.json"
         _atomic_write_json(fp, asdict(session))
@@ -460,6 +523,9 @@ class SessionManager:
                 conn.commit()
             return
 
+        for msg in session.messages:
+            if msg.sources:
+                msg.sources = serialize_message_sources(msg.sources)
         h = _book_hash(session.book_path) if session.book_path else "global"
         fp = self._base_dir / f"{h}_{session.id}.json"
         _atomic_write_json(fp, asdict(session))
@@ -530,7 +596,17 @@ class SessionManager:
     @staticmethod
     def _load_file(fp: Path) -> ChatSession:
         data = json.loads(fp.read_text(encoding="utf-8"))
-        msgs = [ChatMessage(**m) for m in data.pop("messages", [])]
+        raw_msgs = data.pop("messages", [])
+        msgs = [
+            ChatMessage(
+                role=str(m.get("role", "user")),
+                content=str(m.get("content", "")),
+                pinned=bool(m.get("pinned", False)),
+                sources=serialize_message_sources(m.get("sources")),
+            )
+            for m in raw_msgs
+            if isinstance(m, dict)
+        ]
         session = ChatSession(**data, messages=msgs)
         session.book_path = _normalize_path(session.book_path)
         return session

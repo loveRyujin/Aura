@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from aura.rag import RetrievedChunk
 from aura.session import (
     ChatMessage,
     ChatSession,
@@ -13,6 +14,7 @@ from aura.session import (
     SessionSummary,
     _book_hash,
     display_session_title,
+    serialize_message_sources,
 )
 from aura.storage import AuraDatabase
 
@@ -533,3 +535,125 @@ class TestSessionManagerSQLiteOptimizations:
             finally:
                 if mgr._db is not None:
                     mgr._db.close()
+
+    def test_message_sources_persist_across_sqlite_json_and_legacy_schema_upgrade(
+        self, tmp_path: Path
+    ):
+        import sqlite3
+
+        chunks = [
+            RetrievedChunk(
+                text="Attention scales quadratically with sequence length.",
+                page_num=4,
+                section="3.2 Self-Attention",
+                distance=0.125,
+            ),
+            RetrievedChunk(
+                text="Multi-head projections allow parallel subspaces.",
+                page_num=5,
+                section="3.2.2 Multi-Head",
+                distance=0.25,
+            ),
+        ]
+        expected_sources = serialize_message_sources(chunks)
+        assert expected_sources == [
+            {
+                "page_num": 4,
+                "section": "3.2 Self-Attention",
+                "text": "Attention scales quadratically with sequence length.",
+                "distance": 0.125,
+            },
+            {
+                "page_num": 5,
+                "section": "3.2.2 Multi-Head",
+                "text": "Multi-head projections allow parallel subspaces.",
+                "distance": 0.25,
+            },
+        ]
+
+        # 1. Pre-v0.2.1 SQLite DB without sources_json auto-upgrades idempotently
+        legacy_db_path = tmp_path / "legacy_v020.db"
+        raw_conn = sqlite3.connect(str(legacy_db_path))
+        raw_conn.executescript(
+            """
+            CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                book_path TEXT NOT NULL,
+                compressed_summary TEXT NOT NULL DEFAULT '',
+                current_page INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE session_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                position INTEGER NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                pinned INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO sessions VALUES (
+                'old-s1', 'Chat 1', '/tmp/book.pdf', '', 2, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'
+            );
+            INSERT INTO session_messages (session_id, position, role, content, pinned)
+            VALUES ('old-s1', 0, 'user', 'Old Q', 0), ('old-s1', 1, 'assistant', 'Old A', 1);
+            """
+        )
+        raw_conn.commit()
+        raw_conn.close()
+
+        db = AuraDatabase(legacy_db_path, auto_migrate_legacy=False)
+        mgr = SessionManager(db=db)
+        try:
+            upgraded = mgr.get_session("old-s1")
+            assert upgraded is not None
+            assert [(m.role, m.content, m.pinned, m.sources) for m in upgraded.messages] == [
+                ("user", "Old Q", False, []),
+                ("assistant", "Old A", True, []),
+            ]
+
+            # Save new turn with sources, toggle pin, and verify both get_session and list_sessions
+            upgraded.messages.append(ChatMessage(role="user", content="New Q"))
+            upgraded.messages.append(
+                ChatMessage(role="assistant", content="New A [p.5]", sources=expected_sources)
+            )
+            mgr.save_session(upgraded)
+            assert mgr.toggle_message_pin(upgraded, 3) is True
+
+            reloaded = mgr.get_session("old-s1")
+            assert reloaded is not None
+            assert reloaded.messages[3].pinned is True
+            assert reloaded.messages[3].sources == expected_sources
+
+            listed_filtered = mgr.list_sessions("/tmp/book.pdf")
+            assert listed_filtered[0].messages[3].sources == expected_sources
+            listed_all = mgr.list_sessions()
+            assert listed_all[0].messages[3].sources == expected_sources
+        finally:
+            db.close()
+
+        # Re-opening upgraded DB a second time is idempotent
+        db2 = AuraDatabase(legacy_db_path, auto_migrate_legacy=False)
+        try:
+            reloaded2 = SessionManager(db=db2).get_session("old-s1")
+            assert reloaded2 is not None
+            assert reloaded2.messages[3].sources == expected_sources
+        finally:
+            db2.close()
+
+        # 2. JSON SessionManager also round-trips sources and loads legacy JSON without sources
+        json_dir = tmp_path / "json_sessions"
+        jmgr = SessionManager(base_dir=json_dir)
+        js = jmgr.create_session("/tmp/book.pdf", "JSON Sources")
+        js.messages.extend(
+            [
+                ChatMessage(role="user", content="Q"),
+                ChatMessage(role="assistant", content="A", sources=expected_sources),
+            ]
+        )
+        jmgr.save_session(js)
+        jloaded = jmgr.get_session(js.id)
+        assert jloaded is not None
+        assert jloaded.messages[1].sources == expected_sources
