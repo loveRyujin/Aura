@@ -40,9 +40,10 @@ def _max_panel_width(panel: Widget) -> int:
             sw = child.styles.width
             if sw is not None and sw.is_fraction:
                 continue
-            w = child.outer_size.width
-            if w <= 0 and sw is not None and sw.is_cells:
+            if sw is not None and sw.is_cells:
                 w = int(round(sw.value))
+            else:
+                w = child.outer_size.width
             other_width += max(0, w)
     return min(
         container_width // 2,
@@ -379,11 +380,11 @@ class TOCPanel(Widget):
         if not self.is_mounted or self.screen is None or self.has_class("hidden"):
             return
         max_width = _max_panel_width(self)
-        cur_w = self.outer_size.width
-        if cur_w <= 0:
-            sw = self.styles.width
-            if sw is not None and sw.is_cells:
-                cur_w = int(round(sw.value))
+        sw = self.styles.width
+        if sw is not None and sw.is_cells:
+            cur_w = int(round(sw.value))
+        else:
+            cur_w = self.outer_size.width
         if cur_w > max_width:
             self.styles.width = max_width
 

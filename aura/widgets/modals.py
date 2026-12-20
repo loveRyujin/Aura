@@ -241,9 +241,17 @@ class EditBookmarkScreen(_FormModal[BookmarkEditResult | None]):
     """Modal to edit a bookmark title, reading note, and optional excerpt."""
 
     DEFAULT_CSS = """
+    EditBookmarkScreen #bookmark-edit-container {
+        height: 92%;
+        max-height: 30;
+    }
+
+    EditBookmarkScreen #bookmark-edit-container.-no-paragraphs {
+        max-height: 23;
+    }
+
     EditBookmarkScreen #bookmark-fields {
-        height: auto;
-        max-height: 1fr;
+        height: 1fr;
     }
 
     EditBookmarkScreen #bookmark-title-input {
@@ -307,7 +315,10 @@ class EditBookmarkScreen(_FormModal[BookmarkEditResult | None]):
 
     def compose(self) -> ComposeResult:
         selected_blocks = set(self._split_excerpt_blocks(self._excerpt))
-        with Vertical(id="bookmark-edit-container", classes="modal-container"):
+        container_classes = (
+            "modal-container" if self._paragraphs else "modal-container -no-paragraphs"
+        )
+        with Vertical(id="bookmark-edit-container", classes=container_classes):
             yield Label(
                 "Bookmark & Reading Note",
                 id="bookmark-edit-heading",

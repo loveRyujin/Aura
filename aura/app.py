@@ -695,14 +695,14 @@ class AuraApp(App):
             return
         with suppress(NoMatches):
             self._refresh_header_title()
+            sidebar = self.query_one(AISidebar)
+            if not sidebar.has_class("hidden"):
+                sidebar.clamp_to_available_width()
             toc = self.query_one(TOCPanel)
             if not toc.has_class("hidden"):
                 clamp_toc = getattr(toc, "clamp_to_available_width", None)
                 if callable(clamp_toc):
                     clamp_toc()
-            sidebar = self.query_one(AISidebar)
-            if not sidebar.has_class("hidden"):
-                sidebar.clamp_to_available_width()
 
     def on_pdfviewer_page_changed(self, event: PDFViewer.PageChanged) -> None:
         viewer = self.query_one(PDFViewer)
@@ -1917,13 +1917,13 @@ class AuraApp(App):
         if toc.has_class("hidden"):
             self.query_one("#pdf-scroll").focus()
         else:
+            sidebar = self.query_one(AISidebar)
+            if not sidebar.has_class("hidden"):
+                sidebar.clamp_to_available_width()
             clamp_toc = getattr(toc, "clamp_to_available_width", None)
             if callable(clamp_toc):
                 clamp_toc()
             self._sync_active_chapter()
-            sidebar = self.query_one(AISidebar)
-            if not sidebar.has_class("hidden"):
-                sidebar.clamp_to_available_width()
 
     def action_toggle_ai(self) -> None:
         sidebar = self.query_one(AISidebar)

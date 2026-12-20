@@ -151,7 +151,8 @@ class FileDialog(ModalScreen[Path | None]):
         show_hidden: bool = False,
     ) -> None:
         super().__init__()
-        initial = (start_dir or Path.home()).expanduser()
+        self._start_dir = start_dir or Path.home()
+        initial = self._start_dir.expanduser()
         if initial.is_file():
             initial = initial.parent
         if not initial.is_dir():
