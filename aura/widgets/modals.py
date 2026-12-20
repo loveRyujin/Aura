@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import os
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -18,6 +19,7 @@ from textual.widgets import Input as TextInput
 
 from aura.bookmarks import Bookmark
 from aura.config import ENV_API_KEY_MAP, PROVIDER_DEFAULTS, AIConfig
+from aura.i18n import t
 from aura.markup import escape_markup as _escape_markup
 from aura.paths import get_config_file
 
@@ -53,7 +55,29 @@ class _BaseModal(ModalScreen[_ModalResultT]):
     }
     """
 
+    _BINDING_KEYS: ClassVar[dict[str, str]] = {
+        "cancel": "binding.cancel",
+        "edit_selected": "binding.edit",
+        "delete_selected": "binding.delete",
+        "export_notes": "binding.export",
+        "save": "binding.save",
+        "confirm": "binding.delete",
+    }
+
     BINDINGS = [("escape", "cancel", "Cancel")]
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._sync_binding_labels()
+
+    def _sync_binding_labels(self) -> None:
+        for key, bindings in list(self._bindings.key_to_bindings.items()):
+            self._bindings.key_to_bindings[key] = [
+                dataclasses.replace(b, description=t(self._BINDING_KEYS[b.action]))
+                if b.action in self._BINDING_KEYS
+                else b
+                for b in bindings
+            ]
 
     def _focus_end(self, selector: str) -> None:
         widget = self.query_one(selector, TextInput)
@@ -121,9 +145,10 @@ class BookmarkItem(ListItem):
             preview = " ".join(detail.split())
             if len(preview) > 40:
                 preview = preview[:37] + "..."
+            note_tag = _escape_markup(t("modal.bookmarks.note_tag"))
             yield Label(
                 f"[b]p.{self.bookmark.page + 1}[/b]  {title}  "
-                f"[dim]\\[note] {_escape_markup(preview)}[/]"
+                f"[dim]\\[{note_tag}] {_escape_markup(preview)}[/]"
             )
         else:
             yield Label(f"[b]p.{self.bookmark.page + 1}[/b]  {title}")
@@ -156,7 +181,7 @@ class BookmarksScreen(_BaseModal[int | BookmarkAction | None]):
     def compose(self) -> ComposeResult:
         with Vertical(id="bookmarks-container", classes="modal-container"):
             yield Label(
-                "Bookmarks (Enter: jump, e: note/edit, d: delete, x: export)",
+                t("modal.bookmarks.title"),
                 id="bookmarks-title",
                 classes="modal-title",
             )
@@ -165,7 +190,7 @@ class BookmarksScreen(_BaseModal[int | BookmarkAction | None]):
                     for item in self._bookmarks:
                         yield BookmarkItem(item)
             else:
-                yield Label("No bookmarks for this document yet.")
+                yield Label(t("modal.bookmarks.empty"))
 
     def on_list_view_selected(self, event: ListView.Selected) -> None:
         item = event.item
@@ -235,6 +260,19 @@ class _BookmarkParagraphList(ListView):
     BINDINGS = [
         Binding("space", "select_cursor", "Toggle Paragraph", show=False),
     ]
+
+    def __init__(self, *children: ListItem, **kwargs: object) -> None:
+        super().__init__(*children, **kwargs)  # type: ignore[arg-type]
+        for key, bindings in list(self._bindings.key_to_bindings.items()):
+            self._bindings.key_to_bindings[key] = [
+                dataclasses.replace(
+                    b,
+                    description=t("modal.edit_bookmark.toggle_paragraph"),
+                )
+                if b.action == "select_cursor"
+                else b
+                for b in bindings
+            ]
 
 
 class EditBookmarkScreen(_FormModal[BookmarkEditResult | None]):
@@ -320,28 +358,28 @@ class EditBookmarkScreen(_FormModal[BookmarkEditResult | None]):
         )
         with Vertical(id="bookmark-edit-container", classes=container_classes):
             yield Label(
-                "Bookmark & Reading Note",
+                t("modal.edit_bookmark.heading"),
                 id="bookmark-edit-heading",
                 classes="modal-title",
             )
             with VerticalScroll(id="bookmark-fields"):
-                yield Label("Title:")
+                yield Label(t("modal.edit_bookmark.title_label"))
                 yield TextInput(
                     value=self._title,
                     id="bookmark-title-input",
                     compact=True,
                 )
-                yield Label("Note:")
+                yield Label(t("modal.edit_bookmark.note_label"))
                 yield TextArea(
                     self._note,
                     soft_wrap=True,
                     show_line_numbers=False,
-                    placeholder="Write reading notes or takeaways...",
+                    placeholder=t("modal.edit_bookmark.note_placeholder"),
                     id="bookmark-note-input",
                 )
                 if self._paragraphs:
                     yield Label(
-                        "Page paragraphs (Enter/Space to toggle into excerpt):",
+                        t("modal.edit_bookmark.paragraphs_label"),
                         id="bookmark-paragraphs-label",
                         classes="modal-muted",
                     )
@@ -351,23 +389,23 @@ class EditBookmarkScreen(_FormModal[BookmarkEditResult | None]):
                                 para,
                                 selected=para in selected_blocks,
                             )
-                yield Label("Excerpt / Quote (optional):")
+                yield Label(t("modal.edit_bookmark.excerpt_label"))
                 yield TextArea(
                     self._excerpt,
                     soft_wrap=True,
                     show_line_numbers=False,
-                    placeholder="Quoted passage from this page...",
+                    placeholder=t("modal.edit_bookmark.excerpt_placeholder"),
                     id="bookmark-excerpt-input",
                 )
             with Horizontal(id="bookmark-actions", classes="modal-actions"):
                 yield Button(
-                    "Save",
+                    t("modal.save"),
                     variant="primary",
                     id="bookmark-save",
                     classes="modal-primary",
                     compact=True,
                 )
-                yield Button("Cancel", id="bookmark-cancel", compact=True)
+                yield Button(t("modal.cancel"), id="bookmark-cancel", compact=True)
 
     def on_mount(self) -> None:
         self._focus_end("#bookmark-title-input")
@@ -412,7 +450,7 @@ class EditBookmarkScreen(_FormModal[BookmarkEditResult | None]):
         note = self.query_one("#bookmark-note-input", TextArea).text.strip()
         excerpt = self.query_one("#bookmark-excerpt-input", TextArea).text.strip()
         if not title:
-            self.notify("Bookmark title cannot be empty.", severity="error")
+            self.notify(t("modal.edit_bookmark.title_empty_error"), severity="error")
             return
         self.dismiss(BookmarkEditResult(title=title, note=note, excerpt=excerpt))
 
@@ -457,43 +495,47 @@ class ExportNotesScreen(_FormModal[ExportNotesResult | None]):
     def compose(self) -> ComposeResult:
         with Vertical(id="export-container", classes="modal-container"):
             yield Label(
-                "Export Notes & Q&A (Markdown)",
+                t("modal.export.title"),
                 id="export-title",
                 classes="modal-title",
             )
             yield Label(
-                f"Bookmarks/notes: {self._bookmarks_count}  |  "
-                f"Pinned Q&A: {self._pinned_qa_count}/{self._total_qa_count}",
+                t(
+                    "modal.export.summary",
+                    bookmarks_count=self._bookmarks_count,
+                    pinned_qa_count=self._pinned_qa_count,
+                    total_qa_count=self._total_qa_count,
+                ),
                 id="export-summary",
                 classes="modal-muted",
             )
-            yield Label("Output path (Obsidian / Logseq compatible):")
+            yield Label(t("modal.export.path_label"))
             yield TextInput(
                 value=self._default_path,
                 id="export-path",
                 compact=True,
             )
             yield Checkbox(
-                "Include bookmarks and reading notes",
+                t("modal.export.include_bookmarks"),
                 value=True,
                 id="export-bookmarks",
                 compact=True,
             )
             yield Checkbox(
-                "Export pinned AI Q&A only (uncheck for all Q&A)",
+                t("modal.export.only_pinned_qa"),
                 value=self._pinned_qa_count > 0,
                 id="export-pinned-only",
                 compact=True,
             )
             with Horizontal(id="export-actions", classes="modal-actions"):
                 yield Button(
-                    "Export",
+                    t("modal.export"),
                     variant="primary",
                     id="export-confirm",
                     classes="modal-primary",
                     compact=True,
                 )
-                yield Button("Cancel", id="export-cancel", compact=True)
+                yield Button(t("modal.cancel"), id="export-cancel", compact=True)
 
     def on_mount(self) -> None:
         self._focus_end("#export-path")
@@ -501,7 +543,7 @@ class ExportNotesScreen(_FormModal[ExportNotesResult | None]):
     def _submit(self) -> None:
         output_path = self.query_one("#export-path", TextInput).value.strip()
         if not output_path:
-            self.notify("Output path cannot be empty.", severity="error")
+            self.notify(t("modal.export.path_empty_error"), severity="error")
             return
         include_bookmarks = self.query_one("#export-bookmarks", Checkbox).value
         only_pinned_qa = self.query_one("#export-pinned-only", Checkbox).value
@@ -529,8 +571,8 @@ class GoToPageScreen(_BaseModal[int | None]):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="goto-container", classes="modal-container"):
-            yield Label(f"Go to page (1-{self._total}):")
-            yield TextInput(placeholder="Page number", id="goto-input")
+            yield Label(t("modal.goto.label", total=self._total))
+            yield TextInput(placeholder=t("modal.goto.placeholder"), id="goto-input")
 
     def on_mount(self) -> None:
         self.query_one("#goto-input", TextInput).focus()
@@ -541,9 +583,9 @@ class GoToPageScreen(_BaseModal[int | None]):
             if 1 <= page <= self._total:
                 self.dismiss(page - 1)
             else:
-                self.notify(f"Page must be 1-{self._total}", severity="error")
+                self.notify(t("modal.goto.range_error", total=self._total), severity="error")
         except ValueError:
-            self.notify("Enter a valid number", severity="error")
+            self.notify(t("modal.goto.invalid_number"), severity="error")
 
 
 class RenameSessionScreen(_BaseModal[str | None]):
@@ -561,7 +603,7 @@ class RenameSessionScreen(_BaseModal[str | None]):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="rename-container", classes="modal-container"):
-            yield Label("Rename session:")
+            yield Label(t("modal.rename_session.label"))
             yield TextInput(value=self._current_title, id="rename-input")
 
     def on_mount(self) -> None:
@@ -593,8 +635,8 @@ class ConfirmDeleteScreen(_BaseModal[bool]):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="delete-container", classes="modal-container"):
-            yield Label(f"Delete session '{_escape_markup(self._title)}'?")
-            yield Label("Press Y to delete or Esc/N to cancel.")
+            yield Label(t("modal.delete_session.prompt", title=_escape_markup(self._title)))
+            yield Label(t("modal.delete_session.hint"))
 
     def action_confirm(self) -> None:
         self.dismiss(True)
@@ -671,26 +713,26 @@ class ModelConfigScreen(_FormModal[ModelConfigResult | None]):
     def _model_placeholder_for(provider: str) -> str:
         default_model = PROVIDER_DEFAULTS.get(provider, {}).get("model", "")
         if default_model:
-            return f"Default: {default_model}"
-        return "e.g. gpt-4o-mini, claude-3-haiku-20240307, llama3"
+            return t("modal.model.default_placeholder", value=default_model)
+        return t("modal.model.model_examples")
 
     @staticmethod
     def _api_key_placeholder_for(provider: str) -> str:
         if provider == "ollama":
-            return "Not needed for local Ollama"
+            return t("modal.model.key_ollama")
         env_var = ENV_API_KEY_MAP.get(provider, "")
         if env_var and os.environ.get(env_var, "").strip():
-            return f"Using {env_var} from environment (or enter key)"
+            return t("modal.model.key_from_env", env_var=env_var)
         if env_var:
-            return f"Enter API key (or set {env_var})"
-        return "API key (optional for Ollama / env vars)"
+            return t("modal.model.key_enter_or_env", env_var=env_var)
+        return t("modal.model.key_optional")
 
     @staticmethod
     def _api_base_placeholder_for(provider: str) -> str:
         default_base = PROVIDER_DEFAULTS.get(provider, {}).get("api_base", "")
         if default_base:
-            return f"Default: {default_base}"
-        return "Optional custom endpoint URL"
+            return t("modal.model.default_placeholder", value=default_base)
+        return t("modal.model.base_optional")
 
     def _update_placeholders(self, provider: str) -> None:
         self.query_one("#cfg-model", TextInput).placeholder = self._model_placeholder_for(provider)
@@ -702,27 +744,37 @@ class ModelConfigScreen(_FormModal[ModelConfigResult | None]):
         )
 
     def compose(self) -> ComposeResult:
-        title = "AI Setup Wizard" if self._is_first_run else "Switch AI Model"
+        title = (
+            t("modal.model.title_wizard")
+            if self._is_first_run
+            else t("modal.model.title_switch")
+        )
         provider_norm = self._active_provider
         providers_hint = ", ".join(PROVIDER_DEFAULTS.keys())
         rows = (
-            ("Provider:", self._current.provider, providers_hint, False, "cfg-provider"),
             (
-                "Model:",
+                t("modal.model.provider_label"),
+                self._current.provider,
+                providers_hint,
+                False,
+                "cfg-provider",
+            ),
+            (
+                t("modal.model.model_label"),
                 self._current.model,
                 self._model_placeholder_for(provider_norm),
                 False,
                 "cfg-model",
             ),
             (
-                "API Key:",
+                t("modal.model.api_key_label"),
                 self._current.api_key,
                 self._api_key_placeholder_for(provider_norm),
                 True,
                 "cfg-api-key",
             ),
             (
-                "API Base:",
+                t("modal.model.api_base_label"),
                 self._current.api_base,
                 self._api_base_placeholder_for(provider_norm),
                 False,
@@ -735,9 +787,7 @@ class ModelConfigScreen(_FormModal[ModelConfigResult | None]):
             yield Label(title, id="cfg-title", classes="modal-title")
             if self._is_first_run:
                 yield Label(
-                    "No aura.toml or API key env var detected "
-                    "(OPENAI_API_KEY / ANTHROPIC_API_KEY / GEMINI_API_KEY). "
-                    "Configure a provider or choose ollama for local models.",
+                    t("modal.model.first_run_hint"),
                     id="cfg-hint",
                     classes="modal-muted",
                 )
@@ -754,20 +804,20 @@ class ModelConfigScreen(_FormModal[ModelConfigResult | None]):
                             compact=True,
                         )
             yield Checkbox(
-                _escape_markup(f"Save to {target_save_path}"),
+                _escape_markup(t("modal.model.save_to_path", path=target_save_path)),
                 value=self._is_first_run,
                 id="cfg-save",
                 compact=True,
             )
             with Horizontal(id="cfg-actions", classes="modal-actions"):
                 yield Button(
-                    "Apply",
+                    t("modal.apply"),
                     variant="primary",
                     id="cfg-apply",
                     classes="modal-primary",
                     compact=True,
                 )
-                yield Button("Cancel", id="cfg-cancel", compact=True)
+                yield Button(t("modal.cancel"), id="cfg-cancel", compact=True)
 
     def on_mount(self) -> None:
         self._focus_end("#cfg-provider" if self._is_first_run else "#cfg-model")
@@ -812,7 +862,7 @@ class ModelConfigScreen(_FormModal[ModelConfigResult | None]):
         save_to_file = self.query_one("#cfg-save", Checkbox).value
 
         if not provider:
-            self.notify("Provider cannot be empty.", severity="error")
+            self.notify(t("modal.model.provider_empty_error"), severity="error")
             return
 
         provider_default_model = PROVIDER_DEFAULTS.get(provider, {}).get("model", "")
@@ -830,7 +880,7 @@ class ModelConfigScreen(_FormModal[ModelConfigResult | None]):
             model = provider_default_model
 
         if not model:
-            self.notify("Model cannot be empty.", severity="error")
+            self.notify(t("modal.model.model_empty_error"), severity="error")
             return
 
         self.dismiss(

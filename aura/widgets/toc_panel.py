@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import dataclasses
+from contextlib import suppress
+
 from rich.text import Text
 from textual import events
 from textual.app import ComposeResult
 from textual.binding import Binding
+from textual.css.query import NoMatches
 from textual.message import Message
 from textual.widget import Widget
 from textual.widgets import Input, Label, Tree
 from textual.widgets.tree import TreeNode
 
+from aura.i18n import t
 from aura.pdf_engine import TOCEntry
 
 _MIN_PANEL_WIDTH = 15
@@ -99,10 +104,28 @@ class ResizeHandle(Widget):
 class _TOCFilterInput(Input):
     """Filter box: Esc clears the filter (or hands focus to the tree), Down enters the tree."""
 
+    _BINDING_KEYS = {
+        "clear_or_leave": "toc.clear_filter",
+        "focus_tree": "toc.to_tree",
+    }
+
     BINDINGS = [
         Binding("escape", "clear_or_leave", "Clear filter", show=False),
         Binding("down", "focus_tree", "To tree", show=False),
     ]
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        super().__init__(*args, **kwargs)  # type: ignore[arg-type]
+        self.refresh_language()
+
+    def refresh_language(self) -> None:
+        for key, bindings in list(self._bindings.key_to_bindings.items()):
+            self._bindings.key_to_bindings[key] = [
+                dataclasses.replace(b, description=t(self._BINDING_KEYS[b.action]))
+                if b.action in self._BINDING_KEYS
+                else b
+                for b in bindings
+            ]
 
     def action_clear_or_leave(self) -> None:
         if self.value:
@@ -169,9 +192,37 @@ class TOCPanel(Widget):
 
     def compose(self) -> ComposeResult:
         yield ResizeHandle()
-        yield Label("Table of Contents", id="toc-title")
-        yield _TOCFilterInput(placeholder="Filter TOC...", id="toc-filter", compact=True)
-        yield Tree("TOC", id="toc-tree")
+        yield Label(t("toc.title"), id="toc-title")
+        yield _TOCFilterInput(
+            placeholder=t("toc.filter_placeholder"),
+            id="toc-filter",
+            compact=True,
+        )
+        yield Tree(t("toc.root"), id="toc-tree")
+
+    def refresh_language(self) -> None:
+        """Update TOC header, filter placeholder, and empty/no-match tree leaf live in-place."""
+        if not self.is_mounted:
+            return
+        with suppress(NoMatches):
+            self.query_one("#toc-title", Label).update(t("toc.title"))
+        with suppress(NoMatches):
+            filter_input = self.query_one("#toc-filter", _TOCFilterInput)
+            filter_input.placeholder = t("toc.filter_placeholder")
+            filter_input.refresh_language()
+        with suppress(NoMatches):
+            tree = self.query_one(Tree)
+            tree.root.set_label(t("toc.root"))
+            if (
+                self._pending_entries is None
+                and len(tree.root.children) == 1
+                and tree.root.children[0].data is None
+            ):
+                if not self._entries:
+                    tree.root.children[0].set_label(t("toc.empty"))
+                elif not self._visible_indices():
+                    tree.root.children[0].set_label(t("toc.no_matches"))
+                tree.refresh()
 
     def on_mount(self) -> None:
         tree = self.query_one(Tree)
@@ -247,12 +298,12 @@ class TOCPanel(Widget):
         self._entry_nodes = {}
 
         if not self._entries:
-            tree.root.add_leaf("(No table of contents)")
+            tree.root.add_leaf(t("toc.empty"))
             return
 
         visible = self._visible_indices()
         if not visible:
-            tree.root.add_leaf("(No matching entries)")
+            tree.root.add_leaf(t("toc.no_matches"))
             return
 
         has_children = {self._parents[i] for i in visible if self._parents[i] >= 0}

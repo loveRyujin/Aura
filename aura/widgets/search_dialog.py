@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
+import dataclasses
 import re
+from contextlib import suppress
 from dataclasses import dataclass
 
 from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
+from textual.css.query import NoMatches
 from textual.message import Message
 from textual.screen import ModalScreen
 from textual.timer import Timer
 from textual.widgets import Checkbox, Input, Label, ListItem, ListView
 
+from aura.i18n import get_catalog, t
 from aura.markup import escape_markup as _escape_markup
 
 
@@ -110,6 +114,19 @@ class _SearchInput(Input):
         Binding("down", "focus_results", "Results", show=False),
     ]
 
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        super().__init__(*args, **kwargs)  # type: ignore[arg-type]
+        self.refresh_language()
+
+    def refresh_language(self) -> None:
+        for key, bindings in list(self._bindings.key_to_bindings.items()):
+            self._bindings.key_to_bindings[key] = [
+                dataclasses.replace(b, description=t("search.focus_results"))
+                if b.action == "focus_results"
+                else b
+                for b in bindings
+            ]
+
     def action_focus_results(self) -> None:
         dialog = next((a for a in self.ancestors if isinstance(a, SearchDialog)), None)
         if dialog is not None:
@@ -173,6 +190,12 @@ class SearchDialog(ModalScreen[SearchSelection | None]):
     }
     """
 
+    _BINDING_KEYS = {
+        "cancel": "binding.cancel",
+        "toggle_case": "binding.case",
+        "toggle_regex": "binding.regex",
+    }
+
     BINDINGS = [
         ("escape", "cancel", "Cancel"),
         ("alt+c", "toggle_case", "Case"),
@@ -231,30 +254,72 @@ class SearchDialog(ModalScreen[SearchSelection | None]):
         self._last_results: list[tuple[int, str]] = []
         self._request_id: int = 0
         self._searching: bool = False
+        self._has_results_state: bool = False
         self._debounce_timer: Timer | None = None
+        self._sync_binding_labels()
+
+    def _sync_binding_labels(self) -> None:
+        for key, bindings in list(self._bindings.key_to_bindings.items()):
+            self._bindings.key_to_bindings[key] = [
+                dataclasses.replace(b, description=t(self._BINDING_KEYS[b.action]))
+                if b.action in self._BINDING_KEYS
+                else b
+                for b in bindings
+            ]
+
+    @staticmethod
+    def _format_match_count_status(count: int) -> str:
+        if count <= 0:
+            return t("search.no_matches")
+        if count == 1:
+            return t("search.one_match")
+        return t("search.many_matches", count=count)
 
     def compose(self) -> ComposeResult:
         with Vertical(id="search-container"):
-            yield Label("Search in Document", id="search-title")
+            yield Label(t("search.title"), id="search-title")
             yield _SearchInput(
                 value=self._initial_query,
-                placeholder="Type to search...",
+                placeholder=t("search.placeholder"),
                 id="search-input",
             )
             with Horizontal(id="search-options"):
                 yield Checkbox(
-                    "Case sensitive (Alt+C)",
+                    t("search.case_sensitive"),
                     value=self._case_sensitive,
                     id="opt-case",
                 )
                 yield Checkbox(
-                    "Regex (Alt+R)",
+                    t("search.regex"),
                     value=self._regex,
                     id="opt-regex",
                 )
             yield Label("", id="search-status")
             yield Label("", id="no-results")
             yield ListView(id="search-results")
+
+    def refresh_language(self) -> None:
+        """Refresh SearchDialog labels, placeholder, checkboxes, and live status in-place."""
+        self._sync_binding_labels()
+        if not self.is_mounted:
+            return
+        with suppress(NoMatches):
+            self.query_one("#search-title", Label).update(t("search.title"))
+        with suppress(NoMatches):
+            search_input = self.query_one("#search-input", _SearchInput)
+            search_input.placeholder = t("search.placeholder")
+            search_input.refresh_language()
+        with suppress(NoMatches):
+            self.query_one("#opt-case", Checkbox).label = t("search.case_sensitive")
+        with suppress(NoMatches):
+            self.query_one("#opt-regex", Checkbox).label = t("search.regex")
+        with suppress(NoMatches):
+            status = self.query_one("#search-status", Label)
+            if self._searching:
+                status.update(t("search.searching"))
+            elif self._has_results_state:
+                status.update(self._format_match_count_status(len(self._last_results)))
+        self.refresh_bindings()
 
     def on_mount(self) -> None:
         self.query_one("#search-results", ListView).display = False
@@ -279,18 +344,27 @@ class SearchDialog(ModalScreen[SearchSelection | None]):
         lv.display = False
         self._last_results = []
         self._searching = False
+        self._has_results_state = False
         self.query_one("#search-status", Label).update("")
         self.query_one("#no-results", Label).display = False
 
     def set_searching(self, searching: bool = True) -> None:
         """Show or clear the ``Searching...`` progress status label."""
+        was_searching = self._searching
         self._searching = searching
         status = self.query_one("#search-status", Label)
         if searching:
+            self._has_results_state = False
             self.query_one("#no-results", Label).display = False
-            status.update("Searching...")
-        elif str(status.content) == "Searching...":
-            status.update("")
+            status.update(t("search.searching"))
+        else:
+            searching_variants = {
+                "Searching...",
+                t("search.searching"),
+                *get_catalog().get("search.searching", ("", "")),
+            }
+            if was_searching or str(status.content) in searching_variants:
+                status.update("")
 
     def focus_results(self) -> None:
         """Move focus from the search input into the results ListView if visible."""
@@ -393,6 +467,7 @@ class SearchDialog(ModalScreen[SearchSelection | None]):
         if request_id is not None and request_id != self._request_id:
             return
         self._searching = False
+        self._has_results_state = True
         lv = self.query_one("#search-results", ListView)
         status = self.query_one("#search-status", Label)
         no_results = self.query_one("#no-results", Label)
@@ -402,12 +477,12 @@ class SearchDialog(ModalScreen[SearchSelection | None]):
         no_results.display = False
 
         if not results:
-            status.update("No matches found")
+            status.update(self._format_match_count_status(0))
             lv.display = False
             return
 
         count = len(results)
-        status.update("1 match" if count == 1 else f"{count} matches")
+        status.update(self._format_match_count_status(count))
         lv.display = True
         pattern = _compile_search_pattern(
             self._last_query,

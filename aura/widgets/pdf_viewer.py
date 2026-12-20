@@ -37,6 +37,7 @@ from textual.widget import Widget
 from textual.widgets import Label, Markdown, Static
 from textual.widgets._markdown import MarkdownBlock
 
+from aura.i18n import get_catalog, is_zh, t
 from aura.pdf_engine import RECOLOR_MODES, PDFEngine, recolor_page_image
 from aura.widgets.tgp_image import (
     encode_pil_png_base64,
@@ -370,6 +371,16 @@ _MD_PROTECT_RE = re.compile(
 _SCANNED_PAGE_HINT = (
     "> *No extractable text on this page — press `v` for Image Mode or ask AI with `/vision`.*"
 )
+
+
+def _all_scanned_page_hints() -> set[str]:
+    pair = get_catalog().get("viewer.scanned_page_hint", ("", ""))
+    return {s for s in (_SCANNED_PAGE_HINT, pair[0], pair[1], t("viewer.scanned_page_hint")) if s}
+
+
+def _all_loading_page_texts() -> set[str]:
+    pair = get_catalog().get("viewer.loading_page", ("", ""))
+    return {s for s in ("Loading page...", pair[0], pair[1], t("viewer.loading_page")) if s}
 _INTERNAL_PAGE_HREF_RE = re.compile(
     r"^(?:#(?:page[=:_.-]?|p[=:_.-]?)?|page:(?://)?)(\d+)(?:[&#?].*)?$",
     re.IGNORECASE,
@@ -449,6 +460,18 @@ def highlight_markdown(
 
 
 class PageIndicator(Static):
+    _LAYOUT_LABEL_KEYS: dict[str, str] = {
+        "1P": "viewer.layout_1p",
+        "2P": "viewer.layout_2p",
+        "2P·C": "viewer.layout_2p_cover",
+        "2P→1P": "viewer.layout_2p_fallback",
+    }
+    _ZOOM_LABEL_KEYS: dict[str, str] = {
+        "FIT-P": "viewer.fit_page",
+        "FIT-W": "viewer.fit_width",
+        "FIT-H": "viewer.fit_height",
+    }
+
     page = reactive(0)
     end_page = reactive(-1)
     total = reactive(0)
@@ -462,30 +485,72 @@ class PageIndicator(Static):
     chapter_title: reactive[str] = reactive("")
     recolor_mode: reactive[str] = reactive("none")
 
+    def _localized_layout_label(self) -> str:
+        key = self._LAYOUT_LABEL_KEYS.get(self.layout_label)
+        return t(key) if key else self.layout_label
+
+    def _localized_zoom_label(self) -> str:
+        key = self._ZOOM_LABEL_KEYS.get(self.zoom_label)
+        return t(key) if key else self.zoom_label
+
+    def _localized_text_width_label(self) -> str:
+        raw = self.text_width_label
+        if raw == "FIT":
+            return t("viewer.fit_text")
+        if is_zh() and raw.endswith("col") and raw[:-3].isdigit():
+            return f"{raw[:-3]}列"
+        return raw
+
+    def refresh_language(self) -> None:
+        """Refresh the indicator immediately using the active UI language."""
+        self.refresh()
+
     def render(self) -> str:
         if self.total == 0:
-            return "No file loaded"
+            return t("viewer.no_file_loaded")
         eff_end = self.end_page if self.end_page > self.page else self.page
         pct = min(100, max(0, round(((eff_end + 1) / self.total) * 100)))
         if self.end_page > self.page:
-            page_part = f"Pages {self.page + 1}-{self.end_page + 1}/{self.total} ({pct}%)"
+            page_part = t(
+                "viewer.page_range",
+                start=self.page + 1,
+                end=self.end_page + 1,
+                total=self.total,
+                pct=pct,
+            )
         else:
-            page_part = f"Page {self.page + 1}/{self.total} ({pct}%)"
+            page_part = t(
+                "viewer.page_single",
+                page=self.page + 1,
+                total=self.total,
+                pct=pct,
+            )
         chapter = _truncate_chapter_title(self.chapter_title)
         chapter_part = f"  {escape_markup(chapter)}" if chapter else ""
         if self.mode == ViewMode.TEXT:
-            mode_label = f"TXT {self.text_width_label}" if self.text_width_label else "TXT"
-            hint = "[v]view [d]spread [c]scroll"
+            txt_tag = t("viewer.mode_txt")
+            tw_label = self._localized_text_width_label()
+            mode_label = f"{txt_tag} {tw_label}" if tw_label else txt_tag
+            hint = t("viewer.hint_text")
         else:
-            zoom = f" {self.zoom_label}" if self.zoom_label else ""
+            zm_label = self._localized_zoom_label()
+            zoom = f" {zm_label}" if zm_label else ""
             mode_label = f"{_renderer_label()}{zoom}"
-            hint = "[v]view [d]spread [c]scroll [f]fit"
-        recolor_part = (
-            f"  [{self.recolor_mode.upper()}]" if self.recolor_mode in ("dark", "sepia") else ""
+            hint = t("viewer.hint_image")
+        if self.recolor_mode == "dark":
+            recolor_part = f"  [{t('viewer.recolor_badge.dark')}]"
+        elif self.recolor_mode == "sepia":
+            recolor_part = f"  [{t('viewer.recolor_badge.sepia')}]"
+        else:
+            recolor_part = ""
+        scroll_label = (
+            t("viewer.scroll_continuous")
+            if self.scroll_mode == ScrollMode.CONTINUOUS
+            else t("viewer.scroll_page")
         )
-        scroll_label = "SCROLL" if self.scroll_mode == ScrollMode.CONTINUOUS else "PAGE"
-        layout_part = f"  [{self.layout_label}]" if self.layout_label else ""
-        bookmark_label = "  BM" if self.bookmarked else ""
+        loc_layout = self._localized_layout_label()
+        layout_part = f"  [{loc_layout}]" if loc_layout else ""
+        bookmark_label = f"  {t('viewer.bookmark_badge')}" if self.bookmarked else ""
         search_label = f"  {self.search_status}" if self.search_status else ""
         return (
             f" {page_part}{chapter_part}"
@@ -831,9 +896,15 @@ class PDFViewer(Widget):
         self._search_query: str = ""
         self._search_case_sensitive: bool = False
         self._search_regex: bool = False
+        self._loading_active: bool = False
+        self._loading_custom_message: str | None = None
+
+    @staticmethod
+    def _format_page_sep(page_idx: int, total: int) -> str:
+        return t("viewer.page_sep", page=page_idx + 1, total=total)
 
     def compose(self) -> ComposeResult:
-        yield Label("Press [b]o[/b] to open a document", id="welcome-label")
+        yield Label(t("viewer.welcome"), id="welcome-label")
         with _ReaderScrollContainer(id="pdf-scroll"):
             yield Markdown("", id="pdf-content")
             with Horizontal(id="pdf-spread"):
@@ -1039,7 +1110,7 @@ class PDFViewer(Widget):
     def _format_display_markdown(self, markdown: str) -> str:
         """Return Markdown for display, showing a scanned-page hint when blank."""
         if not markdown.strip() and self._engine is not None and self._engine.page_count > 0:
-            return _SCANNED_PAGE_HINT
+            return t("viewer.scanned_page_hint")
         return self._apply_search_highlight(markdown)
 
     @staticmethod
@@ -2188,8 +2259,11 @@ class PDFViewer(Widget):
         img_widget.flush_retired()
         self._last_raw_image = None
 
-    def show_loading(self, message: str = "Loading PDF...") -> None:
+    def show_loading(self, message: str | None = None) -> None:
         """Show immediate loading state while a PDF opens off the UI thread."""
+        self._loading_active = True
+        self._loading_custom_message = message
+        resolved_message = t("viewer.loading_pdf") if message is None else message
         self._sync_scroll_timer(active=False)
         self._stop_timers()
         self._pending_render = False
@@ -2213,10 +2287,12 @@ class PDFViewer(Widget):
         md_widget = self.query_one("#pdf-content", Markdown)
         md_widget.styles.width = "1fr"
         md_widget.display = True
-        md_widget.update(message)
+        md_widget.update(resolved_message)
 
     def restore_state(self) -> None:
         """Restore the active PDF view or welcome label if an open fails."""
+        self._loading_active = False
+        self._loading_custom_message = None
         if self._engine:
             self.query_one("#welcome-label").display = False
             self.query_one("#pdf-scroll").display = True
@@ -2231,7 +2307,90 @@ class PDFViewer(Widget):
             self.query_one("#pdf-content").display = False
             self.query_one("#welcome-label").display = True
 
+    def refresh_language(self) -> None:
+        """Update mounted viewer labels, separators, and scanned-page hints in-place."""
+        if not self.is_mounted:
+            return
+        with suppress(NoMatches):
+            self.query_one("#welcome-label", Label).update(t("viewer.welcome"))
+
+        self._sync_indicators()
+        with suppress(NoMatches):
+            self.query_one(PageIndicator).refresh_language()
+
+        if self._loading_active:
+            if self._loading_custom_message is None:
+                with suppress(NoMatches):
+                    self.query_one("#pdf-content", Markdown).update(t("viewer.loading_pdf"))
+            return
+
+        engine = self._engine
+        if engine is None or getattr(engine, "_closed", False):
+            return
+        total = engine.page_count
+        if total <= 0:
+            with suppress(NoMatches):
+                self.query_one("#pdf-content", Markdown).update(t("viewer.empty_document"))
+            return
+
+        for p, (sep_w, _) in list(self._page_widgets.items()):
+            if sep_w.parent is not None:
+                sep_w.update(self._format_page_sep(p, total))
+        for sep_node in self.query(".page-sep"):
+            if isinstance(sep_node, Static) and sep_node.id and sep_node.id.startswith("sep-"):
+                suffix = sep_node.id[4:]
+                if suffix.isdigit():
+                    p_idx = int(suffix)
+                    if 0 <= p_idx < total and p_idx not in self._page_widgets:
+                        sep_node.update(self._format_page_sep(p_idx, total))
+
+        visible = self.get_visible_pages()
+        if len(visible) == 2:
+            with suppress(NoMatches):
+                self.query_one("#spread-left-sep", Static).update(
+                    self._format_page_sep(visible[0], total)
+                )
+            with suppress(NoMatches):
+                self.query_one("#spread-right-sep", Static).update(
+                    self._format_page_sep(visible[1], total)
+                )
+
+        if self.view_mode != ViewMode.TEXT:
+            return
+
+        scanned_hints = _all_scanned_page_hints()
+        loading_texts = _all_loading_page_texts()
+        if self.effective_scroll_mode == ScrollMode.CONTINUOUS:
+            for p, (_sep, page_w) in list(self._page_widgets.items()):
+                if isinstance(page_w, Markdown) and page_w.parent is not None:
+                    cur_md = str(getattr(page_w, "_markdown", "") or "")
+                    if cur_md in scanned_hints or (
+                        engine.is_page_cached(p) and not engine.get_page_markdown(p).strip()
+                    ):
+                        page_w.update(t("viewer.scanned_page_hint"))
+        else:
+            targets: list[tuple[int, str]] = []
+            if len(visible) == 2:
+                targets = [
+                    (visible[0], "#pdf-spread-left"),
+                    (visible[1], "#pdf-spread-right"),
+                ]
+            elif len(visible) == 1:
+                targets = [(visible[0], "#pdf-content")]
+            for p, selector in targets:
+                with suppress(NoMatches):
+                    md_w = self.query_one(selector, Markdown)
+                    cur_md = str(getattr(md_w, "_markdown", "") or "")
+                    if cur_md in loading_texts:
+                        md_w.update(t("viewer.loading_page"))
+                    elif cur_md in scanned_hints or (
+                        engine.is_page_cached(p) and not engine.get_page_markdown(p).strip()
+                    ):
+                        md_w.update(t("viewer.scanned_page_hint"))
+
     def load_pdf(self, engine: PDFEngine, initial_page: int = 0) -> None:
+        self._loading_active = False
+        self._loading_custom_message = None
         self._stop_timers()
         self._image_render_worker_token += 1
         self._image_render_in_flight = False
@@ -2380,6 +2539,8 @@ class PDFViewer(Widget):
             self._sync_scroll_timer(active=False)
             return
 
+        self._loading_active = False
+        self._loading_custom_message = None
         self._pending_render = False
         self._render_seq += 1
         if self.view_mode != ViewMode.IMAGE or self.effective_scroll_mode != ScrollMode.PAGINATED:
@@ -2409,7 +2570,7 @@ class PDFViewer(Widget):
             spread_widget.display = False
             md_widget.styles.width = "1fr"
             md_widget.display = True
-            md_widget.update("Document has no pages")
+            md_widget.update(t("viewer.empty_document"))
             scroll.scroll_home(animate=False)
             return
 
@@ -2512,10 +2673,10 @@ class PDFViewer(Widget):
         targets: tuple[Markdown, ...]
         if len(pages) == 2:
             self.query_one("#spread-left-sep", Static).update(
-                f"── Page {pages[0] + 1} / {total} ──"
+                self._format_page_sep(pages[0], total)
             )
             self.query_one("#spread-right-sep", Static).update(
-                f"── Page {pages[1] + 1} / {total} ──"
+                self._format_page_sep(pages[1], total)
             )
             left_md = self.query_one("#pdf-spread-left", Markdown)
             right_md = self.query_one("#pdf-spread-right", Markdown)
@@ -2568,18 +2729,19 @@ class PDFViewer(Widget):
             self._prefetch_adjacent()
             return
 
+        loading_msg = t("viewer.loading_page")
         if len(visible) == 2:
             total = engine.page_count
             self.query_one("#spread-left-sep", Static).update(
-                f"── Page {visible[0] + 1} / {total} ──"
+                self._format_page_sep(visible[0], total)
             )
             self.query_one("#spread-right-sep", Static).update(
-                f"── Page {visible[1] + 1} / {total} ──"
+                self._format_page_sep(visible[1], total)
             )
-            self.query_one("#pdf-spread-left", Markdown).update("Loading page...")
-            self.query_one("#pdf-spread-right", Markdown).update("Loading page...")
+            self.query_one("#pdf-spread-left", Markdown).update(loading_msg)
+            self.query_one("#pdf-spread-right", Markdown).update(loading_msg)
         else:
-            md_widget.update("Loading page...")
+            md_widget.update(loading_msg)
         self._schedule_text_render(visible)
         scroll.scroll_home(animate=False)
 
@@ -2763,7 +2925,7 @@ class PDFViewer(Widget):
             self._loaded_pages.add(p)
             mounted_pages.append(p)
             sep_widget = Static(
-                f"── Page {p + 1} / {total_pages} ──",
+                self._format_page_sep(p, total_pages),
                 id=f"sep-{p}",
                 classes="page-sep",
             )
@@ -2993,7 +3155,7 @@ class PDFViewer(Widget):
                                 raw_cached, self._image_recolor, preencode=preencode
                             )
                         sep_w = Static(
-                            f"── Page {p + 1} / {total_pages} ──",
+                            self._format_page_sep(p, total_pages),
                             id=f"sep-{p}",
                             classes="page-sep",
                         )

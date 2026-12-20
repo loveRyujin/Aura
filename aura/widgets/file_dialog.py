@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Iterable
+from contextlib import suppress
 from pathlib import Path
 
 from textual.app import ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
+from textual.css.query import NoMatches
 from textual.screen import ModalScreen
 from textual.widgets import Button, Checkbox, DirectoryTree, Input, Label, ListItem, ListView
 
+from aura.i18n import t
 from aura.markup import escape_markup as _escape_markup
 from aura.pdf_engine import is_supported_document
 from aura.recent_files import RecentFile
@@ -37,6 +41,16 @@ class FilteredDirectoryTree(DirectoryTree):
     ) -> None:
         self.show_hidden = show_hidden
         super().__init__(path, name=name, id=id, classes=classes, disabled=disabled)
+        self.refresh_language()
+
+    def refresh_language(self) -> None:
+        for key, bindings in list(self._bindings.key_to_bindings.items()):
+            self._bindings.key_to_bindings[key] = [
+                dataclasses.replace(b, description=t("binding.parent_directory"))
+                if b.action == "parent_directory"
+                else b
+                for b in bindings
+            ]
 
     def filter_paths(self, paths: Iterable[Path]) -> list[Path]:
         reveal_hidden = getattr(self, "show_hidden", False)
@@ -138,6 +152,11 @@ class FileDialog(ModalScreen[Path | None]):
     }
     """
 
+    _BINDING_KEYS = {
+        "cancel": "binding.cancel",
+        "toggle_hidden": "binding.hidden",
+    }
+
     BINDINGS = [
         Binding("escape", "cancel", "Cancel"),
         Binding("ctrl+h", "toggle_hidden", "Hidden"),
@@ -160,6 +179,16 @@ class FileDialog(ModalScreen[Path | None]):
         self._current_dir = initial.resolve()
         self._recent_files = recent_files or []
         self._show_hidden = show_hidden
+        self._sync_binding_labels()
+
+    def _sync_binding_labels(self) -> None:
+        for key, bindings in list(self._bindings.key_to_bindings.items()):
+            self._bindings.key_to_bindings[key] = [
+                dataclasses.replace(b, description=t(self._BINDING_KEYS[b.action]))
+                if b.action in self._BINDING_KEYS
+                else b
+                for b in bindings
+            ]
 
     @property
     def current_dir(self) -> Path:
@@ -171,29 +200,28 @@ class FileDialog(ModalScreen[Path | None]):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="dialog-container"):
-            yield Label("Open Document", id="dialog-title")
+            yield Label(t("file_dialog.title"), id="dialog-title")
             yield Label(
-                "Select a PDF / EPUB / MOBI / XPS / CBZ file "
-                "(Backspace: parent, Ctrl+H: hidden, Esc: cancel)",
+                t("file_dialog.hint"),
                 id="dialog-hint",
             )
             with Horizontal(id="file-nav-bar"):
-                yield Button("↑ Up", id="file-up-btn", compact=True)
-                yield Button("~ Home", id="file-home-btn", compact=True)
+                yield Button(t("file_dialog.up_btn"), id="file-up-btn", compact=True)
+                yield Button(t("file_dialog.home_btn"), id="file-home-btn", compact=True)
                 yield Input(
                     value=str(self._current_dir),
-                    placeholder="Enter directory or document path...",
+                    placeholder=t("file_dialog.path_placeholder"),
                     id="file-path-input",
                     compact=True,
                 )
                 yield Checkbox(
-                    "Show hidden",
+                    t("file_dialog.show_hidden"),
                     value=self._show_hidden,
                     id="file-show-hidden",
                     compact=True,
                 )
             if self._recent_files:
-                yield Label("Recent Files", id="recent-title")
+                yield Label(t("file_dialog.recent_title"), id="recent-title")
                 with ListView(id="recent-list"):
                     for entry in self._recent_files:
                         yield RecentFileItem(entry)
@@ -203,13 +231,41 @@ class FileDialog(ModalScreen[Path | None]):
                 id="file-tree",
             )
 
+    def refresh_language(self) -> None:
+        """Refresh all FileDialog labels, buttons, placeholders, and bindings in-place."""
+        self._sync_binding_labels()
+        if not self.is_mounted:
+            return
+        with suppress(NoMatches):
+            self.query_one("#dialog-title", Label).update(t("file_dialog.title"))
+        with suppress(NoMatches):
+            self.query_one("#dialog-hint", Label).update(t("file_dialog.hint"))
+        with suppress(NoMatches):
+            self.query_one("#file-up-btn", Button).label = t("file_dialog.up_btn")
+        with suppress(NoMatches):
+            self.query_one("#file-home-btn", Button).label = t("file_dialog.home_btn")
+        with suppress(NoMatches):
+            self.query_one("#file-path-input", Input).placeholder = t(
+                "file_dialog.path_placeholder"
+            )
+        with suppress(NoMatches):
+            self.query_one("#file-show-hidden", Checkbox).label = t("file_dialog.show_hidden")
+        with suppress(NoMatches):
+            self.query_one("#recent-title", Label).update(t("file_dialog.recent_title"))
+        with suppress(NoMatches):
+            self.query_one(FilteredDirectoryTree).refresh_language()
+        self.refresh_bindings()
+
     def on_mount(self) -> None:
         self.query_one(FilteredDirectoryTree).focus()
 
     def _set_directory(self, target: Path) -> None:
         resolved = target.expanduser().resolve()
         if not resolved.is_dir():
-            self.notify(f"Directory not found: {_escape_markup(str(target))}", severity="error")
+            self.notify(
+                t("file_dialog.dir_not_found", path=_escape_markup(str(target))),
+                severity="error",
+            )
             return
         self._current_dir = resolved
         tree = self.query_one(FilteredDirectoryTree)
@@ -255,7 +311,10 @@ class FileDialog(ModalScreen[Path | None]):
         try:
             resolved = candidate.resolve()
         except OSError:
-            self.notify(f"Invalid path: {_escape_markup(raw)}", severity="error")
+            self.notify(
+                t("file_dialog.invalid_path", path=_escape_markup(raw)),
+                severity="error",
+            )
             return
 
         if resolved.is_dir():
@@ -267,11 +326,14 @@ class FileDialog(ModalScreen[Path | None]):
                 self.dismiss(resolved)
             else:
                 self.notify(
-                    f"Unsupported document format: {_escape_markup(resolved.name)}",
+                    t("file_dialog.unsupported_format", name=_escape_markup(resolved.name)),
                     severity="error",
                 )
             return
-        self.notify(f"Path not found: {_escape_markup(raw)}", severity="error")
+        self.notify(
+            t("file_dialog.path_not_found", path=_escape_markup(raw)),
+            severity="error",
+        )
 
     def on_list_view_selected(self, event: ListView.Selected) -> None:
         item = event.item
