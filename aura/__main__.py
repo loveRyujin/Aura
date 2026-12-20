@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 import shutil
 import sys
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 from aura import __version__
 from aura.paths import (
@@ -16,6 +18,7 @@ from aura.paths import (
     get_index_dir,
     get_state_db_path,
 )
+from aura.pdf_engine import SUPPORTED_EXTENSIONS, is_supported_document
 
 
 def _clear_cache_dir() -> int:
@@ -32,10 +35,28 @@ def _clear_cache_dir() -> int:
     return removed
 
 
-def main() -> None:
+def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Aura - TUI PDF Reader with AI")
     parser.add_argument("file", nargs="?", help="Document file to open")
     parser.add_argument("--config", "-c", help="Path to config file (aura.toml)")
+    parser.add_argument(
+        "--page",
+        "-p",
+        type=int,
+        default=None,
+        help="1-based starting page number (overrides saved session progress)",
+    )
+    parser.add_argument(
+        "--resume",
+        "-r",
+        action="store_true",
+        help="Reopen the most recent existing document when no file is given",
+    )
+    parser.add_argument(
+        "--doctor",
+        action="store_true",
+        help="Print diagnostic report for terminal, storage, PDF/RAG backends, and AI config",
+    )
     parser.add_argument(
         "--version",
         action="version",
@@ -51,7 +72,7 @@ def main() -> None:
         action="store_true",
         help="Remove cached retrieval indexes and temporary cache files and exit",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     if args.paths:
         print(f"config_dir={get_config_dir()}")
@@ -67,12 +88,42 @@ def main() -> None:
         print(f"Cleared {count} cache entries under {get_cache_dir()}")
         return
 
-    file_path = Path(args.file) if args.file else None
-    if file_path is not None and not file_path.is_file():
-        print(f"Error: file not found: {file_path}", file=sys.stderr)
+    config_path = Path(args.config).expanduser() if args.config else None
+
+    if args.doctor:
+        from aura.doctor import run_doctor
+
+        if config_path is not None:
+            run_doctor(config_path=config_path)
+        else:
+            run_doctor()
+        return
+
+    if args.page is not None and args.page < 1:
+        print(f"Error: --page must be >= 1 (got {args.page})", file=sys.stderr)
         sys.exit(2)
 
-    config_path = Path(args.config) if args.config else None
+    file_path = Path(args.file).expanduser() if args.file else None
+    if file_path is not None:
+        if not file_path.exists():
+            print(f"Error: file not found: {file_path}", file=sys.stderr)
+            sys.exit(2)
+        if not file_path.is_file():
+            print(
+                f"Error: file not found: {file_path} (not a regular file)",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        if not is_supported_document(file_path):
+            supported = ", ".join(sorted(SUPPORTED_EXTENSIONS))
+            suffix_desc = file_path.suffix or file_path.name
+            print(
+                f"Error: unsupported document format '{suffix_desc}': {file_path} "
+                f"(supported formats: {supported})",
+                file=sys.stderr,
+            )
+            sys.exit(2)
+
     if config_path is not None and not config_path.is_file():
         print(f"Error: config file not found: {config_path}", file=sys.stderr)
         sys.exit(2)
@@ -82,7 +133,16 @@ def main() -> None:
 
     config = AppConfig.load(config_path) if config_path else None
 
-    app = AuraApp(file_path=file_path, config=config)
+    app_kwargs: dict[str, Any] = {
+        "file_path": file_path,
+        "config": config,
+    }
+    if args.page is not None:
+        app_kwargs["initial_page"] = args.page - 1
+    if args.resume and file_path is None:
+        app_kwargs["resume_recent"] = True
+
+    app = AuraApp(**app_kwargs)
     app.run()
 
 

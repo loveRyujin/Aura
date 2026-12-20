@@ -86,6 +86,14 @@ top_k = 5
 # or "custom" when overriding colors below.
 theme = "textual-dark"
 
+# Reader layout & image rendering defaults
+default_layout = "single"      # "single" | "spread"
+text_width = "comfort"         # "comfort" | "full" | 50..100
+image_fit = "fit-page"         # "fit-page" | "fit-width" | "fit-height"
+image_recolor = "none"         # "none" | "dark" | "sepia" (cycle at runtime with 'i')
+spread_cover_page = true
+spread_min_width = 110
+
 # [ui.colors]
 # primary = "#7AA2F7"
 # secondary = "#BB9AF7"
