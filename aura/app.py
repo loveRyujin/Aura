@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import sys
 import threading
 from collections.abc import Callable, Coroutine, Sequence
@@ -26,6 +27,7 @@ from textual.timer import Timer
 from textual.widgets import Footer, Header, Input, ListView, TextArea, Tree
 from textual.worker import Worker
 
+import aura.pdf_engine as _pdf_engine_mod
 from aura.ai_service import (
     AIService,
     ContextScope,
@@ -33,17 +35,19 @@ from aura.ai_service import (
     parse_slash_command,
 )
 from aura.bookmarks import Bookmark, BookmarkManager
+from aura.command_palette import AuraCommandProvider
 from aura.config import AppConfig
 from aura.exporter import default_export_path, export_book_notes
 from aura.markup import escape_markup as _escape_markup
 from aura.paths import normalize_path
-from aura.pdf_engine import PDFEngine
+from aura.pdf_engine import PDFEngine, TOCEntry, is_supported_document
 from aura.rag import RAGService, RetrievedChunk
 from aura.recent_files import RecentFileManager
 from aura.session import ChatSession, SessionManager, SessionSummary, display_session_title
 from aura.storage import AuraDatabase
 from aura.widgets.ai_sidebar import AISidebar
 from aura.widgets.file_dialog import FileDialog
+from aura.widgets.help_screen import HelpScreen
 from aura.widgets.modals import (
     BookmarkAction,
     BookmarkEditResult,
@@ -71,6 +75,16 @@ _G_CHORD_TIMEOUT = 0.22
 
 def _normalize_path(path: Path | str) -> Path:
     return Path(normalize_path(path))
+
+
+def _is_encrypted_pdf_error(exc: BaseException) -> bool:
+    encrypted_cls = getattr(_pdf_engine_mod, "EncryptedPDFError", None)
+    if isinstance(encrypted_cls, type) and issubclass(encrypted_cls, BaseException):
+        if isinstance(exc, encrypted_cls):
+            return True
+    if type(exc).__name__ == "EncryptedPDFError":
+        return True
+    return isinstance(exc, ValueError) and "password" in str(exc).lower()
 
 
 def _truncate_display_width(text: str, max_cells: int) -> str:
@@ -160,6 +174,7 @@ class AuraApp(App):
 
     TITLE = "Aura PDF Reader"
     CSS_PATH = "styles/app.tcss"
+    COMMANDS = App.COMMANDS | {AuraCommandProvider}
 
     BINDINGS = [
         Binding("q", "quit", "Quit", id="quit"),
@@ -170,13 +185,16 @@ class AuraApp(App):
         Binding("d", "toggle_layout", "Spread", id="toggle_layout"),
         Binding("D", "toggle_cover_page", "Cover", show=False, id="toggle_cover_page"),
         Binding("c", "toggle_scroll", "Scroll", id="toggle_scroll"),
+        Binding("i", "cycle_image_recolor", "Recolor", show=False, id="cycle_image_recolor"),
         Binding("slash", "search", "Search", id="search"),
         Binding("g", "g_prefix", "Go to", id="g_prefix"),
         Binding("G", "last_page", "Last Page", show=False, id="last_page"),
         Binding("m", "toggle_bookmark", "Bookmark", id="toggle_bookmark"),
         Binding("M", "edit_bookmark", "Edit Note", id="edit_bookmark"),
         Binding("B", "show_bookmarks", "Bookmarks", id="show_bookmarks"),
+        Binding("y", "yank_selection", "Copy", show=False, id="yank_selection"),
         Binding("E", "export_notes", "Export", id="export_notes"),
+        Binding("question_mark", "show_help", "Help", id="show_help"),
         Binding("right,l", "next_page", "Next", id="next_page"),
         Binding("left,h,b", "prev_page", "Prev", id="prev_page"),
         Binding("n", "next_match_or_page", "Next", show=False, id="next_match_or_page"),
@@ -198,9 +216,18 @@ class AuraApp(App):
         Binding("L,shift+right", "pan_right", "Pan Right", show=False, id="pan_right"),
     ]
 
-    def __init__(self, file_path: Path | None = None, config: AppConfig | None = None):
+    def __init__(
+        self,
+        file_path: Path | None = None,
+        config: AppConfig | None = None,
+        *,
+        initial_page: int | None = None,
+        resume_recent: bool = False,
+    ):
         super().__init__()
         self.file_path = _normalize_path(file_path) if file_path else None
+        self._initial_page = initial_page
+        self._resume_recent = resume_recent
         self._explicit_config = config is not None
         self.config = config or AppConfig.load()
         if not self._explicit_config and (
@@ -233,6 +260,8 @@ class AuraApp(App):
         self._rag_failed = False
         self._pending_chat_rebuild = False
         self._active_book_path = ""
+        self._auto_switched_image_for_cbz = False
+        self._toc_entries: list[TOCEntry] = []
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -320,7 +349,9 @@ class AuraApp(App):
                 title="Configuration Error",
                 severity="warning",
             )
-        self.query_one(PDFViewer).configure_defaults(self.config.ui)
+        viewer = self.query_one(PDFViewer)
+        viewer.configure_defaults(self.config.ui)
+        self._apply_viewer_image_recolor(viewer)
         self.query_one(TOCPanel).add_class("hidden")
         sidebar = self.query_one(AISidebar)
         sidebar.add_class("hidden")
@@ -328,7 +359,32 @@ class AuraApp(App):
         self.query_one("#pdf-scroll").focus()
 
         if self.file_path and self.file_path.exists():
-            self._open_pdf(self.file_path)
+            self._open_pdf(self.file_path, initial_page=self._consume_initial_page())
+        elif self._resume_recent:
+            resumed = self._find_most_recent_existing_file()
+            override_page = self._consume_initial_page()
+            if resumed is not None:
+                self.file_path = resumed
+                self._open_pdf(resumed, initial_page=override_page)
+            else:
+                self.notify("No recent documents found to resume.", severity="warning")
+
+    def _consume_initial_page(self) -> int | None:
+        page = self._initial_page
+        self._initial_page = None
+        return page
+
+    def _find_most_recent_existing_file(self) -> Path | None:
+        for rec in self._recent_files.list_recent(limit=50):
+            candidate = Path(rec.path).expanduser()
+            if candidate.is_file() and is_supported_document(candidate):
+                return _normalize_path(candidate)
+        return None
+
+    def _apply_viewer_image_recolor(self, viewer: PDFViewer) -> None:
+        set_recolor = getattr(viewer, "set_image_recolor", None)
+        if callable(set_recolor):
+            set_recolor(self.config.ui.image_recolor)
 
     def on_unmount(self) -> None:
         self._flush_progress_save()
@@ -375,7 +431,7 @@ class AuraApp(App):
         except Exception:
             pass
 
-    def _open_pdf(self, path: Path) -> None:
+    def _open_pdf(self, path: Path, *, initial_page: int | None = None) -> None:
         self._flush_progress_save()
         self._cancel_ai_stream_if_running()
         if self._search_worker and self._search_worker.is_running:
@@ -392,22 +448,35 @@ class AuraApp(App):
         self.sub_title = f"Opening {normalized.name}..."
         self.query_one(PDFViewer).show_loading(f"Opening {normalized.name}...")
         self._open_worker = self.run_worker(
-            partial(self._open_pdf_async, normalized, seq),
+            partial(self._open_pdf_async, normalized, seq, initial_page),
             exclusive=True,
             group="pdf-open",
         )
 
-    async def _open_pdf_async(self, normalized: Path, seq: int) -> None:
+    async def _open_pdf_async(
+        self,
+        normalized: Path,
+        seq: int,
+        initial_page_override: int | None = None,
+    ) -> None:
         book_path = str(normalized)
 
         def _load_book_state():
             engine = PDFEngine(normalized)
             try:
                 session = self._session_mgr.load_or_create_for_book(book_path, set_active=False)
+                target_page = (
+                    initial_page_override
+                    if initial_page_override is not None
+                    else session.current_page
+                )
                 start_page = min(
-                    max(0, session.current_page),
+                    max(0, target_page),
                     max(0, engine.page_count - 1),
                 )
+                if initial_page_override is not None and session.current_page != start_page:
+                    session.current_page = start_page
+                    self._session_mgr.update_session_progress(session)
                 self._recent_files.record_open(book_path, current_page=start_page)
                 rag_status = self._rag_service.get_index_status(book_path)
                 toc_entries = engine.get_toc()
@@ -447,7 +516,15 @@ class AuraApp(App):
                     )
                 else:
                     self.sub_title = ""
-                self.notify(f"Failed to open PDF: {exc}", severity="error")
+                if _is_encrypted_pdf_error(exc):
+                    self.notify(
+                        f"Cannot open password-protected PDF '{_escape_markup(normalized.name)}'. "
+                        "Remove the password first.",
+                        title="Encrypted Document",
+                        severity="warning",
+                    )
+                else:
+                    self.notify(f"Failed to open PDF: {exc}", severity="error")
             return
 
         if seq != self._open_seq or not self.is_running:
@@ -459,8 +536,16 @@ class AuraApp(App):
         viewer = self.query_one(PDFViewer)
         viewer.load_pdf(engine, initial_page=start_page)
         if normalized.suffix.lower() == ".cbz":
-            viewer.view_mode = ViewMode.IMAGE
+            if viewer.view_mode == ViewMode.TEXT:
+                viewer.view_mode = ViewMode.IMAGE
+                self._auto_switched_image_for_cbz = True
+        elif self._auto_switched_image_for_cbz:
+            self._auto_switched_image_for_cbz = False
+            if viewer.view_mode == ViewMode.IMAGE:
+                viewer.view_mode = ViewMode.TEXT
+        self._apply_viewer_image_recolor(viewer)
         self._active_book_path = book_path
+        self._toc_entries = list(toc_entries)
 
         toc_panel = self.query_one(TOCPanel)
         toc_panel.load_toc(toc_entries)
@@ -474,6 +559,9 @@ class AuraApp(App):
 
         sidebar = self.query_one(AISidebar)
         sidebar.set_has_document(True)
+        set_max_page = getattr(sidebar, "set_max_page", None)
+        if callable(set_max_page):
+            set_max_page(engine.page_count)
         self._activate_session(session, sync_context=False)
         self._sync_viewer_header()
 
@@ -574,6 +662,24 @@ class AuraApp(App):
             f"{label}/{viewer.engine.page_count}",
         )
 
+    def _sync_active_chapter(self, page: int | None = None) -> None:
+        viewer = self.query_one(PDFViewer)
+        if not viewer.engine:
+            return
+        visible = viewer.get_visible_pages()
+        active_page = (
+            page if page is not None else (visible[0] if visible else viewer.current_page)
+        )
+        toc = self.query_one(TOCPanel)
+        set_active_fn = getattr(toc, "set_active_page", None)
+        if callable(set_active_fn):
+            chapter = str(set_active_fn(active_page) or "")
+        else:
+            chapter = viewer.engine.get_section_for_page(active_page)
+        set_chapter_fn = getattr(viewer, "set_chapter_title", None)
+        if callable(set_chapter_fn):
+            set_chapter_fn(chapter)
+
     def _sync_viewer_header(self) -> None:
         viewer = self.query_one(PDFViewer)
         if not viewer.engine:
@@ -582,12 +688,18 @@ class AuraApp(App):
         self._update_ai_location()
         self._update_bookmark_indicator()
         self._update_sidebar_context()
+        self._sync_active_chapter()
 
     def on_resize(self, _event: Resize) -> None:
         if not self.is_running:
             return
         with suppress(NoMatches):
             self._refresh_header_title()
+            toc = self.query_one(TOCPanel)
+            if not toc.has_class("hidden"):
+                clamp_toc = getattr(toc, "clamp_to_available_width", None)
+                if callable(clamp_toc):
+                    clamp_toc()
             sidebar = self.query_one(AISidebar)
             if not sidebar.has_class("hidden"):
                 sidebar.clamp_to_available_width()
@@ -622,7 +734,11 @@ class AuraApp(App):
 
         def _on_progress(done: int, total: int) -> None:
             if self._active_book_path == book_path:
-                sidebar.update_rag_status(f"Building index: {done}/{total}", ready=False)
+                sidebar.update_rag_status(
+                    f"Building index: {done}/{total}",
+                    ready=False,
+                    allow_questions=True,
+                )
 
         try:
             count = await self._rag_service.build_index(
@@ -740,7 +856,22 @@ class AuraApp(App):
                     page_context = await asyncio.to_thread(engine.get_page_range_text, start, end)
                     if page_context:
                         page_context_label = f"Current chapter content (p.{start + 1}-p.{end})"
-                elif (cmd and cmd.needs_page_context) or scope == ContextScope.PAGE:
+                elif (
+                    (
+                        cmd
+                        and (
+                            cmd.needs_page_context
+                            or (self._rag_indexing and cmd.name == "explain")
+                        )
+                    )
+                    or scope == ContextScope.PAGE
+                ):
+                    page_context, page_context_label = await _fetch_visible_page_context()
+                elif self._rag_indexing:
+                    self.notify(
+                        "Index still building — answering from current page context",
+                        severity="information",
+                    )
                     page_context, page_context_label = await _fetch_visible_page_context()
                 elif await self._rag_service.has_index_async(book_path):
                     try:
@@ -856,7 +987,7 @@ class AuraApp(App):
                 severity="warning",
             )
 
-    def on_aisidebar_model_switch_requested(self, event: AISidebar.ModelSwitchRequested) -> None:
+    def action_switch_ai_model(self) -> None:
         self.push_screen(
             ModelConfigScreen(
                 self.config.ai,
@@ -865,6 +996,9 @@ class AuraApp(App):
             ),
             callback=self._on_model_configured,
         )
+
+    def on_aisidebar_model_switch_requested(self, event: AISidebar.ModelSwitchRequested) -> None:
+        self.action_switch_ai_model()
 
     def on_aisidebar_theme_switch_requested(self, event: AISidebar.ThemeSwitchRequested) -> None:
         name = event.theme_name.strip()
@@ -937,10 +1071,16 @@ class AuraApp(App):
         sidebar.update_model_label(self.config.ai.resolved_model)
 
         viewer = self.query_one(PDFViewer)
+        rag_ready_badge = False
+        with suppress(NoMatches):
+            rag_ready_badge = sidebar.query_one("#rag-status").has_class("ready")
         if viewer.engine and (
             embedding_changed
             or self._rag_failed
-            or (not self._rag_indexing and not sidebar._ready_for_questions)
+            or (
+                not self._rag_indexing
+                and (not sidebar._ready_for_questions or not rag_ready_badge)
+            )
         ):
             self._start_worker(
                 partial(
@@ -981,7 +1121,11 @@ class AuraApp(App):
 
     def _start_rag_worker(self, engine: PDFEngine, book_path: str, status_msg: str) -> None:
         self._rag_indexing = True
-        self.query_one(AISidebar).update_rag_status(status_msg, ready=False)
+        self.query_one(AISidebar).update_rag_status(
+            status_msg,
+            ready=False,
+            allow_questions=True,
+        )
         cancel_event = threading.Event()
         self._rag_cancel_event = cancel_event
         self._rag_worker = self.run_worker(
@@ -1096,7 +1240,7 @@ class AuraApp(App):
 
         remaining = [
             s
-            for s in self._session_mgr.list_session_summaries(book_path, limit=10)
+            for s in self._session_mgr.list_session_summaries(book_path)
             if s.id != deleted_id
         ]
         fallback: ChatSession | None = None
@@ -1128,7 +1272,7 @@ class AuraApp(App):
         if sessions is None:
             viewer = self.query_one(PDFViewer)
             book_path = str(viewer.engine.path) if viewer.engine else None
-            sessions = self._session_mgr.list_session_summaries(book_path, limit=10)
+            sessions = self._session_mgr.list_session_summaries(book_path)
         active = self._session_mgr.active_session
         active_id = active.id if active else ""
         sidebar.refresh_session_list(sessions, active_id)
@@ -1229,7 +1373,14 @@ class AuraApp(App):
             viewer.set_search_status(f"[{self._search_match_idx + 1}/{len(self._search_matches)}]")
         viewer.go_to_page(result.page, record_history=True)
 
-    def on_search_dialog_search_requested(self, event: SearchDialog.SearchRequested) -> None:
+    def _dispatch_dialog_search(
+        self,
+        query: str,
+        *,
+        case_sensitive: bool = False,
+        regex: bool = False,
+        request_id: int | None = None,
+    ) -> None:
         viewer = self.query_one(PDFViewer)
         engine = viewer.engine
         if not engine:
@@ -1240,18 +1391,53 @@ class AuraApp(App):
         )
         if dialog is None:
             return
+        clean_query = query.strip()
+        set_searching = getattr(dialog, "set_searching", None)
+        if not clean_query:
+            if self._search_worker and self._search_worker.is_running:
+                self._search_worker.cancel()
+                self._search_worker = None
+            if callable(set_searching):
+                set_searching(False)
+            return
+        if callable(set_searching):
+            set_searching(True)
         self._search_worker = self._start_worker(
             partial(
                 self._run_search,
                 engine,
-                event.query,
-                case_sensitive=event.case_sensitive,
-                regex=event.regex,
+                clean_query,
+                case_sensitive=case_sensitive,
+                regex=regex,
                 dialog=dialog,
-                request_id=event.request_id,
+                request_id=request_id,
             ),
             exclusive=True,
             group="pdf-search",
+        )
+
+    def on_search_dialog_search_requested(self, event: SearchDialog.SearchRequested) -> None:
+        self._dispatch_dialog_search(
+            event.query,
+            case_sensitive=event.case_sensitive,
+            regex=event.regex,
+            request_id=getattr(event, "request_id", None),
+        )
+
+    def on_search_dialog_search_submitted(self, event: Any) -> None:
+        self._dispatch_dialog_search(
+            str(getattr(event, "query", "")),
+            case_sensitive=bool(getattr(event, "case_sensitive", False)),
+            regex=bool(getattr(event, "regex", False)),
+            request_id=getattr(event, "request_id", None),
+        )
+
+    def on_search_dialog_live_query_changed(self, event: Any) -> None:
+        self._dispatch_dialog_search(
+            str(getattr(event, "query", "")),
+            case_sensitive=bool(getattr(event, "case_sensitive", False)),
+            regex=bool(getattr(event, "regex", False)),
+            request_id=getattr(event, "request_id", None),
         )
 
     async def _run_search(
@@ -1466,6 +1652,98 @@ class AuraApp(App):
         else:
             self.notify(f"Removed bookmark from p.{page + 1}.", severity="information")
 
+    def _selected_screen_text(self, viewer: PDFViewer | None = None) -> str:
+        selected = (self.screen.get_selected_text() or "").strip()
+        if not selected and viewer is not None:
+            viewer_sel = getattr(viewer, "get_selected_text", None)
+            if callable(viewer_sel):
+                selected = str(viewer_sel() or "").strip()
+        return selected
+
+    def _build_edit_bookmark_screen(
+        self,
+        title: str,
+        *,
+        note: str = "",
+        excerpt: str = "",
+        paragraphs: Sequence[str] = (),
+    ) -> EditBookmarkScreen:
+        kwargs: dict[str, Any] = {"note": note, "excerpt": excerpt}
+        if "paragraphs" in inspect.signature(EditBookmarkScreen.__init__).parameters:
+            kwargs["paragraphs"] = paragraphs
+        return EditBookmarkScreen(title, **kwargs)
+
+    def action_yank_selection(self) -> None:
+        if self._reader_action_blocked():
+            return
+        viewer = self.query_one(PDFViewer)
+        selected = self._selected_screen_text(viewer)
+        if not selected:
+            self.notify("No text selected", severity="warning")
+            return
+        self.copy_to_clipboard(selected)
+        self.notify("Copied selection to clipboard.", severity="information")
+
+    def action_cycle_image_recolor(self) -> None:
+        if self._reader_action_blocked():
+            return
+        viewer = self.query_one(PDFViewer)
+        cycle_fn = getattr(viewer, "cycle_image_recolor", None)
+        if callable(cycle_fn):
+            new_mode = str(cycle_fn())
+        else:
+            order = ("none", "dark", "sepia")
+            cur = self.config.ui.image_recolor
+            idx = order.index(cur) if cur in order else 0
+            new_mode = order[(idx + 1) % len(order)]
+        self.config.ui.image_recolor = new_mode
+        self.notify(f"Image recolor: {new_mode}", severity="information")
+
+    def action_show_help(self) -> None:
+        if isinstance(self.screen, HelpScreen):
+            self.screen.dismiss(None)
+            return
+        self.push_screen(HelpScreen(self.config.ui.keybindings))
+
+    def get_palette_toc_entries(self) -> list[TOCEntry]:
+        viewer = self.query_one(PDFViewer)
+        if not viewer.engine:
+            return []
+        if self._toc_entries:
+            return list(self._toc_entries)
+        return viewer.engine.get_toc()
+
+    def get_palette_bookmarks(self) -> list[Bookmark]:
+        viewer = self.query_one(PDFViewer)
+        if not viewer.engine:
+            return []
+        return self._bookmarks.list_bookmarks(str(viewer.engine.path))
+
+    def jump_to_document_page(self, page: int) -> None:
+        viewer = self.query_one(PDFViewer)
+        if not viewer.engine:
+            self.notify("No document loaded.", severity="warning")
+            return
+        if 0 <= page < viewer.engine.page_count:
+            viewer.go_to_page(page, record_history=True)
+
+    def run_quick_slash_command(self, raw_command: str) -> None:
+        viewer = self.query_one(PDFViewer)
+        if not viewer.engine:
+            self.notify("No document loaded.", severity="warning")
+            return
+        if self._ai_worker and self._ai_worker.is_running:
+            self.notify("AI response already in progress.", severity="warning")
+            return
+        sidebar = self.query_one(AISidebar)
+        if sidebar.has_class("hidden"):
+            self.action_toggle_ai()
+        parsed = parse_slash_command(raw_command)
+        expanded = (parsed.expanded_prompt if parsed else "") or raw_command
+        self.on_aisidebar_chat_message_sent(
+            AISidebar.ChatMessageSent(expanded, raw_text=raw_command)
+        )
+
     def action_edit_bookmark(self) -> None:
         viewer = self.query_one(PDFViewer)
         if not viewer.engine:
@@ -1480,12 +1758,19 @@ class AuraApp(App):
         )
         initial_note = bookmark.note if bookmark else ""
         initial_excerpt = bookmark.excerpt if bookmark else ""
+        if not initial_excerpt:
+            selected = self._selected_screen_text(viewer)
+            if selected:
+                initial_excerpt = selected
+        get_paras = getattr(viewer, "get_current_page_paragraphs", None)
+        paragraphs: Sequence[str] = get_paras() if callable(get_paras) else ()
 
         self.push_screen(
-            EditBookmarkScreen(
+            self._build_edit_bookmark_screen(
                 initial_title,
                 note=initial_note,
                 excerpt=initial_excerpt,
+                paragraphs=paragraphs,
             ),
             callback=lambda res: self._on_bookmark_edited(book_path, page, res),
         )
@@ -1580,11 +1865,17 @@ class AuraApp(App):
             elif result.action == "edit":
                 bookmark = self._bookmarks.get_bookmark(book_path, result.page)
                 if bookmark:
+                    paragraphs: Sequence[str] = ()
+                    if result.page == viewer.current_page:
+                        get_paras = getattr(viewer, "get_current_page_paragraphs", None)
+                        if callable(get_paras):
+                            paragraphs = get_paras()
                     self.push_screen(
-                        EditBookmarkScreen(
+                        self._build_edit_bookmark_screen(
                             bookmark.title,
                             note=bookmark.note,
                             excerpt=bookmark.excerpt,
+                            paragraphs=paragraphs,
                         ),
                         callback=lambda res: self._on_bookmark_edited(
                             book_path,
@@ -1626,6 +1917,10 @@ class AuraApp(App):
         if toc.has_class("hidden"):
             self.query_one("#pdf-scroll").focus()
         else:
+            clamp_toc = getattr(toc, "clamp_to_available_width", None)
+            if callable(clamp_toc):
+                clamp_toc()
+            self._sync_active_chapter()
             sidebar = self.query_one(AISidebar)
             if not sidebar.has_class("hidden"):
                 sidebar.clamp_to_available_width()
@@ -1655,6 +1950,7 @@ class AuraApp(App):
                 )
 
     def action_toggle_view(self) -> None:
+        self._auto_switched_image_for_cbz = False
         self.query_one(PDFViewer).toggle_view_mode()
 
     def action_toggle_layout(self) -> None:

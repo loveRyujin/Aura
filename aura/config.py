@@ -155,6 +155,7 @@ class EmbeddingConfig:
 
 _VALID_LAYOUTS = frozenset({"single", "spread"})
 _VALID_IMAGE_FITS = frozenset({"fit-page", "fit-width", "fit-height"})
+_VALID_IMAGE_RECOLORS = frozenset({"none", "dark", "sepia"})
 
 
 def _normalize_text_width(raw: object) -> str:
@@ -179,6 +180,7 @@ class UIConfig:
     default_layout: str = "single"
     text_width: str = "comfort"
     image_fit: str = "fit-page"
+    image_recolor: str = "none"
     spread_cover_page: bool = True
     spread_min_width: int = 110
 
@@ -371,6 +373,7 @@ class AppConfig:
             f"default_layout = {json.dumps(self.ui.default_layout)}",
             f"text_width = {json.dumps(self.ui.text_width)}",
             f"image_fit = {json.dumps(self.ui.image_fit)}",
+            f"image_recolor = {json.dumps(self.ui.image_recolor)}",
             f"spread_cover_page = {'true' if self.ui.spread_cover_page else 'false'}",
             f"spread_min_width = {self.ui.spread_min_width}",
         ]
@@ -519,6 +522,14 @@ class AppConfig:
             else UIConfig.image_fit
         )
 
+        raw_recolor = ui_data.get("image_recolor", UIConfig.image_recolor)
+        image_recolor = (
+            raw_recolor.strip().lower()
+            if isinstance(raw_recolor, str)
+            and raw_recolor.strip().lower() in _VALID_IMAGE_RECOLORS
+            else UIConfig.image_recolor
+        )
+
         raw_cover = ui_data.get("spread_cover_page", UIConfig.spread_cover_page)
         spread_cover_page = raw_cover if isinstance(raw_cover, bool) else UIConfig.spread_cover_page
 
@@ -536,6 +547,7 @@ class AppConfig:
             default_layout=default_layout,
             text_width=text_width,
             image_fit=image_fit,
+            image_recolor=image_recolor,
             spread_cover_page=spread_cover_page,
             spread_min_width=spread_min_width,
         )

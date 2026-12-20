@@ -7,9 +7,10 @@ A modern terminal-based PDF reader built with [Textual](https://textual.textuali
 
 ## Features
 
-- **Multi-Format Documents** - Read PDF, EPUB, MOBI, XPS, and CBZ files
-- **PDF Rendering** - Text mode (Markdown) and image mode (Sixel / Kitty TGP / Halfcell) with zoom controls
-- **Two Scroll Modes** - Paginated (classic single-page) and continuous scrolling, toggle with `c`
+- **Multi-Format Documents** - Read PDF, EPUB, MOBI, XPS, and CBZ files (with automatic image-mode switching for comics and clean text-mode restoration)
+- **PDF Rendering** - Text mode (Markdown) and true-aspect-ratio image mode (Sixel / Kitty TGP / Halfcell / Unicode) with single-page or two-page spread (`d` / `D`), zoom/fit modes (`f`), and dark/sepia page recoloring (`i`)
+- **Two Scroll Modes** - Paginated and continuous scrolling for both text and single-page image views, toggle with `c`
+- **Command Palette & Help Overlay** - Fuzzy-search reader actions, TOC chapters, bookmarks, and quick AI commands with `Ctrl+P`, or open the filterable keybinding cheat-sheet with `?`
 - **Smooth Navigation** - Vim scrolling (`j`/`k`/`Ctrl+d`/`Ctrl+u`/`gg`/`G`), jump history (`Ctrl+o`/`Ctrl+i`), and adjacent-page prefetch
 - **Table of Contents** - Collapsible, resizable TOC panel extracted from document outline
 - **Full-Text Search** - Case-sensitive and regex search with `/`, in-page highlighting, and `n`/`N` match navigation
@@ -54,11 +55,22 @@ pip install -e .
 # Method 1: with uv (no manual activate needed)
 uv run aura path/to/file.pdf
 
+# Start at a specific 1-based page (overrides saved session progress)
+uv run aura path/to/file.pdf --page 42
+uv run aura path/to/file.pdf -p 42
+
+# Reopen the most recent existing document
+uv run aura --resume
+uv run aura -r
+
 # Method 2: Python module
 uv run python -m aura path/to/file.pdf
 
 # Launch without file (use 'o' to open file browser)
 uv run aura
+
+# Run environment, terminal graphics, SQLite/sqlite-vec, PDF/Poppler & AI diagnostics
+uv run aura --doctor
 
 # Inspect resolved XDG config / data / cache paths or clear retrieval cache
 uv run aura --paths
@@ -93,10 +105,13 @@ uv build
 | Key              | Action                                        |
 |------------------|-----------------------------------------------|
 | `o`              | Open document (PDF / EPUB / MOBI / XPS / CBZ) |
-| `t`              | Toggle TOC panel                              |
+| `t`              | Toggle TOC panel (filterable & tracks chapter)|
 | `a`              | Toggle AI sidebar                             |
+| `Ctrl+P`         | Open Command Palette (actions, chapters, bookmarks, AI) |
+| `?`              | Open filterable keybindings & commands help   |
+| `y`              | Copy selected text to clipboard               |
 | `m`              | Toggle bookmark for current page              |
-| `M`              | Edit bookmark title, note & excerpt           |
+| `M`              | Edit bookmark title, note, excerpt & paragraphs |
 | `B`              | Open bookmark list (`x` inside to export)     |
 | `E`              | Export notes & pinned Q&A to Markdown         |
 | `Ctrl+N`         | New chat session                              |
@@ -107,12 +122,15 @@ uv build
 | `Ctrl+T`         | Switch AI provider / model                    |
 | `Ctrl+G`         | Jump to cited page from latest AI reply       |
 | `Shift+Enter` / `Ctrl+J` | Insert newline in AI chat input       |
-| `↑` / `↓`        | Browse prompt history in AI chat input        |
+| `↑` / `↓` / `Tab` | Browse prompt history / complete `/` command |
 | `v`              | Toggle view mode (text / image)               |
-| `c`              | Toggle scroll mode (page / scroll)            |
-| `+` / `=` / `-`  | Zoom in / out (image mode)                    |
-| `0` / `f`        | Reset zoom / toggle fit width or height       |
-| `/`              | Search (case-sensitive & regex options)       |
+| `d` / `D`        | Toggle two-page spread layout / solo cover    |
+| `c`              | Toggle scroll mode (paginated / continuous for text & 1P image) |
+| `i`              | Cycle image recolor mode (none / dark / sepia)|
+| `+` / `=` / `-`  | Zoom in / out (image) or adjust text width    |
+| `0` / `f`        | Reset zoom / cycle fit modes (Fit-Page / Fit-Width / Fit-Height) |
+| `H` / `L` (`Shift+←` / `Shift+→`) | Pan zoomed page left / right |
+| `/`              | Search (live debounced, case-sensitive & regex) |
 | `n` / `N`        | Next / previous search match (or next page)   |
 | `Esc`            | Clear active search highlights                |
 | `g` / `gg` / `G` | Go to page dialog / first page / last page    |
@@ -192,7 +210,7 @@ Aura uses [LiteLLM](https://docs.litellm.ai/) under the hood, supporting 100+ LL
 
 ## RAG Indexing
 
-Aura automatically builds a local hybrid retrieval index (SQLite FTS5 + `sqlite-vec` fused via Reciprocal Rank Fusion) the first time you open a document. While indexing is running, AI questions are disabled and the sidebar shows progress. Once complete, later opens of the same file reuse the local index automatically.
+Aura automatically builds a local hybrid retrieval index (SQLite FTS5 + `sqlite-vec` fused via Reciprocal Rank Fusion) the first time you open a document. While indexing runs in the background, `Page` and `Chapter` scope queries as well as page/vision slash commands (`/summary`, `/keypoints`, `/translate`, `/quiz`, `/vision`) remain immediately usable (and `Book` scope gracefully answers from the current page until indexing completes). Later opens of the same file reuse the local index automatically.
 
 If the document changes, Aura detects the change and rebuilds the index before allowing new questions. If RAG indexing fails (or when querying offline), Aura falls back cleanly to FTS5 keyword matches or current-page Q&A so you can keep asking questions.
 

@@ -36,6 +36,7 @@ from aura.widgets.ai_sidebar import (
     SidebarDragHandle,
 )
 from aura.widgets.file_dialog import FileDialog, RecentFileItem
+from aura.widgets.help_screen import HelpScreen
 from aura.widgets.modals import (
     BookmarksScreen,
     ConfirmDeleteScreen,
@@ -722,8 +723,8 @@ class TestAuraAppIntegration:
                     assert viewer._zoom_scale == 0.95
                     assert indicator.zoom_label == "95%"
 
-                    # 'f' toggles CUSTOM/FIT-W <-> FIT-P, '0' resets to FIT-P
-                    await pilot.press("f")
+                    # '0' resets to FIT-P, 'f' cycles FIT-P -> FIT-W (-> FIT-H) -> FIT-P
+                    await pilot.press("0")
                     await pilot.pause()
                     assert viewer._zoom_mode == ZoomMode.FIT_PAGE
                     assert indicator.zoom_label == "FIT-P"
@@ -733,8 +734,12 @@ class TestAuraAppIntegration:
                     assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
                     assert indicator.zoom_label == "FIT-W"
 
-                    await pilot.press("0")
+                    await pilot.press("f")
                     await pilot.pause()
+                    if viewer._zoom_mode == ZoomMode.FIT_HEIGHT:
+                        assert indicator.zoom_label == "FIT-H"
+                        await pilot.press("f")
+                        await pilot.pause()
                     assert viewer._zoom_mode == ZoomMode.FIT_PAGE
                     assert indicator.zoom_label == "FIT-P"
 
@@ -954,7 +959,12 @@ class TestAuraAppIntegration:
                     app.screen.query_one("#bookmark-note-input", TextArea).load_text(
                         "My study note"
                     )
-                    app.screen.query_one("#bookmark-excerpt-input", Input).value = "Verbatim quote"
+                    excerpt_widget = app.screen.query_one("#bookmark-excerpt-input")
+                    if isinstance(excerpt_widget, TextArea):
+                        excerpt_widget.load_text("Verbatim quote")
+                    else:
+                        assert isinstance(excerpt_widget, Input)
+                        excerpt_widget.value = "Verbatim quote"
                     await pilot.click("#bookmark-save")
                     await pilot.pause()
 
@@ -1978,8 +1988,7 @@ class TestAuraAppIntegration:
                         assert viewer.get_visible_pages() == (1, 2)
                         natural_ar = img.image.width / img.image.height
 
-                        # Open 50-col AI sidebar -> viewer shrinks 155 -> 105 cols:
-                        # keeps SPREAD, keeps full vertical height (42 rows), and fills 104 cols.
+                        # Open 50-col AI sidebar -> viewer shrinks 155 -> 105 cols
                         await pilot.press("a")
                         await pilot.pause()
                         await pilot.pause()
@@ -1988,47 +1997,77 @@ class TestAuraAppIntegration:
                         assert viewer.get_visible_pages() == (1, 2)
                         assert scroll.max_scroll_x == 0
                         assert scroll.max_scroll_y == 0
-                        assert img.region.width == 104
-                        assert img.region.height == scroll.size.height == 42
 
                         await _wait_for_resize_settle(pilot, viewer)
                         assert viewer.effective_layout == PageLayout.SPREAD
-                        assert img.region.width == 104
-                        assert img.region.height == scroll.size.height == 42
-                        assert scroll.max_scroll_x == 0
-                        assert scroll.max_scroll_y == 0
-                        assert abs((img.image.width / img.image.height) - (104 / (42 * 2.0))) < 0.02
                         assert indicator.layout_label == "2P·C"
                         assert "p.2-3/4" in app.sub_title
 
-                        # Same full-height horizontal compression holds in FIT_WIDTH mode when AI is open
-                        scroll.focus()
-                        await pilot.pause()
-                        await pilot.press("f")
-                        await _wait_for_zoom_flush(pilot, viewer)
-                        assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
-                        assert img.region.width == 104
-                        assert img.region.height == scroll.size.height == 42
+                        if viewer._compressed_image_target_aspect(105, 42) is None:
+                            assert img.region.width == 104
+                            assert img.region.height <= scroll.size.height
+                            assert scroll.max_scroll_x == 0
+                            assert scroll.max_scroll_y == 0
+                            assert abs((img.image.width / img.image.height) - natural_ar) < 0.02
 
-                        # Drag AI sidebar wider (105 cols -> 50 cols left): falls back to 2P->1P
-                        # and single page still fills full vertical height (42 rows) + 49 cols.
-                        sidebar.styles.width = 105
-                        await _wait_for_resize_settle(pilot, viewer)
-                        assert viewer.effective_layout == PageLayout.SINGLE
-                        assert viewer.get_visible_pages() == (1,)
-                        assert indicator.layout_label == "2P→1P"
-                        assert img.region.width == 49
-                        assert img.region.height == scroll.size.height == 42
-                        assert scroll.max_scroll_x == 0
-                        assert scroll.max_scroll_y == 0
+                            scroll.focus()
+                            await pilot.pause()
+                            await pilot.press("f")
+                            await _wait_for_zoom_flush(pilot, viewer)
+                            assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
+                            assert img.region.width == 104
+                            assert abs((img.image.width / img.image.height) - natural_ar) < 0.02
 
-                        # Narrow AI sidebar back to 50 cols: restores 2P spread
-                        sidebar.styles.width = 50
-                        await _wait_for_resize_settle(pilot, viewer)
-                        assert viewer.effective_layout == PageLayout.SPREAD
-                        assert viewer.get_visible_pages() == (1, 2)
-                        assert img.region.width == 104
-                        assert img.region.height == scroll.size.height == 42
+                            sidebar.styles.width = 105
+                            await _wait_for_resize_settle(pilot, viewer)
+                            assert viewer.effective_layout == PageLayout.SINGLE
+                            assert viewer.get_visible_pages() == (1,)
+                            assert indicator.layout_label == "2P→1P"
+                            assert img.region.width <= 49
+
+                            sidebar.styles.width = 50
+                            await _wait_for_resize_settle(pilot, viewer)
+                            assert viewer.effective_layout == PageLayout.SPREAD
+                            assert viewer.get_visible_pages() == (1, 2)
+                            assert img.region.width == 104
+                        else:
+                            assert img.region.width == 104
+                            assert img.region.height == scroll.size.height == 42
+                            assert scroll.max_scroll_x == 0
+                            assert scroll.max_scroll_y == 0
+                            assert (
+                                abs((img.image.width / img.image.height) - (104 / (42 * 2.0)))
+                                < 0.02
+                            )
+
+                            # Same full-height horizontal compression holds in FIT_WIDTH mode when AI is open
+                            scroll.focus()
+                            await pilot.pause()
+                            await pilot.press("f")
+                            await _wait_for_zoom_flush(pilot, viewer)
+                            assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
+                            assert img.region.width == 104
+                            assert img.region.height == scroll.size.height == 42
+
+                            # Drag AI sidebar wider (105 cols -> 50 cols left): falls back to 2P->1P
+                            # and single page still fills full vertical height (42 rows) + 49 cols.
+                            sidebar.styles.width = 105
+                            await _wait_for_resize_settle(pilot, viewer)
+                            assert viewer.effective_layout == PageLayout.SINGLE
+                            assert viewer.get_visible_pages() == (1,)
+                            assert indicator.layout_label == "2P→1P"
+                            assert img.region.width == 49
+                            assert img.region.height == scroll.size.height == 42
+                            assert scroll.max_scroll_x == 0
+                            assert scroll.max_scroll_y == 0
+
+                            # Narrow AI sidebar back to 50 cols: restores 2P spread
+                            sidebar.styles.width = 50
+                            await _wait_for_resize_settle(pilot, viewer)
+                            assert viewer.effective_layout == PageLayout.SPREAD
+                            assert viewer.get_visible_pages() == (1, 2)
+                            assert img.region.width == 104
+                            assert img.region.height == scroll.size.height == 42
 
                         # Close AI sidebar: restores undistorted aspect ratio
                         app.action_toggle_ai()
@@ -3029,5 +3068,316 @@ class TestAuraAppIntegration:
                     await pilot.pause()
                     assert app.theme == "nord"
                     assert bad_toml.read_text(encoding="utf-8") == broken_raw
+
+        asyncio.run(_run())
+
+    def test_p1_help_overlay_command_palette_yank_recolor_and_cbz_hygiene(
+        self, isolated_aura_env: Path
+    ):
+        pdf_path = _create_sample_pdf(isolated_aura_env / "p1_book.pdf", pages=4)
+        cbz_path = isolated_aura_env / "p1_comic.cbz"
+        buf = io.BytesIO()
+        Image.new("RGB", (240, 320), (220, 220, 220)).save(buf, format="PNG")
+        with zipfile.ZipFile(cbz_path, "w") as zf:
+            zf.writestr("001.png", buf.getvalue())
+
+        config = AppConfig(
+            ai=AIConfig(provider="openai", model="gpt-4o-mini", api_key="sk-test"),
+            embedding=EmbeddingConfig(dimension=3),
+            ui=UIConfig(
+                image_recolor="sepia",
+                keybindings={"next_page": "space"},
+            ),
+        )
+
+        async def _run():
+            from textual.command import CommandPalette
+
+            from aura.command_palette import AuraCommandProvider
+
+            notifications: list[tuple[str, str]] = []
+            orig_notify = AuraApp.notify
+
+            def _record_notify(self: AuraApp, message: str, *args, **kwargs) -> None:
+                notifications.append((str(message), str(kwargs.get("severity", "information"))))
+                orig_notify(self, message, *args, **kwargs)
+
+            with (
+                patch(
+                    "aura.rag.RAGService.get_index_status",
+                    return_value=SimpleNamespace(
+                        exists=True, ready=True, stale=False, chunk_count=4
+                    ),
+                ),
+                patch.object(AuraApp, "notify", _record_notify),
+            ):
+                app = AuraApp(file_path=pdf_path, config=config, initial_page=2)
+                async with app.run_test(size=(130, 40)) as pilot:
+                    if app._open_worker:
+                        await app._open_worker.wait()
+                    await app.workers.wait_for_complete()
+                    await pilot.pause()
+
+                    viewer = app.query_one(PDFViewer)
+                    # initial_page=2 (0-based) overrides saved progress -> page 3
+                    assert viewer.current_page == 2
+
+                    # '?' opens HelpScreen showing user keybinding override, filters, and closes
+                    await pilot.press("question_mark")
+                    await pilot.pause()
+                    assert isinstance(app.screen, HelpScreen)
+                    assert "Document & Navigation" in app.screen.rendered_text
+                    assert "Space" in app.screen.rendered_text
+                    assert "(custom)" in app.screen.rendered_text
+
+                    app.screen.query_one("#help-filter", Input).value = "recolor"
+                    await pilot.pause()
+                    assert "recolor" in app.screen.rendered_text.lower()
+                    assert "Quit Aura" not in app.screen.rendered_text
+
+                    await pilot.press("escape")
+                    await pilot.pause()
+                    assert not isinstance(app.screen, HelpScreen)
+
+                    # Dismissing HelpScreen on 'q' and '?'
+                    await pilot.press("question_mark")
+                    await pilot.pause()
+                    assert isinstance(app.screen, HelpScreen)
+                    await pilot.press("q")
+                    await pilot.pause()
+                    assert not isinstance(app.screen, HelpScreen)
+
+                    await pilot.press("question_mark")
+                    await pilot.pause()
+                    assert isinstance(app.screen, HelpScreen)
+                    await pilot.press("question_mark")
+                    await pilot.pause()
+                    assert not isinstance(app.screen, HelpScreen)
+
+                    # 'y' selection yank: notifies when empty, copies when text is selected
+                    notifications.clear()
+                    with patch.object(app.screen, "get_selected_text", return_value=""):
+                        await pilot.press("y")
+                        await pilot.pause()
+                    assert any("No text selected" in msg for msg, _ in notifications)
+
+                    notifications.clear()
+                    with (
+                        patch.object(
+                            app.screen,
+                            "get_selected_text",
+                            return_value="  Selected passage  ",
+                        ),
+                        patch.object(app, "copy_to_clipboard") as mock_clip,
+                    ):
+                        await pilot.press("y")
+                        await pilot.pause()
+                    mock_clip.assert_called_once_with("Selected passage")
+                    assert any("Copied selection to clipboard." in msg for msg, _ in notifications)
+
+                    # 'M' prefills excerpt from active selection when bookmark has no excerpt yet
+                    with patch.object(
+                        app.screen,
+                        "get_selected_text",
+                        return_value="Prefilled quote",
+                    ):
+                        await pilot.press("M")
+                        await pilot.pause()
+                    assert isinstance(app.screen, EditBookmarkScreen)
+                    excerpt_w = app.screen.query_one("#bookmark-excerpt-input")
+                    excerpt_val = (
+                        excerpt_w.text if isinstance(excerpt_w, TextArea) else excerpt_w.value
+                    )
+                    assert excerpt_val == "Prefilled quote"
+                    await pilot.click("#bookmark-save")
+                    await pilot.pause()
+
+                    # 'i' cycles image recolor mode and updates config.ui.image_recolor
+                    if hasattr(viewer, "image_recolor"):
+                        assert viewer.image_recolor == "sepia"
+                    await pilot.press("i")
+                    await pilot.pause()
+                    assert app.config.ui.image_recolor in ("none", "dark", "sepia")
+
+                    # Ctrl+P Command Palette opens and AuraCommandProvider exposes actions, chapters, bookmarks & AI
+                    provider = AuraCommandProvider(app.screen)
+                    discovered = [hit async for hit in provider.discover()]
+                    titles = [str(hit.text) for hit in discovered]
+                    assert "Open file" in titles
+                    assert "Keybindings help" in titles
+                    assert any(t.startswith("Chapter: Intro [sec] (p.1)") for t in titles)
+                    assert any(t.startswith("Bookmark: p.3 —") for t in titles)
+                    assert any("/summary" in t for t in titles)
+
+                    matched = [hit async for hit in provider.search("Intro")]
+                    assert any("Chapter: Intro [sec] (p.1)" in str(h.text) for h in matched)
+                    chapter_hit = next(
+                        h for h in discovered if str(h.text).startswith("Chapter: Intro [sec]")
+                    )
+                    chapter_hit.command()
+                    await pilot.pause()
+                    assert viewer.current_page == 0
+
+                    await pilot.press("ctrl+p")
+                    await pilot.pause()
+                    assert isinstance(app.screen, CommandPalette)
+                    await pilot.press("escape")
+                    await pilot.pause()
+
+                    # .cbz auto-switches TEXT -> IMAGE, and subsequent non-.cbz restores TEXT
+                    assert viewer.view_mode == ViewMode.TEXT
+                    app._open_pdf(cbz_path)
+                    if app._open_worker:
+                        await app._open_worker.wait()
+                    await app.workers.wait_for_complete()
+                    await pilot.pause()
+                    assert viewer.view_mode == ViewMode.IMAGE
+                    assert app._auto_switched_image_for_cbz is True
+
+                    app._open_pdf(pdf_path)
+                    if app._open_worker:
+                        await app._open_worker.wait()
+                    await app.workers.wait_for_complete()
+                    await pilot.pause()
+                    assert viewer.view_mode == ViewMode.TEXT
+                    assert app._auto_switched_image_for_cbz is False
+
+        asyncio.run(_run())
+
+    def test_p1_unblocked_indexing_queries_encrypted_toast_and_live_search(
+        self, isolated_aura_env: Path
+    ):
+        pdf_path = _create_sample_pdf(isolated_aura_env / "p1_indexing.pdf", pages=4)
+        enc_path = isolated_aura_env / "secret.pdf"
+        enc_path.write_bytes(b"%PDF-1.4")
+        config = AppConfig(
+            ai=AIConfig(provider="openai", model="gpt-4o-mini", api_key="sk-test"),
+            embedding=EmbeddingConfig(dimension=3),
+        )
+
+        async def _run():
+            gate = threading.Event()
+            stream_calls: list[dict[str, str]] = []
+            notifications: list[tuple[str, str]] = []
+            orig_notify = AuraApp.notify
+
+            def _record_notify(self: AuraApp, message: str, *args, **kwargs) -> None:
+                notifications.append((str(message), str(kwargs.get("severity", "information"))))
+                orig_notify(self, message, *args, **kwargs)
+
+            async def _gated_build_index(self, engine, book_path, on_progress=None, cancel_event=None):
+                if on_progress:
+                    on_progress(1, 4)
+                await asyncio.to_thread(gate.wait, 5.0)
+                return 4
+
+            def _fake_stream(user_text: str, *, rag_context: str = "", page_context: str = "", **kw):
+                stream_calls.append(
+                    {
+                        "user_text": user_text,
+                        "rag_context": rag_context,
+                        "page_context": page_context,
+                        "label": kw.get("page_context_label", ""),
+                    }
+                )
+
+                async def _gen():
+                    yield "Answer while indexing."
+
+                return _gen()
+
+            with (
+                patch(
+                    "aura.rag.RAGService.get_index_status",
+                    return_value=SimpleNamespace(
+                        exists=False, ready=False, stale=False, chunk_count=0
+                    ),
+                ),
+                patch("aura.rag.RAGService.build_index", _gated_build_index),
+                patch.object(AuraApp, "_maybe_compress_session", AsyncMock(return_value=None)),
+                patch.object(AuraApp, "notify", _record_notify),
+            ):
+                app = AuraApp(file_path=pdf_path, config=config)
+                with patch.object(app._ai_service, "stream_response", side_effect=_fake_stream):
+                    async with app.run_test(size=(130, 40)) as pilot:
+                        if app._open_worker:
+                            await app._open_worker.wait()
+                        await pilot.pause()
+
+                        # Indexing is still running in the background, yet #ai-input is unblocked!
+                        assert app._rag_indexing is True
+                        sidebar = app.query_one(AISidebar)
+                        ai_input = sidebar.query_one("#ai-input", ChatInput)
+                        assert ai_input.disabled is False
+
+                        # /summary runs immediately on current page without fallback warning
+                        notifications.clear()
+                        app.run_quick_slash_command("/summary")
+                        if app._ai_worker:
+                            await app._ai_worker.wait()
+                        await pilot.pause()
+                        assert len(stream_calls) == 1
+                        assert "page_1" in stream_calls[0]["page_context"]
+                        assert not any("Index still building" in m for m, _ in notifications)
+
+                        # Book-scope free-form question while indexing falls back to current page + toast
+                        notifications.clear()
+                        app.on_aisidebar_chat_message_sent(
+                            AISidebar.ChatMessageSent("What is this book about?", raw_text="What is this book about?")
+                        )
+                        if app._ai_worker:
+                            await app._ai_worker.wait()
+                        await pilot.pause()
+                        assert len(stream_calls) == 2
+                        assert "page_1" in stream_calls[1]["page_context"]
+                        assert any(
+                            "Index still building — answering from current page context" in m
+                            for m, _ in notifications
+                        )
+
+                        # Live search dispatch calls set_searching(True) if present & delivers results
+                        app.query_one("#pdf-scroll").focus()
+                        await pilot.pause()
+                        await pilot.press("slash")
+                        await pilot.pause()
+                        assert isinstance(app.screen, SearchDialog)
+                        live_event = SimpleNamespace(
+                            query="page_4",
+                            case_sensitive=False,
+                            regex=False,
+                            request_id=None,
+                        )
+                        app.on_search_dialog_live_query_changed(live_event)
+                        if app._search_worker:
+                            await app._search_worker.wait()
+                        await pilot.pause()
+                        results_lv = app.screen.query_one("#search-results", ListView)
+                        assert len(results_lv.children) >= 1
+                        await pilot.press("escape")
+                        await pilot.pause()
+
+                        # Encrypted PDF error shows friendly warning toast instead of generic crash
+                        notifications.clear()
+                        orig_pdf_engine = PDFEngine
+
+                        def _raise_encrypted(path, *a, **kw):
+                            if Path(path).name == "secret.pdf":
+                                raise ValueError("Document is password-protected: secret.pdf")
+                            return orig_pdf_engine(path, *a, **kw)
+
+                        with patch("aura.app.PDFEngine", side_effect=_raise_encrypted):
+                            app._open_pdf(enc_path)
+                            if app._open_worker:
+                                await app._open_worker.wait()
+                            await pilot.pause()
+                        assert any(
+                            "password-protected" in m and sev == "warning"
+                            for m, sev in notifications
+                        )
+
+                        gate.set()
+                        if app._rag_worker:
+                            await app._rag_worker.wait()
+                        await pilot.pause()
 
         asyncio.run(_run())

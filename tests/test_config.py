@@ -389,6 +389,7 @@ class TestConfigEnvAndSave:
         assert defaults.default_layout == "single"
         assert defaults.text_width == "comfort"
         assert defaults.image_fit == "fit-page"
+        assert defaults.image_recolor == "none"
         assert defaults.spread_cover_page is True
         assert defaults.spread_min_width == 110
 
@@ -398,6 +399,7 @@ class TestConfigEnvAndSave:
                 default_layout="spread",
                 text_width="80",
                 image_fit="fit-height",
+                image_recolor="dark",
                 spread_cover_page=False,
                 spread_min_width=130,
             )
@@ -407,19 +409,26 @@ class TestConfigEnvAndSave:
         assert reloaded.ui.default_layout == "spread"
         assert reloaded.ui.text_width == "80"
         assert reloaded.ui.image_fit == "fit-height"
+        assert reloaded.ui.image_recolor == "dark"
         assert reloaded.ui.spread_cover_page is False
         assert reloaded.ui.spread_min_width == 130
+
+        sepia_file = tmp_path / "sepia.toml"
+        sepia_file.write_text('[ui]\nimage_recolor = " SEPIA "\n', encoding="utf-8")
+        assert AppConfig.load(sepia_file).ui.image_recolor == "sepia"
 
         clamped_file = tmp_path / "clamped.toml"
         clamped_file.write_text(
             '[ui]\ndefault_layout = "UNKNOWN"\ntext_width = 30\n'
-            'image_fit = "invalid"\nspread_cover_page = "nope"\nspread_min_width = 40\n',
+            'image_fit = "invalid"\nimage_recolor = "neon"\n'
+            'spread_cover_page = "nope"\nspread_min_width = 40\n',
             encoding="utf-8",
         )
         clamped = AppConfig.load(clamped_file)
         assert clamped.ui.default_layout == "single"
         assert clamped.ui.text_width == "50"
         assert clamped.ui.image_fit == "fit-page"
+        assert clamped.ui.image_recolor == "none"
         assert clamped.ui.spread_cover_page is True
         assert clamped.ui.spread_min_width == 60
 
@@ -572,6 +581,7 @@ class TestConfigEnvAndSave:
         assert parsed.embedding.model == "text-embedding-3-small"
         assert parsed.embedding.dimension == 512
         assert parsed.ui.theme == "textual-dark"
+        assert parsed.ui.image_recolor == "none"
 
         license_path = repo_root / "LICENSE"
         assert license_path.is_file()
