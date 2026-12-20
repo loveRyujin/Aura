@@ -40,6 +40,11 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("file", nargs="?", help="Document file to open")
     parser.add_argument("--config", "-c", help="Path to config file (aura.toml)")
     parser.add_argument(
+        "--lang",
+        default=None,
+        help="UI language: en or zh",
+    )
+    parser.add_argument(
         "--page",
         "-p",
         type=int,
@@ -74,6 +79,19 @@ def main(argv: Sequence[str] | None = None) -> None:
     )
     args = parser.parse_args(argv)
 
+    parsed_lang: str | None = None
+    if args.lang is not None:
+        from aura.i18n import parse_language, set_language, t
+
+        parsed_lang = parse_language(args.lang)
+        if parsed_lang is None:
+            print(
+                t("cli.error.invalid_lang", lang=args.lang),
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        set_language(parsed_lang)
+
     if args.paths:
         print(f"config_dir={get_config_dir()}")
         print(f"config_file={get_config_file()}")
@@ -91,9 +109,18 @@ def main(argv: Sequence[str] | None = None) -> None:
     config_path = Path(args.config).expanduser() if args.config else None
 
     if args.doctor:
+        from aura.config import AppConfig
         from aura.doctor import run_doctor
 
-        if config_path is not None:
+        if parsed_lang is not None:
+            doc_cfg = AppConfig.load(config_path)
+            if config_path is None and (
+                not AppConfig.has_config_file() or doc_cfg.load_error is not None
+            ):
+                doc_cfg.apply_env_provider_fallback()
+            doc_cfg.ui.language = parsed_lang
+            run_doctor(config=doc_cfg, config_path=config_path)
+        elif config_path is not None:
             run_doctor(config_path=config_path)
         else:
             run_doctor()
@@ -131,7 +158,20 @@ def main(argv: Sequence[str] | None = None) -> None:
     from aura.app import AuraApp
     from aura.config import AppConfig
 
-    config = AppConfig.load(config_path) if config_path else None
+    if config_path is not None:
+        config: AppConfig | None = AppConfig.load(config_path)
+    elif parsed_lang is not None:
+        config = AppConfig.load()
+        if not AppConfig.has_config_file() or config.load_error is not None:
+            config.apply_env_provider_fallback()
+    else:
+        config = None
+
+    if parsed_lang is not None and config is not None:
+        from aura.i18n import set_language
+
+        config.ui.language = parsed_lang
+        set_language(parsed_lang)
 
     app_kwargs: dict[str, Any] = {
         "file_path": file_path,

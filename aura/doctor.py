@@ -13,6 +13,7 @@ from typing import Any, TextIO
 
 from aura import __version__
 from aura.config import ENV_API_KEY_MAP, AppConfig
+from aura.i18n import get_language, language_label, normalize_language
 from aura.paths import (
     get_cache_dir,
     get_config_dir,
@@ -193,10 +194,15 @@ def collect_doctor_report(
     """Gather all diagnostic checks without performing any network calls."""
     if config is not None:
         cfg = deepcopy(config)
+        active_lang = normalize_language(cfg.ui.language, default="en")
     else:
         cfg = AppConfig.load(config_path)
         if config_path is None and (not AppConfig.has_config_file() or cfg.load_error is not None):
             cfg.apply_env_provider_fallback()
+        if cfg.source_path is not None:
+            active_lang = normalize_language(cfg.ui.language, default="en")
+        else:
+            active_lang = get_language() if get_language() != "en" else normalize_language(cfg.ui.language, default="en")
 
     resolved_cfg_file = cfg.source_path or AppConfig.find_config_file(config_path) or get_config_file()
     state_db = get_state_db_path()
@@ -212,6 +218,12 @@ def collect_doctor_report(
         "python_version": platform.python_version(),
         "python_executable": sys.executable,
         "os_platform": f"{platform.system()} {platform.release()} ({platform.machine()})",
+        "ui_language": active_lang,
+        "ui": {
+            "language": active_lang,
+            "language_label": language_label(active_lang),
+            "theme": cfg.ui.theme,
+        },
         "paths": {
             "config_dir": str(get_config_dir()),
             "config_file": str(resolved_cfg_file),
@@ -265,6 +277,13 @@ def format_doctor_report(report: dict[str, Any]) -> str:
         else "NOT CONFIGURED (hybrid RAG will fall back to SQLite FTS5 keyword search)"
     )
 
+    ui_info = report.get("ui", {})
+    ui_lang = normalize_language(
+        ui_info.get("language") or report.get("ui_language") or get_language(),
+        default="en",
+    )
+    ui_lang_label = ui_info.get("language_label") or language_label(ui_lang)
+
     lines = [
         f"Aura Doctor (v{report['aura_version']})",
         "=" * 44,
@@ -272,6 +291,7 @@ def format_doctor_report(report: dict[str, Any]) -> str:
         "[System]",
         f"  Python:         {report['python_version']} ({report['python_executable']})",
         f"  OS / Platform:  {report['os_platform']}",
+        f"  UI language:    {ui_lang} ({ui_lang_label})",
         "",
         "[XDG & Storage Paths]",
         f"  config_dir:     {paths['config_dir']}",

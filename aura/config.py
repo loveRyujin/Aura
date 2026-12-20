@@ -9,6 +9,7 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from aura.i18n import normalize_language
 from aura.paths import atomic_write_text, get_config_file, get_legacy_config_dir, normalize_path
 
 _BARE_TOML_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
@@ -183,6 +184,13 @@ class UIConfig:
     image_recolor: str = "none"
     spread_cover_page: bool = True
     spread_min_width: int = 110
+    language: str = "en"
+
+    def __post_init__(self) -> None:
+        self.language = normalize_language(
+            self.language if isinstance(self.language, str) else None,
+            default="en",
+        )
 
 
 @dataclass
@@ -370,6 +378,7 @@ class AppConfig:
             "",
             "[ui]",
             f"theme = {json.dumps(self.ui.theme)}",
+            f"language = {json.dumps(normalize_language(self.ui.language, default='en'))}",
             f"default_layout = {json.dumps(self.ui.default_layout)}",
             f"text_width = {json.dumps(self.ui.text_width)}",
             f"image_fit = {json.dumps(self.ui.image_fit)}",
@@ -488,6 +497,12 @@ class AppConfig:
         if not theme:
             theme = UIConfig.theme
 
+        raw_lang = ui_data.get("language", UIConfig.language)
+        language = normalize_language(
+            raw_lang if isinstance(raw_lang, str) else None,
+            default="en",
+        )
+
         raw_colors = ui_data.get("colors", {})
         colors: dict[str, str] = {}
         if isinstance(raw_colors, dict):
@@ -550,6 +565,7 @@ class AppConfig:
             image_recolor=image_recolor,
             spread_cover_page=spread_cover_page,
             spread_min_width=spread_min_width,
+            language=language,
         )
 
         return cls(
