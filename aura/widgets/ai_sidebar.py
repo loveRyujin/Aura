@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import re
 from collections.abc import Sequence
 from contextlib import suppress
@@ -27,6 +28,7 @@ from aura.ai_service import (
     parse_citation_href,
     parse_slash_command,
 )
+from aura.i18n import has_translation, is_zh, t, t_pair
 from aura.markup import escape_markup as _escape_markup
 from aura.rag import RetrievedChunk
 from aura.session import (
@@ -41,6 +43,162 @@ MAX_WIDTH_RATIO = 0.7
 _MIN_VIEWER_WIDTH = 20
 _STREAM_CHUNK_FREEZE_CHARS = 1600
 _STREAM_SINGLE_LINE_MAX_CHARS = 8192
+
+_AUTO_CHAT_TITLE_RE = re.compile(r"^Chat (\d+)$")
+_TRAILING_CANCELLED_RE = re.compile(r"\n\n\*\[(?:Cancelled|已取消)\]\*\Z")
+_RAG_READY_CHUNKS_RE = re.compile(
+    r"^(?:Index ready \((\d+) chunks\)|索引已就绪（(\d+)\s*个片段）)$"
+)
+_RAG_FAILED_RE = re.compile(
+    r"^(?:Index failed \(current-page mode\)|索引构建失败（当前页模式）):\s*(.*)$",
+    re.DOTALL,
+)
+_RAG_INDEXING_PROG_RE = re.compile(
+    r"^(?:Indexing (\d+)/(\d+) \(Page/Chapter Q&A ready\)\.\.\."
+    r"|索引构建中 (\d+)/(\d+)（当前页/章节问答可用）\.\.\.)$"
+)
+_RAG_BUILDING_PROG_RE = re.compile(r"^(?:Building index|正在构建索引):\s*(\d+)/(\d+)$")
+_RAG_READY_SUFFIX_RE = re.compile(
+    r"^(.*?)(?: \(Page/Chapter Q&A ready\)\.\.\.|（当前页/章节问答可用）\.\.\.)$"
+)
+
+_SLASH_DESC_KEYS: dict[str, str] = {
+    "summary": "ai.slash.summary.desc",
+    "keypoints": "ai.slash.keypoints.desc",
+    "translate": "ai.slash.translate.desc",
+    "explain": "ai.slash.explain.desc",
+    "quiz": "ai.slash.quiz.desc",
+    "vision": "ai.slash.vision.desc",
+    "model": "ai.slash.model.desc",
+    "theme": "ai.slash.theme.desc",
+    "lang": "ai.slash.lang.desc",
+}
+
+
+def _sidebar_slash_names() -> tuple[str, ...]:
+    names = list(SLASH_COMMANDS.keys())
+    if "lang" not in names:
+        names.append("lang")
+    return tuple(names)
+
+
+def _slash_command_hint_line(name: str) -> str:
+    display_cmd = "/lang [zh|en]" if name == "lang" else f"/{name}"
+    desc_key = _SLASH_DESC_KEYS.get(name)
+    if desc_key is not None:
+        desc = t(desc_key)
+    elif name in SLASH_COMMANDS:
+        desc = SLASH_COMMANDS[name].description
+    else:
+        desc = ""
+    return _escape_markup(f"  {display_cmd} — {desc}")
+
+
+def _parse_lang_slash_command(raw_input: str) -> str | None:
+    """If *raw_input* is ``/lang`` (with optional argument), return stripped arg; else None."""
+    stripped = raw_input.strip()
+    if not stripped.startswith("/"):
+        return None
+    parts = stripped.split(maxsplit=1)
+    if parts[0][1:].lower() != "lang":
+        return None
+    return parts[1].strip() if len(parts) > 1 else ""
+
+
+def _localized_session_title(title: str, book_path: str = "") -> str:
+    raw = display_session_title(title, book_path)
+    if not is_zh():
+        return raw
+    if raw == "New Chat":
+        return t("ai.new_chat")
+    if raw == "AI Chat":
+        return t("ai.ai_chat")
+    m = _AUTO_CHAT_TITLE_RE.fullmatch(raw)
+    if m:
+        return f"对话 {m.group(1)}"
+    return raw
+
+
+def _localize_cancelled_markdown(markdown: str) -> str:
+    if _TRAILING_CANCELLED_RE.search(markdown):
+        return _TRAILING_CANCELLED_RE.sub(f"\n\n*{t('ai.cancelled_badge')}*", markdown)
+    return markdown
+
+
+def _localize_rag_base(base: str) -> str:
+    cleaned = base.strip()
+    if cleaned in ("Building retrieval index", "正在构建检索索引"):
+        return t("ai.rag.building").removesuffix("...")
+    if cleaned in ("Document changed, rebuilding index", "文档已变更，正在重建索引"):
+        return t("ai.rag.stale").removesuffix("...")
+    if cleaned in ("Building index", "正在构建索引"):
+        return t_pair("Building index", "正在构建索引")
+    return base
+
+
+def _localize_rag_full(text: str) -> str:
+    cleaned = text.strip()
+    if cleaned in ("Building retrieval index...", "正在构建检索索引..."):
+        return t("ai.rag.building")
+    if cleaned in ("Document changed, rebuilding index...", "文档已变更，正在重建索引..."):
+        return t("ai.rag.stale")
+    if cleaned in ("Building index...", "正在构建索引..."):
+        return t_pair("Building index...", "正在构建索引...")
+    return text
+
+
+def _localize_rag_status(raw_text: str, *, is_indexing: bool) -> str:
+    stripped = raw_text.strip()
+    if not stripped:
+        return raw_text
+
+    m_chunks = _RAG_READY_CHUNKS_RE.fullmatch(stripped)
+    if m_chunks:
+        count = m_chunks.group(1) or m_chunks.group(2)
+        return t("ai.rag.ready_chunks", count=count)
+
+    if stripped in ("Index ready", "索引已就绪"):
+        return t("ai.rag.ready")
+
+    if stripped in (
+        "No extractable text (current-page mode)",
+        "无可提取文本（当前页模式）",
+    ):
+        return t("ai.rag.no_text")
+
+    m_failed = _RAG_FAILED_RE.fullmatch(stripped)
+    if m_failed:
+        return t("ai.rag.failed", error=m_failed.group(1))
+
+    m_idx_prog = _RAG_INDEXING_PROG_RE.fullmatch(stripped)
+    if m_idx_prog:
+        done = m_idx_prog.group(1) or m_idx_prog.group(3)
+        total = m_idx_prog.group(2) or m_idx_prog.group(4)
+        return t("ai.rag.indexing_progress", done=done, total=total)
+
+    if stripped in (
+        "Indexing (Page/Chapter Q&A ready)...",
+        "索引构建中（当前页/章节问答可用）...",
+    ):
+        return t("ai.rag.indexing_ready")
+
+    m_build_prog = _RAG_BUILDING_PROG_RE.fullmatch(stripped)
+    if m_build_prog:
+        done, total = m_build_prog.group(1), m_build_prog.group(2)
+        if is_indexing:
+            return t("ai.rag.indexing_progress", done=done, total=total)
+        return t("ai.rag.building_progress", done=done, total=total)
+
+    m_suffixed = _RAG_READY_SUFFIX_RE.fullmatch(stripped)
+    if m_suffixed:
+        base = _localize_rag_base(m_suffixed.group(1))
+        return t("ai.rag.page_chapter_ready_suffix", base=base)
+
+    localized = _localize_rag_full(raw_text)
+    if is_indexing and "ready" not in stripped.lower() and "可用" not in stripped:
+        base = localized[:-3] if localized.endswith("...") else localized
+        return t("ai.rag.page_chapter_ready_suffix", base=base)
+    return localized
 
 
 def _deserialize_sources(raw_sources: Sequence[dict[str, Any]] | None) -> list[RetrievedChunk]:
@@ -105,11 +263,15 @@ class CompressedSummaryBanner(Vertical):
 
     def _toggle_label(self) -> str:
         arrow = "▾" if self._expanded else "▸"
-        return f"\\[Earlier conversation summarized] {arrow}"
+        return f"{_escape_markup(t('ai.summary_banner'))} {arrow}"
 
     def compose(self) -> ComposeResult:
         yield Static(self._toggle_label(), id="summary-toggle")
         yield Static(_escape_markup(self._summary), id="summary-body")
+
+    def refresh_language(self) -> None:
+        with suppress(NoMatches):
+            self.query_one("#summary-toggle", Static).update(self._toggle_label())
 
     def on_click(self, event: Click) -> None:
         event.stop()
@@ -144,6 +306,23 @@ class ChatBubble(Static):
     }
     """
 
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._bubble_kind: str = ""
+        self._raw_text: str = ""
+        self._i18n_key: str | None = None
+
+    def refresh_language(self) -> None:
+        if self._bubble_kind == "user":
+            self.update(f"[bold cyan]{t('ai.user_label')}[/]\n{_escape_markup(self._raw_text)}")
+        elif self._bubble_kind == "error":
+            err_msg = t(self._i18n_key) if self._i18n_key else self._raw_text
+            self.update(f"[bold red]{t('ai.error_label')}[/]\n{_escape_markup(err_msg)}")
+        elif self._bubble_kind == "blocked_no_doc":
+            self.update(f"[dim]{_escape_markup(t('ai.blocked.no_doc'))}[/]")
+        elif self._bubble_kind == "blocked_indexing":
+            self.update(f"[dim]{_escape_markup(t('ai.blocked.indexing'))}[/]")
+
 
 class _StreamingBubble(Vertical):
     """Incremental streaming AI bubble that freezes completed newline chunks."""
@@ -171,6 +350,7 @@ class _StreamingBubble(Vertical):
         self._tail_chunks: list[str] = []
         self._tail_len = 0
         self._has_frozen = False
+        self._is_cancelled = False
         self._tail = Static(self._render_tail("", cursor=True))
         self._blocks: list[Static] = [self._tail]
 
@@ -194,7 +374,7 @@ class _StreamingBubble(Vertical):
             parts.append("▍")
         if cancelled:
             parts.append("\n")
-            parts.append(("[Cancelled]", "dim italic"))
+            parts.append((t("ai.cancelled_badge"), "dim italic"))
         return Content.assemble(*parts)
 
     def append_text(self, delta: str) -> None:
@@ -235,12 +415,18 @@ class _StreamingBubble(Vertical):
             self.mount(new_tail)
 
     def mark_cancelled(self, pending_delta: str = "") -> None:
+        self._is_cancelled = True
         if pending_delta:
             self._tail_chunks.append(pending_delta)
         combined = "".join(self._tail_chunks)
         self._tail_chunks = [combined] if combined else []
         self._tail_len = len(combined)
         self._tail.update(self._render_tail(combined, cursor=False, cancelled=True))
+
+    def refresh_language(self) -> None:
+        if self._is_cancelled:
+            combined = "".join(self._tail_chunks)
+            self._tail.update(self._render_tail(combined, cursor=False, cancelled=True))
 
 
 class CitationSelected(Message):
@@ -273,11 +459,46 @@ class AiMarkdownBubble(Markdown):
     }
     """
 
+    def __init__(
+        self,
+        markdown: str | None = None,
+        *,
+        raw_content: str | None = None,
+        max_page: int | None = None,
+    ) -> None:
+        super().__init__(markdown)
+        self._raw_content = raw_content
+        self._max_page = max_page
+
+    def refresh_language(self) -> None:
+        if self._raw_content is None or not _TRAILING_CANCELLED_RE.search(self._raw_content):
+            return
+        localized = _localize_cancelled_markdown(self._raw_content)
+        target_md = linkify_citations(localized, max_page=self._max_page)
+        if target_md != getattr(self, "_markdown", None):
+            self.update(target_md)
+
     def on_markdown_link_clicked(self, event: Markdown.LinkClicked) -> None:
         page = parse_citation_href(event.href)
         if page is not None:
             event.stop()
             self.post_message(CitationSelected(page))
+
+
+class _CitedLabel(Static):
+    """Inline prefix label before citation chips ('Cited:' / '引用:')."""
+
+    DEFAULT_CSS = """
+    _CitedLabel {
+        width: auto;
+        height: 1;
+        margin-right: 1;
+        color: $text-muted;
+    }
+    """
+
+    def render(self) -> str:
+        return t("ai.cited_label")
 
 
 class CitationChip(Static):
@@ -339,7 +560,7 @@ class _SourcesToggle(Static):
 
     def render(self) -> str:
         arrow = "▾" if self._expanded else "▸"
-        return f"Sources ({self._count}) {arrow}"
+        return t("ai.sources_toggle", count=self._count, arrow=arrow)
 
     def on_click(self) -> None:
         self.post_message(self.Toggled())
@@ -412,7 +633,7 @@ class PinChip(Static):
         self.refresh()
 
     def render(self) -> str:
-        return "★ Pinned" if self._pinned else "☆ Pin"
+        return t("ai.pinned_chip") if self._pinned else t("ai.pin_chip")
 
     def on_click(self) -> None:
         self.post_message(PinToggled(self._message_index))
@@ -473,6 +694,8 @@ class CitationBar(Widget):
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="citation-row"):
+            if self._cited_pages:
+                yield _CitedLabel()
             for page in self._cited_pages[:8]:
                 yield CitationChip(page)
             if self._sources:
@@ -483,6 +706,14 @@ class CitationBar(Widget):
             with Vertical(id="source-list"):
                 for chunk in self._sources:
                     yield SourcePreviewItem(chunk)
+
+    def refresh_language(self) -> None:
+        for cited_lbl in self.query(_CitedLabel):
+            cited_lbl.refresh()
+        for toggle in self.query(_SourcesToggle):
+            toggle.refresh()
+        for pin in self.query(PinChip):
+            pin.refresh()
 
     def on__sources_toggle_toggled(self, event: _SourcesToggle.Toggled) -> None:
         event.stop()
@@ -580,16 +811,17 @@ class ChatInput(TextArea):
         has_space_after_cmd = len(lstripped) > len(cmd_token)
 
         # Do not intercept Tab when user has already moved past a completed `/cmd ` into arguments.
+        slash_names = _sidebar_slash_names()
         cursor_row, cursor_col = self.cursor_location
         if cursor_row != 0:
             return False
         if has_space_after_cmd and (
-            rest or (partial in SLASH_COMMANDS and cursor_col > lead_len + len(cmd_token))
+            rest or (partial.lower() in slash_names and cursor_col > lead_len + len(cmd_token))
         ):
-            if partial in SLASH_COMMANDS or cursor_col > lead_len + len(cmd_token):
+            if partial.lower() in slash_names or cursor_col > lead_len + len(cmd_token):
                 return False
 
-        matches = [name for name in SLASH_COMMANDS if name.startswith(partial.lower())]
+        matches = [name for name in slash_names if name.startswith(partial.lower())]
         if not matches:
             return False
 
@@ -689,15 +921,20 @@ class QuickPrompt(Static):
             super().__init__()
             self.text = text
 
-    def __init__(self, prompt_text: str) -> None:
+    def __init__(self, prompt_text: str, *, i18n_key: str | None = None) -> None:
         super().__init__()
         self._prompt = prompt_text
+        self._i18n_key = i18n_key
+
+    @property
+    def prompt_text(self) -> str:
+        return t(self._i18n_key) if self._i18n_key else self._prompt
 
     def render(self) -> str:
-        return f"  › {self._prompt}"
+        return f"  › {self.prompt_text}"
 
     def on_click(self) -> None:
-        self.post_message(self.Clicked(self._prompt))
+        self.post_message(self.Clicked(self.prompt_text))
 
 
 # ── Session list item ────────────────────────────────────────────
@@ -756,6 +993,8 @@ class SessionItem(Static):
     def __init__(self, session: ChatSession | SessionSummary, is_active: bool = False) -> None:
         super().__init__()
         self._session_id = session.id
+        self._raw_title = session.title
+        self._book_path = session.book_path
         self._title = display_session_title(session.title, session.book_path)
         self._message_count = (
             session.message_count if isinstance(session, SessionSummary) else len(session.messages)
@@ -772,8 +1011,10 @@ class SessionItem(Static):
 
     def render(self) -> str:
         marker = "▸ " if self._is_active else "  "
-        title = _escape_markup(self._title[:30])
-        return f"{marker}{title} ({self._message_count} msgs)"
+        localized_title = _localized_session_title(self._raw_title, self._book_path)
+        title = _escape_markup(localized_title[:30])
+        msgs = t("ai.session_msgs", count=self._message_count)
+        return f"{marker}{title} ({msgs})"
 
     def _sibling_items(self) -> list[SessionItem]:
         if isinstance(self.parent, Widget):
@@ -876,6 +1117,13 @@ _QUICK_PROMPTS = [
     "What are the main takeaways?",
     "Translate to Chinese",
 ]
+
+_QUICK_PROMPT_KEYS: tuple[str, ...] = (
+    "ai.quick_prompt.summarize",
+    "ai.quick_prompt.concepts",
+    "ai.quick_prompt.takeaways",
+    "ai.quick_prompt.translate",
+)
 
 
 class AISidebar(Widget):
@@ -1057,6 +1305,13 @@ class AISidebar(Widget):
             super().__init__()
             self.theme_name = theme_name
 
+    class LanguageSwitchRequested(Message):
+        """Ask the app to switch or list UI languages."""
+
+        def __init__(self, language_arg: str) -> None:
+            super().__init__()
+            self.language_arg = language_arg
+
     class MessagePinToggled(Message):
         """Ask the app to toggle pin status on an assistant message."""
 
@@ -1096,6 +1351,11 @@ class AISidebar(Widget):
         self._ctx_section = ""
         self._ctx_compressed = False
         self._ctx_usage: TokenUsage | None = None
+        self._session_bar_explicit = False
+        self._rag_raw_text: str | None = None
+        self._rag_ready = False
+        self._rag_allow_questions: bool | None = None
+        self._status_cancelled_only = False
 
     @property
     def context_scope(self) -> ContextScope:
@@ -1129,35 +1389,68 @@ class AISidebar(Widget):
             for chip in list(self.query(CitationChip)):
                 if chip._page < 0 or chip._page >= new_max:
                     chip.remove()
+            for bar in list(self.query(CitationBar)):
+                if not list(bar.query(CitationChip)):
+                    for cited_lbl in list(bar.query(_CitedLabel)):
+                        cited_lbl.remove()
             if old_max > 0 and new_max > old_max and self._active_session is not None:
                 self.rebuild_chat(self._active_session)
+
+    def _format_scope_button(self) -> str:
+        return t("ai.scope_btn", scope=self._context_scope.label)
+
+    def _format_model_button(self) -> str:
+        short = self._model_name or "AI"
+        if len(short) > 16:
+            short = short[:14] + ".."
+        return t("ai.model_btn", model=_escape_markup(short))
+
+    def _sync_binding_descriptions(self) -> None:
+        key_map = self._bindings.key_to_bindings
+        for key, bindings in list(key_map.items()):
+            key_map[key] = [
+                dataclasses.replace(b, description=t(f"binding.{b.id}"))
+                if b.id and has_translation(f"binding.{b.id}")
+                else b
+                for b in bindings
+            ]
+        if self.is_mounted:
+            self.refresh_bindings()
+
+    def on_mount(self) -> None:
+        self.border_title = t("ai.header_title")
+        self._sync_binding_descriptions()
 
     def compose(self) -> ComposeResult:
         yield SidebarDragHandle()
         with Widget(id="sidebar-body"):
             with Horizontal(id="session-header"):
-                yield _SessionBarLabel("Chat 1 ▾", id="session-bar")
+                yield _SessionBarLabel(t("ai.default_session_bar"), id="session-bar")
                 with Horizontal(id="session-actions"):
-                    yield _ToolbarButton("+New", id="session-new-btn", classes="session-action")
                     yield _ToolbarButton(
-                        "Rename", id="session-rename-btn", classes="session-action"
+                        t("ai.btn_new"), id="session-new-btn", classes="session-action"
                     )
-                    yield _ToolbarButton("Del", id="session-del-btn", classes="session-action")
+                    yield _ToolbarButton(
+                        t("ai.btn_rename"), id="session-rename-btn", classes="session-action"
+                    )
+                    yield _ToolbarButton(
+                        t("ai.btn_delete"), id="session-del-btn", classes="session-action"
+                    )
             with Horizontal(id="ai-toolbar"):
-                yield _ToolbarButton("Scope: Book [^S]", id="scope-btn")
-                yield _ToolbarButton("Model: AI [^T]", id="model-btn")
+                yield _ToolbarButton(self._format_scope_button(), id="scope-btn")
+                yield _ToolbarButton(self._format_model_button(), id="model-btn")
             with VerticalScroll(id="session-list"):
                 pass
             with VerticalScroll(id="chat-scroll"):
-                yield Label("Ask a question or try a quick prompt:", id="chat-empty")
-                for prompt_text in _QUICK_PROMPTS:
-                    yield QuickPrompt(prompt_text)
+                yield Label(t("ai.empty_prompt"), id="chat-empty")
+                for key in _QUICK_PROMPT_KEYS:
+                    yield QuickPrompt(t(key), i18n_key=key)
             yield Label("", id="slash-hint")
             yield Label("", id="rag-status")
             yield Label("", id="status-line")
             yield ChatInput(
                 id="ai-input",
-                placeholder="Ask about the book... (/ commands, Shift+Enter newline)",
+                placeholder=t("ai.input.placeholder_initial"),
             )
 
     BINDINGS = [
@@ -1234,23 +1527,30 @@ class AISidebar(Widget):
 
     # ── Input handling ───────────────────────────────────────────
 
+    def _refresh_slash_hint(self, raw_text: str | None = None) -> None:
+        with suppress(NoMatches):
+            hint_label = self.query_one("#slash-hint", Label)
+            if raw_text is None:
+                raw_text = self.query_one("#ai-input", ChatInput).text
+            text = raw_text.strip()
+            if text.startswith("/") and "\n" not in text and not self._streaming:
+                typed_cmd = text.split()[0][1:].lower() if text else ""
+                lines = [
+                    _slash_command_hint_line(name)
+                    for name in _sidebar_slash_names()
+                    if not typed_cmd or name.startswith(typed_cmd)
+                ]
+                if lines:
+                    hint_label.update("\n".join(lines))
+                    hint_label.display = True
+                    return
+            hint_label.display = False
+
     def on_text_area_changed(self, event: TextArea.Changed) -> None:
         """Show slash-command hints when input starts with /."""
         if event.text_area.id != "ai-input":
             return
-        hint_label = self.query_one("#slash-hint", Label)
-        text = event.text_area.text.strip()
-        if text.startswith("/") and "\n" not in text and not self._streaming:
-            typed_cmd = text.split()[0][1:] if text else ""
-            lines: list[str] = []
-            for name, cmd in SLASH_COMMANDS.items():
-                if not typed_cmd or name.startswith(typed_cmd):
-                    lines.append(f"  /{name} — {cmd.description}")
-            if lines:
-                hint_label.update("\n".join(lines))
-                hint_label.display = True
-                return
-        hint_label.display = False
+        self._refresh_slash_hint(event.text_area.text)
 
     def _handle_input_submit(self) -> None:
         """Handle Enter key to submit the input."""
@@ -1258,10 +1558,20 @@ class AISidebar(Widget):
         text = input_widget.value.strip()
         if not text or self._streaming:
             return
+        lang_arg = _parse_lang_slash_command(text)
+        if lang_arg is not None:
+            input_widget.record_history(text)
+            input_widget.value = ""
+            self.query_one("#slash-hint", Label).display = False
+            self.post_message(self.LanguageSwitchRequested(lang_arg))
+            return
         parsed = parse_slash_command(text)
         if parsed and parsed.validation_error:
             self.query_one("#slash-hint", Label).display = False
-            self.show_error(parsed.validation_error)
+            self.show_error(
+                parsed.validation_error,
+                i18n_key="ai.slash.explain.usage" if parsed.name == "explain" else None,
+            )
             return
         if not (parsed and parsed.is_local) and not self._ready_for_questions:
             self.show_index_blocked_hint()
@@ -1331,16 +1641,30 @@ class AISidebar(Widget):
 
     # ── Session picker ───────────────────────────────────────────
 
+    def _render_session_bar(self) -> None:
+        with suppress(NoMatches):
+            bar = self.query_one("#session-bar", Label)
+            if not self._session_bar_explicit:
+                bar.update(t("ai.default_session_bar"))
+                return
+            session = self._active_session
+            raw_title = (
+                _localized_session_title(session.title, session.book_path)
+                if session
+                else t("ai.no_session")
+            )
+            title = _escape_markup(raw_title[:80])
+            bar.update(f"{title} ▾")
+
     def update_session_bar(self, session: ChatSession | None) -> None:
+        self._session_bar_explicit = True
         if session is None:
             self._active_session = None
         elif self._active_session is None or self._active_session.id != session.id:
             self._active_session = session
-        raw_title = (
-            display_session_title(session.title, session.book_path) if session else "No session"
-        )
-        title = _escape_markup(raw_title[:80])
-        self.query_one("#session-bar", Label).update(f"{title} ▾")
+        else:
+            self._active_session.title = session.title
+        self._render_session_bar()
 
     def refresh_session_list(
         self,
@@ -1404,7 +1728,13 @@ class AISidebar(Widget):
 
     @staticmethod
     def _make_user_bubble(text: str) -> ChatBubble:
-        return ChatBubble(f"[bold cyan]You[/]\n{_escape_markup(text)}", classes="user-msg")
+        bubble = ChatBubble(
+            f"[bold cyan]{t('ai.user_label')}[/]\n{_escape_markup(text)}",
+            classes="user-msg",
+        )
+        bubble._bubble_kind = "user"
+        bubble._raw_text = text
+        return bubble
 
     def _cancel_stream_flush_timer(self) -> None:
         if self._stream_flush_timer is not None:
@@ -1486,6 +1816,7 @@ class AISidebar(Widget):
 
     def begin_ai_response(self, model_name: str = "AI") -> None:
         self._cancel_stream_flush_timer()
+        self._status_cancelled_only = False
         self._streaming = True
         self._model_name = model_name
         self._set_empty_state(False)
@@ -1504,7 +1835,7 @@ class AISidebar(Widget):
         self._current_bubble = bubble
         self._stream_scroll = scroll
         scroll.scroll_end(animate=False)
-        self.query_one("#status-line", Label).update("Thinking... [dim]Esc to cancel[/]")
+        self.query_one("#status-line", Label).update(t("ai.thinking_status"))
 
     def append_ai_token(self, token: str) -> None:
         self._ai_tokens.append(token)
@@ -1530,13 +1861,14 @@ class AISidebar(Widget):
         message_index: int | None = None,
         pinned: bool = False,
     ) -> None:
+        self._status_cancelled_only = False
         self._pending_user_bubble = None
         text = self._finish_streaming(remove_bubble=True)
         scroll = self.query_one("#chat-scroll", VerticalScroll)
         eff_max = self._effective_max_page()
         cited_pages = extract_cited_pages(text, max_page=eff_max)
         linked_text = linkify_citations(text, max_page=eff_max)
-        md_bubble = AiMarkdownBubble(linked_text)
+        md_bubble = AiMarkdownBubble(linked_text, raw_content=text, max_page=eff_max)
         scroll.mount(md_bubble)
 
         source_list = list(sources) if sources else []
@@ -1614,10 +1946,14 @@ class AISidebar(Widget):
             if not self._has_context_info and not (
                 self._ctx_usage and self._ctx_usage.total_tokens > 0
             ):
+                self._status_cancelled_only = True
                 with suppress(NoMatches):
-                    self.query_one("#status-line", Label).update("[dim]Cancelled[/]")
+                    self.query_one("#status-line", Label).update(
+                        f"[dim]{t('ai.cancelled_status')}[/]"
+                    )
             return
 
+        self._status_cancelled_only = False
         self._pending_user_bubble = None
         bubble = self._current_bubble
         self._finish_streaming(remove_bubble=False)
@@ -1625,18 +1961,27 @@ class AISidebar(Widget):
             bubble.mark_cancelled(pending)
         self._render_status_line()
 
-    def show_error(self, error: str) -> None:
+    def show_error(self, error: str, *, i18n_key: str | None = None) -> None:
+        self._status_cancelled_only = False
         self._pending_user_bubble = None
         self._finish_streaming(remove_bubble=True)
         self._set_empty_state(False)
         scroll = self.query_one("#chat-scroll", VerticalScroll)
-        bubble = ChatBubble(f"[bold red]Error[/]\n{_escape_markup(error)}", classes="error-msg")
+        err_msg = t(i18n_key) if i18n_key else error
+        bubble = ChatBubble(
+            f"[bold red]{t('ai.error_label')}[/]\n{_escape_markup(err_msg)}",
+            classes="error-msg",
+        )
+        bubble._bubble_kind = "error"
+        bubble._raw_text = error
+        bubble._i18n_key = i18n_key
         scroll.mount(bubble)
         scroll.scroll_end(animate=False)
         self._render_status_line()
 
     def reset_streaming_state(self) -> None:
         """Stop timers and clear any active streaming state cleanly."""
+        self._status_cancelled_only = False
         self._pending_user_bubble = None
         self._finish_streaming(remove_bubble=True)
         self._render_status_line()
@@ -1662,7 +2007,12 @@ class AISidebar(Widget):
             elif msg.role == "assistant":
                 cited = extract_cited_pages(msg.content, max_page=eff_max)
                 rebuilt_sources = _deserialize_sources(msg.sources)
-                md_bubble = AiMarkdownBubble(linkify_citations(msg.content, max_page=eff_max))
+                localized_md = _localize_cancelled_markdown(msg.content)
+                md_bubble = AiMarkdownBubble(
+                    linkify_citations(localized_md, max_page=eff_max),
+                    raw_content=msg.content,
+                    max_page=eff_max,
+                )
                 scroll.mount(md_bubble)
                 scroll.mount(
                     CitationBar(
@@ -1722,7 +2072,7 @@ class AISidebar(Widget):
     def set_context_scope(self, scope: ContextScope) -> None:
         self._context_scope = scope
         with suppress(NoMatches):
-            self.query_one("#scope-btn", _ToolbarButton).update(f"Scope: {scope.label} [^S]")
+            self.query_one("#scope-btn", _ToolbarButton).update(self._format_scope_button())
         self._render_status_line()
         self.post_message(self.ContextScopeChanged(scope))
 
@@ -1731,13 +2081,8 @@ class AISidebar(Widget):
 
     def update_model_label(self, model_name: str) -> None:
         self._model_name = model_name or "AI"
-        short = self._model_name
-        if len(short) > 16:
-            short = short[:14] + ".."
         with suppress(NoMatches):
-            self.query_one("#model-btn", _ToolbarButton).update(
-                f"Model: {_escape_markup(short)} [^T]"
-            )
+            self.query_one("#model-btn", _ToolbarButton).update(self._format_model_button())
 
     def action_switch_model(self) -> None:
         if self._streaming:
@@ -1775,7 +2120,14 @@ class AISidebar(Widget):
             self._is_indexing = False
             self._ready_for_questions = False
             self._max_page = 0
+            self._rag_raw_text = None
+            self._rag_ready = False
+            self._rag_allow_questions = None
             self._sync_input_disabled()
+            with suppress(NoMatches):
+                input_widget = self.query_one("#ai-input", ChatInput)
+                input_widget.placeholder = t("ai.input.placeholder_initial")
+                input_widget.refresh()
         else:
             # Reset stale page bound from any previously loaded document until set_max_page runs.
             self._max_page = 0
@@ -1783,10 +2135,41 @@ class AISidebar(Widget):
     def set_indexing_progress(self, done: int, total: int) -> None:
         """Update non-blocking RAG indexing progress while keeping ``#ai-input`` enabled."""
         if total > 0:
-            msg = f"Indexing {done}/{total} (Page/Chapter Q&A ready)..."
+            msg = t("ai.rag.indexing_progress", done=done, total=total)
         else:
-            msg = "Indexing (Page/Chapter Q&A ready)..."
+            msg = t("ai.rag.indexing_ready")
         self.update_rag_status(msg, ready=False)
+
+    def _apply_rag_status_display(self) -> None:
+        if self._rag_raw_text is None:
+            return
+        text = self._rag_raw_text
+        ready = self._rag_ready
+        allow_questions = self._rag_allow_questions
+
+        is_indexing = not ready and allow_questions is None
+        self._is_indexing = is_indexing
+        can_ask = True if allow_questions is None else allow_questions
+        self._has_document = True
+        self._ready_for_questions = can_ask
+
+        display_text = _localize_rag_status(text, is_indexing=is_indexing)
+
+        label = self.query_one("#rag-status", Label)
+        label.update(_escape_markup(display_text))
+        input_widget = self.query_one("#ai-input", ChatInput)
+        input_widget.disabled = self._streaming or not can_ask
+        if not can_ask:
+            input_widget.placeholder = t("ai.input.placeholder_wait")
+        elif ready:
+            input_widget.placeholder = t("ai.input.placeholder_book")
+        else:
+            input_widget.placeholder = t("ai.input.placeholder_page")
+        input_widget.refresh()
+        if ready:
+            label.add_class("ready")
+        else:
+            label.remove_class("ready")
 
     def update_rag_status(
         self,
@@ -1794,46 +2177,20 @@ class AISidebar(Widget):
         ready: bool = False,
         allow_questions: bool | None = None,
     ) -> None:
-        is_indexing = not ready and allow_questions is None
-        self._is_indexing = is_indexing
-        can_ask = True if allow_questions is None else allow_questions
-        self._has_document = True
-        self._ready_for_questions = can_ask
-
-        display_text = text
-        if is_indexing:
-            m = re.fullmatch(r"Building index:\s*(\d+)/(\d+)", text.strip())
-            if m:
-                display_text = f"Indexing {m.group(1)}/{m.group(2)} (Page/Chapter Q&A ready)..."
-            elif "ready" not in text.lower():
-                base = text[:-3] if text.endswith("...") else text
-                display_text = f"{base} (Page/Chapter Q&A ready)..."
-
-        label = self.query_one("#rag-status", Label)
-        label.update(_escape_markup(display_text))
-        input_widget = self.query_one("#ai-input", ChatInput)
-        input_widget.disabled = self._streaming or not can_ask
-        if not can_ask:
-            input_widget.placeholder = "Wait for indexing to finish before asking questions"
-        elif ready:
-            input_widget.placeholder = "Ask about the book... (/ for commands)"
-        else:
-            input_widget.placeholder = "Ask about the current page... (/ for commands)"
-        if ready:
-            label.add_class("ready")
-        else:
-            label.remove_class("ready")
+        self._rag_raw_text = text
+        self._rag_ready = ready
+        self._rag_allow_questions = allow_questions
+        self._apply_rag_status_display()
 
     def show_index_blocked_hint(self) -> None:
         scroll = self.query_one("#chat-scroll", VerticalScroll)
         hint = ChatBubble(classes="ai-msg")
         if not self._has_document:
-            hint.update("[dim]No document loaded. Press 'o' to open a document first.[/]")
+            hint._bubble_kind = "blocked_no_doc"
+            hint.update(f"[dim]{_escape_markup(t('ai.blocked.no_doc'))}[/]")
         else:
-            hint.update(
-                "[dim]The retrieval index for this book is still being built. "
-                "Please wait until indexing finishes before asking questions.[/]"
-            )
+            hint._bubble_kind = "blocked_indexing"
+            hint.update(f"[dim]{_escape_markup(t('ai.blocked.indexing'))}[/]")
         scroll.mount(hint)
         scroll.scroll_end(animate=False)
 
@@ -1848,6 +2205,7 @@ class AISidebar(Widget):
             if not self._has_context_info:
                 status_label.update(usage_str)
                 return
+            self._status_cancelled_only = False
             page_str = (
                 f"p.{self._ctx_page + 1}-{self._ctx_page_end + 1}"
                 if self._ctx_page_end is not None and self._ctx_page_end > self._ctx_page
@@ -1857,7 +2215,7 @@ class AISidebar(Widget):
             if self._ctx_section:
                 parts.append(_escape_markup(self._ctx_section[:16]))
             if self._ctx_compressed:
-                parts.append("compressed")
+                parts.append(t("ai.compressed_tag"))
             if usage_str:
                 parts.append(usage_str)
             status_label.update(" | ".join(parts))
@@ -1872,6 +2230,7 @@ class AISidebar(Widget):
         page_end: int | None = None,
     ) -> None:
         self._has_context_info = True
+        self._status_cancelled_only = False
         self._ctx_page = page
         self._ctx_page_end = page_end
         self._ctx_section = section
@@ -1879,3 +2238,61 @@ class AISidebar(Widget):
         if token_usage is not None:
             self._ctx_usage = token_usage
         self._render_status_line()
+
+    # ── Live language refresh ────────────────────────────────────
+
+    def refresh_language(self) -> None:
+        """Update all mounted sidebar widgets in-place to match the active UI language."""
+        self.border_title = t("ai.header_title")
+        self._sync_binding_descriptions()
+        if not self.is_mounted:
+            return
+
+        self._render_session_bar()
+        with suppress(NoMatches):
+            self.query_one("#session-new-btn", _ToolbarButton).update(t("ai.btn_new"))
+            self.query_one("#session-rename-btn", _ToolbarButton).update(t("ai.btn_rename"))
+            self.query_one("#session-del-btn", _ToolbarButton).update(t("ai.btn_delete"))
+        with suppress(NoMatches):
+            self.query_one("#scope-btn", _ToolbarButton).update(self._format_scope_button())
+            self.query_one("#model-btn", _ToolbarButton).update(self._format_model_button())
+
+        for item in self.query(SessionItem):
+            item.refresh()
+
+        with suppress(NoMatches):
+            self.query_one("#chat-empty", Label).update(t("ai.empty_prompt"))
+        for qp in self.query(QuickPrompt):
+            qp.refresh()
+
+        for banner in self.query(CompressedSummaryBanner):
+            banner.refresh_language()
+        for bubble in self.query(ChatBubble):
+            bubble.refresh_language()
+        for stream_bubble in self.query(_StreamingBubble):
+            stream_bubble.refresh_language()
+        for md_bubble in self.query(AiMarkdownBubble):
+            md_bubble.refresh_language()
+        for bar in self.query(CitationBar):
+            bar.refresh_language()
+
+        self._refresh_slash_hint()
+
+        if self._rag_raw_text is not None:
+            self._apply_rag_status_display()
+        else:
+            with suppress(NoMatches):
+                input_widget = self.query_one("#ai-input", ChatInput)
+                input_widget.placeholder = t("ai.input.placeholder_initial")
+                input_widget.refresh()
+
+        if self._streaming:
+            with suppress(NoMatches):
+                self.query_one("#status-line", Label).update(t("ai.thinking_status"))
+        elif self._status_cancelled_only:
+            with suppress(NoMatches):
+                self.query_one("#status-line", Label).update(
+                    f"[dim]{t('ai.cancelled_status')}[/]"
+                )
+        else:
+            self._render_status_line()

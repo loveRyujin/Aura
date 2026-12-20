@@ -12,6 +12,7 @@ from enum import StrEnum
 from typing import Any
 
 from aura.config import AIConfig
+from aura.i18n import is_zh, t
 from aura.session import ChatMessage, ChatSession, serialize_message_sources
 
 _litellm_acompletion: Callable[..., Awaitable[Any]] | None = None
@@ -46,6 +47,12 @@ When referencing document excerpts, cite the page number inline using [p.N] (e.g
 {metadata}"""
 
 
+_ZH_REPLY_INSTRUCTION = (
+    "Respond in Simplified Chinese (简体中文) by default "
+    "unless the user explicitly requests another language."
+)
+
+
 class ContextScope(StrEnum):
     BOOK = "book"
     CHAPTER = "chapter"
@@ -53,7 +60,7 @@ class ContextScope(StrEnum):
 
     @property
     def label(self) -> str:
-        return _SCOPE_LABELS[self]
+        return t(_SCOPE_LABEL_KEYS[self])
 
     def next(self) -> ContextScope:
         idx = _SCOPE_ORDER.index(self)
@@ -65,6 +72,11 @@ _SCOPE_LABELS = {
     ContextScope.BOOK: "Book",
     ContextScope.CHAPTER: "Chapter",
     ContextScope.PAGE: "Page",
+}
+_SCOPE_LABEL_KEYS = {
+    ContextScope.BOOK: "ai.scope.book",
+    ContextScope.CHAPTER: "ai.scope.chapter",
+    ContextScope.PAGE: "ai.scope.page",
 }
 
 
@@ -363,13 +375,19 @@ def parse_slash_command(raw_input: str) -> ParsedSlashCommand | None:
     if not cmd:
         return None
     if cmd.requires_args and not args:
+        if cmd.name == "explain":
+            validation_err = t("ai.slash.explain.usage")
+        elif cmd.usage:
+            validation_err = cmd.usage
+        else:
+            validation_err = t("ai.slash.usage_generic", name=cmd.name)
         return ParsedSlashCommand(
             name=cmd.name,
             expanded_prompt="",
             needs_page_context=cmd.needs_page_context,
             needs_vision=cmd.needs_vision,
             is_local=cmd.is_local,
-            validation_error=cmd.usage or f"Usage: /{cmd.name} <args>",
+            validation_error=validation_err,
         )
     expanded = cmd.prompt_template.replace("{args}", args).strip()
     if args and cmd.accepts_extra_instructions:
@@ -402,6 +420,10 @@ _COMPRESS_PROMPT = (
 _RECENT_ROUNDS = 3
 _COMPRESS_THRESHOLD_ROUNDS = 5
 _CANCELLED_SUFFIX = "\n\n*[Cancelled]*"
+
+
+def _cancelled_suffix() -> str:
+    return f"\n\n*{t('ai.cancelled_badge')}*"
 
 
 def _pinned_message_indices(messages: Sequence[ChatMessage]) -> set[int]:
@@ -577,7 +599,7 @@ class AIService:
                 if partial_text and target_session is not None and self._session is target_session:
                     assistant_msg = ChatMessage(
                         role="assistant",
-                        content=f"{partial_text}{_CANCELLED_SUFFIX}",
+                        content=f"{partial_text}{_cancelled_suffix()}",
                         sources=serialize_message_sources(sources),
                     )
                     target_session.messages.append(assistant_msg)
@@ -760,7 +782,11 @@ class AIService:
         if m.toc_outline:
             parts.append(f"Table of Contents:\n{m.toc_outline}")
         metadata_block = "\n".join(parts)
-        return _SYSTEM_TEMPLATE.format(metadata=metadata_block)
+        prompt = _SYSTEM_TEMPLATE.format(metadata=metadata_block)
+        if is_zh():
+            base = prompt.rstrip("\n")
+            return f"{base}\n{_ZH_REPLY_INSTRUCTION}"
+        return prompt
 
     def _build_messages(
         self,
