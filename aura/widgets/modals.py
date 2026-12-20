@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from pathlib import Path
 from typing import ClassVar, TypeVar, cast
 
 from textual.app import ComposeResult
@@ -498,39 +499,90 @@ class ModelConfigScreen(_FormModal[ModelConfigResult | None]):
     _confirm_button_id = "cfg-apply"
     _cancel_button_id = "cfg-cancel"
 
-    def __init__(self, current: AIConfig, *, is_first_run: bool = False) -> None:
+    def __init__(
+        self,
+        current: AIConfig,
+        *,
+        is_first_run: bool = False,
+        save_path: Path | None = None,
+    ) -> None:
         super().__init__()
         self._current = current
         self._is_first_run = is_first_run
+        self._save_path = save_path
+        self._active_provider = current.provider.strip().lower()
+        self._last_auto_model = current.model.strip()
+        self._last_auto_api_base = current.api_base.strip()
+        self._known_default_models = {
+            d["model"] for d in PROVIDER_DEFAULTS.values() if d.get("model")
+        }
+        self._known_default_api_bases = {
+            d["api_base"] for d in PROVIDER_DEFAULTS.values() if d.get("api_base")
+        }
+
+    @staticmethod
+    def _model_placeholder_for(provider: str) -> str:
+        default_model = PROVIDER_DEFAULTS.get(provider, {}).get("model", "")
+        if default_model:
+            return f"Default: {default_model}"
+        return "e.g. gpt-4o-mini, claude-3-haiku-20240307, llama3"
+
+    @staticmethod
+    def _api_key_placeholder_for(provider: str) -> str:
+        if provider == "ollama":
+            return "Not needed for local Ollama"
+        env_var = ENV_API_KEY_MAP.get(provider, "")
+        if env_var and os.environ.get(env_var, "").strip():
+            return f"Using {env_var} from environment (or enter key)"
+        if env_var:
+            return f"Enter API key (or set {env_var})"
+        return "API key (optional for Ollama / env vars)"
+
+    @staticmethod
+    def _api_base_placeholder_for(provider: str) -> str:
+        default_base = PROVIDER_DEFAULTS.get(provider, {}).get("api_base", "")
+        if default_base:
+            return f"Default: {default_base}"
+        return "Optional custom endpoint URL"
+
+    def _update_placeholders(self, provider: str) -> None:
+        self.query_one("#cfg-model", TextInput).placeholder = self._model_placeholder_for(provider)
+        self.query_one("#cfg-api-key", TextInput).placeholder = self._api_key_placeholder_for(
+            provider
+        )
+        self.query_one("#cfg-api-base", TextInput).placeholder = self._api_base_placeholder_for(
+            provider
+        )
 
     def compose(self) -> ComposeResult:
         title = "AI Setup Wizard" if self._is_first_run else "Switch AI Model"
-        env_var = ENV_API_KEY_MAP.get(self._current.provider, "")
-        env_present = bool(env_var and os.environ.get(env_var, "").strip())
-        key_placeholder = (
-            f"Using {env_var} from environment (or enter key)"
-            if env_present
-            else "API key (optional for Ollama / env vars)"
-        )
+        provider_norm = self._active_provider
         providers_hint = ", ".join(PROVIDER_DEFAULTS.keys())
         rows = (
             ("Provider:", self._current.provider, providers_hint, False, "cfg-provider"),
             (
                 "Model:",
                 self._current.model,
-                "e.g. gpt-4o-mini, claude-3-haiku-20240307, llama3",
+                self._model_placeholder_for(provider_norm),
                 False,
                 "cfg-model",
             ),
-            ("API Key:", self._current.api_key, key_placeholder, True, "cfg-api-key"),
+            (
+                "API Key:",
+                self._current.api_key,
+                self._api_key_placeholder_for(provider_norm),
+                True,
+                "cfg-api-key",
+            ),
             (
                 "API Base:",
                 self._current.api_base,
-                "Optional custom endpoint URL",
+                self._api_base_placeholder_for(provider_norm),
                 False,
                 "cfg-api-base",
             ),
         )
+        target_save_path = self._save_path if self._save_path is not None else get_config_file()
 
         with Vertical(id="model-cfg-container", classes="modal-container"):
             yield Label(title, id="cfg-title", classes="modal-title")
@@ -555,7 +607,7 @@ class ModelConfigScreen(_FormModal[ModelConfigResult | None]):
                             compact=True,
                         )
             yield Checkbox(
-                _escape_markup(f"Save to {get_config_file()}"),
+                _escape_markup(f"Save to {target_save_path}"),
                 value=self._is_first_run,
                 id="cfg-save",
                 compact=True,
@@ -573,6 +625,38 @@ class ModelConfigScreen(_FormModal[ModelConfigResult | None]):
     def on_mount(self) -> None:
         self._focus_end("#cfg-provider" if self._is_first_run else "#cfg-model")
 
+    def on_input_changed(self, event: TextInput.Changed) -> None:
+        if event.input.id != "cfg-provider":
+            return
+        new_provider = event.value.strip().lower()
+        self._update_placeholders(new_provider)
+        if new_provider not in PROVIDER_DEFAULTS or new_provider == self._active_provider:
+            return
+
+        defaults = PROVIDER_DEFAULTS[new_provider]
+        default_model = defaults.get("model", "")
+        model_input = self.query_one("#cfg-model", TextInput)
+        cur_model = model_input.value.strip()
+        if default_model and (
+            not cur_model
+            or cur_model == self._last_auto_model
+            or cur_model in self._known_default_models
+        ):
+            model_input.value = default_model
+            self._last_auto_model = default_model
+
+        base_input = self.query_one("#cfg-api-base", TextInput)
+        cur_base = base_input.value.strip()
+        if (
+            cur_base
+            and cur_base == self._last_auto_api_base
+            and cur_base in self._known_default_api_bases
+        ):
+            base_input.value = ""
+            self._last_auto_api_base = ""
+
+        self._active_provider = new_provider
+
     def _submit(self) -> None:
         provider = self.query_one("#cfg-provider", TextInput).value.strip().lower()
         model = self.query_one("#cfg-model", TextInput).value.strip()
@@ -583,8 +667,21 @@ class ModelConfigScreen(_FormModal[ModelConfigResult | None]):
         if not provider:
             self.notify("Provider cannot be empty.", severity="error")
             return
+
+        provider_default_model = PROVIDER_DEFAULTS.get(provider, {}).get("model", "")
+        other_default_models = {
+            d["model"]
+            for p, d in PROVIDER_DEFAULTS.items()
+            if p != provider and d.get("model")
+        }
         if not model:
-            model = PROVIDER_DEFAULTS.get(provider, {}).get("model", "")
+            model = provider_default_model
+        elif provider_default_model and (
+            model in other_default_models
+            or (provider != self._active_provider and model == self._last_auto_model)
+        ):
+            model = provider_default_model
+
         if not model:
             self.notify("Model cannot be empty.", severity="error")
             return

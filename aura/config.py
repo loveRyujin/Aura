@@ -4,11 +4,18 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from aura.paths import atomic_write_text, get_config_file, get_legacy_config_dir, normalize_path
+
+_BARE_TOML_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def _format_toml_key(key: str) -> str:
+    return key if _BARE_TOML_KEY_RE.match(key) else json.dumps(key)
 
 CONFIG_FILENAME = "aura.toml"
 USER_CONFIG_PATH = get_config_file()
@@ -63,6 +70,11 @@ EMBEDDING_PROVIDER_DEFAULTS: dict[str, dict[str, str]] = {
         "api_base": "",
         "model": "text-embedding-3-small",
         "dimension": "512",
+    },
+    "gemini": {
+        "api_base": "",
+        "model": "text-embedding-004",
+        "dimension": "768",
     },
 }
 
@@ -122,6 +134,8 @@ class EmbeddingConfig:
     def resolved_model(self) -> str:
         if self.provider == "ollama" and not self.model.startswith("ollama/"):
             return f"ollama/{self.model}"
+        if self.provider == "gemini" and not self.model.startswith("gemini/"):
+            return f"gemini/{self.model}"
         return self.model
 
     @property
@@ -174,6 +188,22 @@ class AppConfig:
     ai: AIConfig = field(default_factory=AIConfig)
     embedding: EmbeddingConfig = field(default_factory=EmbeddingConfig)
     ui: UIConfig = field(default_factory=UIConfig)
+    load_error: str | None = field(default=None, repr=False, compare=False)
+    _source_path: Path | None = field(default=None, repr=False, compare=False)
+    _has_custom_embedding: bool = field(default=False, repr=False, compare=False)
+
+    @property
+    def source_path(self) -> Path | None:
+        """Return the active TOML file path this config was loaded from or saved to."""
+        return self._source_path
+
+    @property
+    def save_target_path(self) -> Path:
+        """Return the resolved file path that ``save()`` will write to by default."""
+        target_base = (
+            self._source_path if self._source_path is not None else _effective_user_config_path()
+        )
+        return Path(normalize_path(target_base))
 
     @classmethod
     def find_config_file(cls, path: Path | None = None) -> Path | None:
@@ -196,11 +226,103 @@ class AppConfig:
                 return (provider, env_var)
         return None
 
+    @classmethod
+    def detect_env_embedding_provider(cls) -> tuple[str, str] | None:
+        """Return (provider, env_var) for the first embedding-capable key in env."""
+        for provider in ("openai", "gemini"):
+            env_var = ENV_API_KEY_MAP.get(provider, "")
+            if env_var and os.environ.get(env_var, "").strip():
+                return (provider, env_var)
+        return None
+
     def is_ai_configured(self) -> bool:
         """Return True when the active AI provider is ready to make calls."""
         if self.ai.provider == "ollama":
             return True
         return bool(self.ai.resolved_api_key or self.ai.api_base)
+
+    def is_embedding_configured(self) -> bool:
+        """Return True when the active embedding provider has credentials or is local."""
+        if self.embedding.provider == "ollama":
+            return True
+        return bool(self.embedding.resolved_api_key or self.embedding.api_base)
+
+    def sync_embedding_with_ai(
+        self,
+        *,
+        old_ai_provider: str = "",
+        old_ai_key: str = "",
+        old_ai_base: str = "",
+    ) -> bool:
+        """Sync ``embedding`` settings when the AI provider changes unless customized."""
+        _ = old_ai_provider
+        default_emb_models = {
+            d["model"] for d in EMBEDDING_PROVIDER_DEFAULTS.values() if d.get("model")
+        }
+        has_separate_key = bool(self.embedding.api_key and self.embedding.api_key != old_ai_key)
+        has_custom_model = bool(
+            self.embedding.model and self.embedding.model not in default_emb_models
+        )
+        is_customized = has_separate_key or has_custom_model or self._has_custom_embedding
+
+        changed = False
+        provider = self.ai.provider
+
+        if not is_customized and provider in EMBEDDING_PROVIDER_DEFAULTS:
+            emb_defaults = EMBEDDING_PROVIDER_DEFAULTS[provider]
+            if self.embedding.provider != provider:
+                self.embedding.provider = provider
+                self.embedding.model = emb_defaults.get("model", self.embedding.model)
+                self.embedding.dimension = EmbeddingConfig.default_dimension_for(provider)
+                self.embedding.api_key = "" if provider == "ollama" else self.ai.api_key
+                self.embedding.api_base = self.ai.api_base
+                return True
+
+            target_key = "" if provider == "ollama" else self.ai.api_key
+            if (
+                not self.embedding.api_key or self.embedding.api_key == old_ai_key
+            ) and self.embedding.api_key != target_key:
+                self.embedding.api_key = target_key
+                changed = True
+            if (
+                not self.embedding.api_base or self.embedding.api_base == old_ai_base
+            ) and self.embedding.api_base != self.ai.api_base:
+                self.embedding.api_base = self.ai.api_base
+                changed = True
+            return changed
+
+        if self.embedding.provider == provider:
+            target_key = "" if provider == "ollama" else self.ai.api_key
+            if target_key and not has_separate_key and self.embedding.api_key != target_key:
+                self.embedding.api_key = target_key
+                changed = True
+            if (
+                self.ai.api_base
+                and (not self.embedding.api_base or self.embedding.api_base == old_ai_base)
+                and self.embedding.api_base != self.ai.api_base
+            ):
+                self.embedding.api_base = self.ai.api_base
+                changed = True
+            return changed
+
+        if not is_customized and not self.is_embedding_configured():
+            detected_emb = self.detect_env_embedding_provider()
+            if detected_emb is not None:
+                emb_provider, _ = detected_emb
+                emb_defaults = EMBEDDING_PROVIDER_DEFAULTS[emb_provider]
+                target_dim = EmbeddingConfig.default_dimension_for(emb_provider)
+                if (
+                    self.embedding.provider != emb_provider
+                    or self.embedding.model != emb_defaults["model"]
+                    or self.embedding.dimension != target_dim
+                ):
+                    self.embedding.provider = emb_provider
+                    self.embedding.model = emb_defaults["model"]
+                    self.embedding.dimension = target_dim
+                    self.embedding.api_key = ""
+                    self.embedding.api_base = ""
+                    changed = True
+        return changed
 
     def apply_env_provider_fallback(self) -> bool:
         """Switch to an available env-var provider if current AI config lacks credentials."""
@@ -209,11 +331,19 @@ class AppConfig:
         detected = self.detect_env_provider()
         if not detected:
             return False
+        old_provider = self.ai.provider
+        old_key = self.ai.api_key
+        old_base = self.ai.api_base
         provider, _ = detected
         defaults = PROVIDER_DEFAULTS.get(provider, {})
         self.ai.provider = provider
         if defaults.get("model"):
             self.ai.model = defaults["model"]
+        self.sync_embedding_with_ai(
+            old_ai_provider=old_provider,
+            old_ai_key=old_key,
+            old_ai_base=old_base,
+        )
         return True
 
     def to_toml(self) -> str:
@@ -248,27 +378,37 @@ class AppConfig:
             lines.append("")
             lines.append("[ui.colors]")
             for key in sorted(self.ui.colors):
-                lines.append(f"{key} = {json.dumps(self.ui.colors[key])}")
+                lines.append(f"{_format_toml_key(key)} = {json.dumps(self.ui.colors[key])}")
         if self.ui.keybindings:
             lines.append("")
             lines.append("[ui.keybindings]")
             for action in sorted(self.ui.keybindings):
-                lines.append(f"{action} = {json.dumps(self.ui.keybindings[action])}")
+                lines.append(f"{_format_toml_key(action)} = {json.dumps(self.ui.keybindings[action])}")
         lines.append("")
         return "\n".join(lines)
 
     def save(self, path: Path | None = None) -> Path:
         """Persist configuration atomically to TOML."""
-        target_base = path if path is not None else _effective_user_config_path()
-        target = Path(normalize_path(target_base))
+        target = Path(normalize_path(path)) if path is not None else self.save_target_path
         atomic_write_text(target, self.to_toml(), mode=0o600)
+        self._source_path = target
+        self.load_error = None
         return target
 
     @classmethod
     def load(cls, path: Path | None = None) -> AppConfig:
         found = cls.find_config_file(path)
         if found is not None:
-            return cls._from_file(found)
+            resolved = Path(normalize_path(found))
+            try:
+                cfg = cls._from_file(resolved)
+                cfg._source_path = resolved
+                return cfg
+            except (tomllib.TOMLDecodeError, OSError, ValueError, TypeError) as exc:
+                return cls(
+                    load_error=f"Failed to load {resolved}: {exc}",
+                    _source_path=resolved,
+                )
         return cls()
 
     @classmethod
@@ -277,36 +417,69 @@ class AppConfig:
             data = tomllib.load(f)
 
         ai_data = data.get("ai", {})
-        provider = ai_data.get("provider", AIConfig.provider)
+        if not isinstance(ai_data, dict):
+            raise ValueError("Section [ai] must be a table")
+        provider = str(ai_data.get("provider", AIConfig.provider))
         defaults = PROVIDER_DEFAULTS.get(provider, {})
+        raw_temp = ai_data.get("temperature", AIConfig.temperature)
+        if isinstance(raw_temp, bool) or not isinstance(raw_temp, (int, float)):
+            raise ValueError("[ai].temperature must be a number")
+        raw_max_tokens = ai_data.get("max_tokens", AIConfig.max_tokens)
+        if isinstance(raw_max_tokens, bool) or not isinstance(raw_max_tokens, int):
+            raise ValueError("[ai].max_tokens must be an integer")
         ai = AIConfig(
             provider=provider,
-            model=ai_data.get("model", defaults.get("model", AIConfig.model)),
-            api_key=ai_data.get("api_key", AIConfig.api_key),
-            api_base=ai_data.get("api_base", AIConfig.api_base),
-            temperature=ai_data.get("temperature", AIConfig.temperature),
-            max_tokens=ai_data.get("max_tokens", AIConfig.max_tokens),
+            model=str(ai_data.get("model", defaults.get("model", AIConfig.model))),
+            api_key=str(ai_data.get("api_key", AIConfig.api_key)),
+            api_base=str(ai_data.get("api_base", AIConfig.api_base)),
+            temperature=float(raw_temp),
+            max_tokens=raw_max_tokens,
         )
 
         default_emb_provider = (
             provider if provider in EMBEDDING_PROVIDER_DEFAULTS else EmbeddingConfig.provider
         )
         emb_data = data.get("embedding", {})
-        emb_provider = emb_data.get("provider", default_emb_provider)
+        if not isinstance(emb_data, dict):
+            raise ValueError("Section [embedding] must be a table")
+        emb_provider = str(emb_data.get("provider", default_emb_provider))
         emb_defaults = EMBEDDING_PROVIDER_DEFAULTS.get(emb_provider, {})
         default_dimension = EmbeddingConfig.default_dimension_for(emb_provider)
+        raw_dim = emb_data.get("dimension", default_dimension)
+        raw_chunk_size = emb_data.get("chunk_size", EmbeddingConfig.chunk_size)
+        raw_chunk_overlap = emb_data.get("chunk_overlap", EmbeddingConfig.chunk_overlap)
+        raw_top_k = emb_data.get("top_k", EmbeddingConfig.top_k)
+        for field_name, field_val in (
+            ("dimension", raw_dim),
+            ("chunk_size", raw_chunk_size),
+            ("chunk_overlap", raw_chunk_overlap),
+            ("top_k", raw_top_k),
+        ):
+            if isinstance(field_val, bool) or not isinstance(field_val, int):
+                raise ValueError(f"[embedding].{field_name} must be an integer")
         embedding = EmbeddingConfig(
             provider=emb_provider,
-            model=emb_data.get("model", emb_defaults.get("model", EmbeddingConfig.model)),
-            api_key=emb_data.get("api_key", EmbeddingConfig.api_key),
-            api_base=emb_data.get("api_base", EmbeddingConfig.api_base),
-            dimension=emb_data.get("dimension", default_dimension),
-            chunk_size=emb_data.get("chunk_size", EmbeddingConfig.chunk_size),
-            chunk_overlap=emb_data.get("chunk_overlap", EmbeddingConfig.chunk_overlap),
-            top_k=emb_data.get("top_k", EmbeddingConfig.top_k),
+            model=str(emb_data.get("model", emb_defaults.get("model", EmbeddingConfig.model))),
+            api_key=str(emb_data.get("api_key", EmbeddingConfig.api_key)),
+            api_base=str(emb_data.get("api_base", EmbeddingConfig.api_base)),
+            dimension=raw_dim,
+            chunk_size=raw_chunk_size,
+            chunk_overlap=raw_chunk_overlap,
+            top_k=raw_top_k,
+        )
+        default_emb_models = {
+            d["model"] for d in EMBEDDING_PROVIDER_DEFAULTS.values() if d.get("model")
+        }
+        has_custom_embedding = bool(
+            ("provider" in emb_data and emb_provider != default_emb_provider)
+            or ("api_key" in emb_data and embedding.api_key and embedding.api_key != ai.api_key)
+            or ("model" in emb_data and embedding.model not in default_emb_models)
+            or ("api_base" in emb_data and embedding.api_base and embedding.api_base != ai.api_base)
         )
 
         ui_data = data.get("ui", {})
+        if not isinstance(ui_data, dict):
+            raise ValueError("Section [ui] must be a table")
         theme_val = ui_data.get("theme", UIConfig.theme)
         theme = str(theme_val).strip() if isinstance(theme_val, str) else UIConfig.theme
         if not theme:
@@ -367,4 +540,9 @@ class AppConfig:
             spread_min_width=spread_min_width,
         )
 
-        return cls(ai=ai, embedding=embedding, ui=ui)
+        return cls(
+            ai=ai,
+            embedding=embedding,
+            ui=ui,
+            _has_custom_embedding=has_custom_embedding,
+        )
