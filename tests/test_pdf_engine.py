@@ -407,12 +407,20 @@ class TestPDFViewerAsyncAndEviction:
                     viewer._last_image_width = 80
                     with patch.object(viewer, "_schedule_image_render") as mock_sched:
                         viewer.on_resize(Resize(Size(80, 30), Size(80, 30), Size(80, 30)))
-                        await pilot.pause(0.2)
+                        assert viewer._resize_timer is None
+                        await pilot.pause()
                         mock_sched.assert_not_called()
 
                         viewer.on_resize(Resize(Size(100, 30), Size(100, 30), Size(100, 30)))
                         viewer.on_resize(Resize(Size(120, 30), Size(120, 30), Size(120, 30)))
-                        await pilot.pause(0.25)
+                        assert viewer._resize_timer is not None
+                        deadline = asyncio.get_running_loop().time() + 3.0
+                        while (
+                            viewer._resize_timer is not None
+                            and asyncio.get_running_loop().time() < deadline
+                        ):
+                            await pilot.pause(0.02)
+                        assert viewer._resize_timer is None
                         await pilot.pause()
                         mock_sched.assert_called_once()
                     engine.close()
@@ -455,7 +463,9 @@ class TestPDFViewerAsyncAndEviction:
 
                 # go_to_page to an uncached far page (e.g. 0, which was evicted) reloads cleanly.
                 viewer.go_to_page(0)
-                await pilot.pause(0.1)
+                deadline = asyncio.get_running_loop().time() + 3.0
+                while viewer._pending_render and asyncio.get_running_loop().time() < deadline:
+                    await pilot.pause(0.02)
                 await pilot.pause()
                 await app.workers.wait_for_complete()
                 await pilot.pause()
@@ -748,12 +758,14 @@ class TestViewerHistoryZoomAndVimScroll:
                     assert viewer.current_page == 0
                     viewer.last_page()
                     assert viewer.current_page == 5
-                    await pilot.pause(0.08)
+                    while viewer._pending_render:
+                        await pilot.pause(0.02)
                     await app.workers.wait_for_complete()
 
                     # Scrolling methods
                     viewer.first_page()
-                    await pilot.pause(0.08)
+                    while viewer._pending_render:
+                        await pilot.pause(0.02)
                     await app.workers.wait_for_complete()
                     await pilot.pause()
                     scroll = viewer.query_one("#pdf-scroll")
@@ -943,11 +955,13 @@ class TestPDFEngineSpreadAndAspect:
             assert abs((compressed.width / compressed.height) - 1.05) < 0.01
             compressed_half = (compressed.width - 12) // 2
             compressed_crease_x = compressed_half + (12 - 2) // 2
-            assert compressed.getpixel((compressed_crease_x, compressed.height // 2)) == (18, 20, 24)
+            assert compressed.getpixel((compressed_crease_x, compressed.height // 2)) == (
+                18,
+                20,
+                24,
+            )
             assert (
-                engine.render_spread_image(
-                    0, 1, total_width=1000, gutter_px=12, target_aspect=1.05
-                )
+                engine.render_spread_image(0, 1, total_width=1000, gutter_px=12, target_aspect=1.05)
                 is compressed
             )
             # Re-requesting natural spread still returns uncompressed cached canvas
@@ -1229,9 +1243,7 @@ class TestPDFEngineAuditOptimizations:
             engine.close()
         assert engine.get_toc() == []
 
-    def test_pymupdf4llm_lazy_import_on_demand_and_mock_compatibility(
-        self, tmp_path: Path
-    ) -> None:
+    def test_pymupdf4llm_lazy_import_on_demand_and_mock_compatibility(self, tmp_path: Path) -> None:
         import subprocess
         import sys
         from types import SimpleNamespace

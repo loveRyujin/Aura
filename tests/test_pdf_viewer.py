@@ -53,11 +53,78 @@ class _ViewerApp(App):
         yield PDFViewer()
 
 
-async def _wait_for_zoom_flush(pilot, viewer: PDFViewer, timeout: float = 2.0) -> None:
-    deadline = asyncio.get_running_loop().time() + timeout
-    while viewer._zoom_timer is not None and asyncio.get_running_loop().time() < deadline:
-        await pilot.pause(0.02)
+async def _wait_for_zoom_flush(pilot, viewer: PDFViewer, timeout: float = 3.0) -> None:
+    if viewer._zoom_timer is None:
+        await pilot.pause()
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while (
+        viewer._zoom_timer is not None
+        or viewer._image_render_in_flight
+        or viewer._image_render_pending
+    ) and loop.time() < deadline:
+        if viewer._zoom_timer is not None:
+            await pilot.pause(0.02)
+        else:
+            await viewer.app.workers.wait_for_complete()
+            await pilot.pause()
+    assert viewer._zoom_timer is None
+    await viewer.app.workers.wait_for_complete()
     await pilot.pause()
+
+
+async def _wait_for_page_settle(pilot, viewer: PDFViewer, timeout: float = 3.0) -> None:
+    await pilot.pause()
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while (
+        viewer._pending_render
+        or viewer._image_render_in_flight
+        or viewer._image_render_pending
+        or bool(viewer._loading_pages)
+    ) and loop.time() < deadline:
+        if viewer._pending_render:
+            await pilot.pause(0.02)
+        else:
+            await viewer.app.workers.wait_for_complete()
+            await pilot.pause()
+    assert not viewer._pending_render
+    await viewer.app.workers.wait_for_complete()
+    await pilot.pause()
+
+
+async def _wait_for_resize_settle(pilot, viewer: PDFViewer, timeout: float = 3.0) -> None:
+    await pilot.pause()
+    await pilot.pause()
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while (
+        viewer._resize_timer is not None
+        or viewer._pending_render
+        or viewer._image_render_in_flight
+        or viewer._image_render_pending
+        or bool(viewer._loading_pages)
+    ) and loop.time() < deadline:
+        if viewer._resize_timer is not None or viewer._pending_render:
+            await pilot.pause(0.02)
+        else:
+            await viewer.app.workers.wait_for_complete()
+            await pilot.pause()
+    assert viewer._resize_timer is None
+    await viewer.app.workers.wait_for_complete()
+    await pilot.pause()
+
+
+async def _wait_for_prefetch_settle(pilot, viewer: PDFViewer, timeout: float = 5.0) -> None:
+    await _wait_for_resize_settle(pilot, viewer, timeout=timeout)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while (
+        viewer._prefetch_timer is not None or viewer._prefetch_in_flight or viewer._prefetch_pending
+    ) and loop.time() < deadline:
+        await pilot.pause(0.02)
+        await viewer.app.workers.wait_for_complete()
+        await pilot.pause()
 
 
 class TestPDFViewerZeroPage:
@@ -223,9 +290,7 @@ class TestPDFViewerContinuousScroll:
                         viewer._scroll_timer.stop()
 
                     viewer.go_to_page(15)
-                    await pilot.pause(0.1)
-                    await app.workers.wait_for_complete()
-                    await pilot.pause()
+                    await _wait_for_page_settle(pilot, viewer)
 
                     assert min(viewer._loaded_pages) == 14
                     scroll = viewer.query_one("#pdf-scroll")
@@ -442,8 +507,7 @@ class TestPDFViewerNarrowZoomAndJumpHistory:
                     # Simulate navigating manually back to 3 so top of _back_stack == current_page.
                     viewer.prev_page()
                     viewer.prev_page()
-                    await pilot.pause(0.08)
-                    await app.workers.wait_for_complete()
+                    await _wait_for_page_settle(pilot, viewer)
                     assert viewer.current_page == 3
 
                     # Should skip 3 and jump directly to 0.
@@ -714,11 +778,9 @@ class TestPhase1ReadableWidthAndImageFit:
 
                         # Ultra-wide panorama fits width in FIT-P, stays bounded on '+', and supports FIT-H panning
                         viewer.next_page()
-                        await pilot.pause(0.08)
+                        await _wait_for_page_settle(pilot, viewer)
                         viewer.zoom_reset()
-                        await pilot.pause(0.1)
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_zoom_flush(pilot, viewer)
                         assert viewer._zoom_mode == ZoomMode.FIT_PAGE
                         assert img.styles.width.is_fraction
                         assert scroll.styles.align_horizontal == "center"
@@ -864,9 +926,7 @@ class TestPhase2SpreadLayout:
 
                     # Next spread -> (1, 2) side-by-side
                     viewer.next_page()
-                    await pilot.pause(0.08)
-                    await app.workers.wait_for_complete()
-                    await pilot.pause()
+                    await _wait_for_page_settle(pilot, viewer)
                     assert viewer.current_page == 1
                     assert viewer.get_visible_pages() == (1, 2)
                     assert indicator.end_page == 2
@@ -884,9 +944,7 @@ class TestPhase2SpreadLayout:
 
                     # Search highlight updates both spread panes
                     viewer.set_search_highlight("aura")
-                    await pilot.pause(0.08)
-                    await app.workers.wait_for_complete()
-                    await pilot.pause()
+                    await _wait_for_page_settle(pilot, viewer)
                     assert "**`aura`**" in left_md._markdown
                     assert "**`aura`**" in right_md._markdown
                     combined_text = viewer.get_current_text()
@@ -901,9 +959,7 @@ class TestPhase2SpreadLayout:
 
                     # Last page with cover off on 5-page doc -> solo page (4,)
                     viewer.last_page()
-                    await pilot.pause(0.08)
-                    await app.workers.wait_for_complete()
-                    await pilot.pause()
+                    await _wait_for_page_settle(pilot, viewer)
                     assert viewer.get_visible_pages() == (4,)
                     assert viewer.query_one("#pdf-content", Markdown).display is True
                     assert viewer.query_one("#pdf-spread").display is False
@@ -912,9 +968,7 @@ class TestPhase2SpreadLayout:
                     viewer.next_page()
                     assert viewer.current_page == 4
                     viewer.prev_page()
-                    await pilot.pause(0.08)
-                    await app.workers.wait_for_complete()
-                    await pilot.pause()
+                    await _wait_for_page_settle(pilot, viewer)
                     assert viewer.get_visible_pages() == (2, 3)
 
                     # Leaving spread auto-restores continuous scroll
@@ -945,17 +999,13 @@ class TestPhase2SpreadLayout:
 
                         viewer.toggle_layout()
                         viewer.go_to_page(1)
-                        await pilot.pause(0.08)
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_page_settle(pilot, viewer)
                         assert viewer.effective_layout == PageLayout.SPREAD
                         assert viewer.get_visible_pages() == (1, 2)
 
                         # Narrow container below 110 -> falls back to 2P->1P automatically
                         viewer.styles.width = 90
-                        await pilot.pause()
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_resize_settle(pilot, viewer)
                         indicator = viewer.query_one(PageIndicator)
                         assert viewer.effective_layout == PageLayout.SINGLE
                         assert indicator.layout_label == "2P→1P"
@@ -964,9 +1014,7 @@ class TestPhase2SpreadLayout:
 
                         # Widen back -> auto-restores spread layout
                         viewer.styles.width = "1fr"
-                        await pilot.pause()
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_resize_settle(pilot, viewer)
                         assert viewer.effective_layout == PageLayout.SPREAD
                         assert indicator.layout_label == "2P·C"
 
@@ -1002,9 +1050,7 @@ class TestPhase2SpreadLayout:
                         await app.workers.wait_for_complete()
                         viewer.view_mode = ViewMode.IMAGE
                         viewer.go_to_page(1)
-                        await pilot.pause(0.08)
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_page_settle(pilot, viewer)
 
                         scroll = viewer.query_one("#pdf-scroll")
                         img_widget = viewer.query_one("#pdf-image")
@@ -1021,6 +1067,8 @@ class TestPhase2SpreadLayout:
                         with patch.object(viewer, "_TGP_RESIZE_THROTTLE", 10.0):
                             viewer.styles.width = 95
                             await pilot.pause()
+                            if viewer._resize_timer is None:
+                                await pilot.pause()
                             assert viewer._resize_timer is not None
                             assert viewer.effective_layout == PageLayout.SPREAD
                             assert viewer.get_visible_pages() == (1, 2)
@@ -1032,40 +1080,41 @@ class TestPhase2SpreadLayout:
                             # Quick widen back before resize throttle fires cancels stale timer & restores width
                             viewer.styles.width = "1fr"
                             await pilot.pause()
+                            if viewer._resize_timer is not None:
+                                await pilot.pause()
                             assert viewer._resize_timer is None
-                        await pilot.pause(0.2)
-                        await app.workers.wait_for_complete()
+                        await _wait_for_resize_settle(pilot, viewer)
                         assert viewer._last_image_width == 140
                         assert viewer.effective_layout == PageLayout.SPREAD
-                        assert abs((img_widget.image.width / img_widget.image.height) - natural_ar) < 0.02
+                        assert (
+                            abs((img_widget.image.width / img_widget.image.height) - natural_ar)
+                            < 0.02
+                        )
 
                         # Settle at 95 cols -> rendered image preserves full height & compresses horizontally
                         viewer.styles.width = 95
-                        await pilot.pause(0.25)
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_resize_settle(pilot, viewer)
                         assert img_widget.region.width == 94
                         assert img_widget.region.height == scroll.size.height == 44
                         assert scroll.max_scroll_x == 0
                         assert scroll.max_scroll_y == 0
                         expected_ar = 94 / (44 * 2.0)
                         assert (img_widget.image.width / img_widget.image.height) < natural_ar
-                        assert abs((img_widget.image.width / img_widget.image.height) - expected_ar) < 0.02
+                        assert (
+                            abs((img_widget.image.width / img_widget.image.height) - expected_ar)
+                            < 0.02
+                        )
 
                         # Narrow to 70 cols (< 75 ratio threshold): falls back 2P->1P
                         viewer.styles.width = 70
-                        await pilot.pause(0.2)
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_resize_settle(pilot, viewer)
                         assert viewer.effective_layout == PageLayout.SINGLE
                         assert viewer.get_visible_pages() == (1,)
                         assert indicator.layout_label == "2P→1P"
 
                         # Widen back to 95 cols: auto-restores SPREAD compressed horizontally at full height
                         viewer.styles.width = 95
-                        await pilot.pause(0.2)
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_resize_settle(pilot, viewer)
                         assert viewer.effective_layout == PageLayout.SPREAD
                         assert viewer.get_visible_pages() == (1, 2)
                         assert indicator.layout_label == "2P·C"
@@ -1176,9 +1225,7 @@ class TestPhase2SpreadLayout:
                         await app.workers.wait_for_complete()
                         viewer.view_mode = ViewMode.IMAGE
                         viewer.go_to_page(1)
-                        await pilot.pause(0.08)
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_page_settle(pilot, viewer)
 
                         # Rapid continuous drag narrowing must not reset/starve throttle timer
                         viewer.on_resize(Resize(Size(120, 45), Size(120, 45), Size(120, 45)))
@@ -1192,9 +1239,7 @@ class TestPhase2SpreadLayout:
                         viewer._pending_resize_width = 0
 
                         viewer.styles.width = 95
-                        await pilot.pause(0.1)
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_resize_settle(pilot, viewer)
 
                         img_widget = viewer.query_one("#pdf-image")
                         assert viewer._last_image_width == 95
@@ -1229,9 +1274,7 @@ class TestPhase2SpreadLayout:
                         await app.workers.wait_for_complete()
                         viewer.view_mode = ViewMode.IMAGE
                         viewer.go_to_page(1)
-                        await pilot.pause(0.08)
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_page_settle(pilot, viewer)
 
                         scroll = viewer.query_one("#pdf-scroll")
                         img_widget = viewer.query_one("#pdf-image")
@@ -1240,9 +1283,7 @@ class TestPhase2SpreadLayout:
                         # Narrow to 50 cols (2P->1P fallback, within 65% floor):
                         # fills 100% vertical height and 49 horizontal cols cleanly.
                         viewer.styles.width = 50
-                        await pilot.pause(0.1)
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_resize_settle(pilot, viewer)
                         assert viewer.effective_layout == PageLayout.SINGLE
                         assert img_widget.region.width == 49
                         assert img_widget.region.height == scroll.size.height == 44
@@ -1250,18 +1291,22 @@ class TestPhase2SpreadLayout:
                         assert img_widget.image is not None
                         assert img_widget.image.height >= 1100
                         expected_ar = 49 / (44 * 2.0)
-                        assert abs((img_widget.image.width / img_widget.image.height) - expected_ar) < 0.02
+                        assert (
+                            abs((img_widget.image.width / img_widget.image.height) - expected_ar)
+                            < 0.02
+                        )
 
                         # Squeeze extremely narrow (30 cols, past 65% floor):
                         # caps horizontal squeeze at 65% of natural aspect ratio smoothly.
                         viewer.styles.width = 30
-                        await pilot.pause(0.1)
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_resize_settle(pilot, viewer)
                         assert img_widget.region.width == 29
                         assert img_widget.region.height < scroll.size.height
                         floor_ar = natural_ar * viewer._SINGLE_IMAGE_MIN_SQUEEZE
-                        assert abs((img_widget.image.width / img_widget.image.height) - floor_ar) < 0.02
+                        assert (
+                            abs((img_widget.image.width / img_widget.image.height) - floor_ar)
+                            < 0.02
+                        )
                 finally:
                     engine.close()
 
@@ -1347,9 +1392,7 @@ class TestSpreadPrefetchPreencode:
                         await app.workers.wait_for_complete()
                         viewer.view_mode = ViewMode.IMAGE
                         viewer.go_to_page(3)
-                        for _ in range(12):
-                            await pilot.pause(0.08)
-                            await app.workers.wait_for_complete()
+                        await _wait_for_prefetch_settle(pilot, viewer)
                         assert viewer.effective_layout == PageLayout.SPREAD
                         assert len(viewer.get_visible_pages()) == 2
 
@@ -1585,9 +1628,14 @@ class TestAuditOptimizationGuardrails:
                         assert viewer._prefetch_timer is not None
 
                     # Let the chained timer warm page 1 cleanly.
-                    await pilot.pause(0.15)
+                    while (
+                        viewer._prefetch_timer is not None
+                        or viewer._prefetch_in_flight
+                        or viewer._prefetch_pending
+                    ):
+                        await pilot.pause(0.02)
+                        await app.workers.wait_for_complete()
                     await pilot.pause()
-                    await app.workers.wait_for_complete()
                     assert engine.is_page_cached(1)
                 finally:
                     engine.close()
@@ -1893,9 +1941,7 @@ class TestReviewP1ViewerFixes:
                         await app.workers.wait_for_complete()
                         viewer.view_mode = ViewMode.IMAGE
                         viewer.go_to_page(1)
-                        for _ in range(10):
-                            await pilot.pause(0.08)
-                            await app.workers.wait_for_complete()
+                        await _wait_for_prefetch_settle(pilot, viewer)
 
                         assert viewer.effective_layout == PageLayout.SPREAD
                         assert viewer.get_visible_pages() == (1, 2)
@@ -1906,18 +1952,12 @@ class TestReviewP1ViewerFixes:
                         rw0, ta0 = viewer._image_render_params((0,))
                         assert engine.is_image_cached(0, rw0, target_aspect=ta0)
                         # Final composited compressed spread (not just active display) was PNG pre-encoded.
-                        next_spread_img = engine.render_spread_image(
-                            3, 4, rw2, target_aspect=ta2
-                        )
+                        next_spread_img = engine.render_spread_image(3, 4, rw2, target_aspect=ta2)
                         assert next_spread_img.size in encoded_sizes
 
                         # Compressed 1P fallback prefetches compressed single-page cache entries.
                         viewer.styles.width = 50
-                        await pilot.pause(0.1)
-                        await app.workers.wait_for_complete()
-                        for _ in range(10):
-                            await pilot.pause(0.08)
-                            await app.workers.wait_for_complete()
+                        await _wait_for_prefetch_settle(pilot, viewer)
 
                         assert viewer.effective_layout == PageLayout.SINGLE
                         assert viewer.get_visible_pages() == (1,)
@@ -2076,9 +2116,7 @@ class TestReviewP1ViewerFixes:
                         assert viewer.effective_layout == PageLayout.SPREAD
 
                         viewer.go_to_page(1)
-                        await pilot.pause(0.08)
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_page_settle(pilot, viewer)
                         assert viewer.get_visible_pages() == (1, 2)
                         assert viewer.effective_spread_min_width == cover_min_w
                         assert viewer.effective_layout == PageLayout.SPREAD
@@ -2087,15 +2125,19 @@ class TestReviewP1ViewerFixes:
                         # Viewer must NOT request compression (must not fall for ar_l + ar_r = 2.12).
                         scroll = viewer.query_one("#pdf-scroll")
                         img_widget = viewer.query_one("#pdf-image")
-                        assert viewer._compressed_image_target_aspect(
-                            scroll.size.width, scroll.size.height
-                        ) is None
+                        assert (
+                            viewer._compressed_image_target_aspect(
+                                scroll.size.width, scroll.size.height
+                            )
+                            is None
+                        )
                         nat_ar = engine.get_spread_aspect_ratio(1, 2, 1600)
-                        assert abs((img_widget.image.width / img_widget.image.height) - nat_ar) < 0.02
+                        assert (
+                            abs((img_widget.image.width / img_widget.image.height) - nat_ar) < 0.02
+                        )
 
                         viewer.go_to_page(3)
-                        await pilot.pause(0.08)
-                        await app.workers.wait_for_complete()
+                        await _wait_for_page_settle(pilot, viewer)
                         assert viewer.effective_spread_min_width == cover_min_w
                         assert viewer.effective_layout == PageLayout.SPREAD
 
@@ -2103,15 +2145,16 @@ class TestReviewP1ViewerFixes:
                         # while remaining >= effective_spread_min_width (65).
                         viewer.go_to_page(1)
                         viewer.styles.width = 75
-                        await pilot.pause(0.2)
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_resize_settle(pilot, viewer)
                         avail = viewer._stable_image_cols(scroll.size.width, scroll)
                         expected_ar = round(avail / (scroll.size.height * 2.0), 4)
                         assert avail == 74
                         assert img_widget.region.width == avail
                         assert img_widget.region.height == scroll.size.height
-                        assert abs((img_widget.image.width / img_widget.image.height) - expected_ar) < 0.02
+                        assert (
+                            abs((img_widget.image.width / img_widget.image.height) - expected_ar)
+                            < 0.02
+                        )
                 finally:
                     engine.close()
 
@@ -2262,17 +2305,13 @@ class TestImageSinglePageScrolling:
                         # 3. Terminal resize + debounced re-rasterization on SAME page preserves scroll_y
                         ry_pre_resize = scroll.scroll_y / scroll.max_scroll_y
                         viewer.styles.width = 84
-                        await pilot.pause(0.25)
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_resize_settle(pilot, viewer)
                         assert viewer._last_image_width == 84
                         assert scroll.scroll_y > 0
                         assert scroll.max_scroll_x == 0
                         assert abs((scroll.scroll_y / scroll.max_scroll_y) - ry_pre_resize) < 0.08
                         viewer.styles.width = "1fr"
-                        await pilot.pause(0.25)
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_resize_settle(pilot, viewer)
 
                         # 4. Page turns & history jumps reset scroll offset to top-left (0, 0)
                         scroll.scroll_to(y=20, animate=False, immediate=True)
@@ -2280,18 +2319,14 @@ class TestImageSinglePageScrolling:
                         assert scroll.scroll_y == 20
 
                         viewer.next_page()
-                        await pilot.pause(0.08)
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_page_settle(pilot, viewer)
                         assert viewer.current_page == 1
                         assert scroll.scroll_x == 0 and scroll.scroll_y == 0
 
                         scroll.scroll_to(y=18, animate=False, immediate=True)
                         await pilot.pause()
                         viewer.go_to_page(3)
-                        await pilot.pause(0.08)
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_page_settle(pilot, viewer)
                         assert viewer.current_page == 3
                         assert scroll.scroll_x == 0 and scroll.scroll_y == 0
 
@@ -2388,26 +2423,20 @@ class TestImageSinglePageScrolling:
                         await pilot.pause()
                         r1 = scroll.scroll_y / scroll.max_scroll_y
                         await pilot.resize_terminal(140, 65)
-                        await pilot.pause(0.25)
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_resize_settle(pilot, viewer)
                         assert scroll.max_scroll_y == 34
                         assert abs((scroll.scroll_y / scroll.max_scroll_y) - r1) < 0.05
 
                         # Repro 1b: 80x20 at 30/37 (~81.1%) -> resize_terminal(100, 40) keeps ~81% (not 100%)
                         await pilot.resize_terminal(80, 20)
-                        await pilot.pause(0.25)
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_resize_settle(pilot, viewer)
                         scroll.scroll_to(y=30, animate=False, immediate=True)
                         await pilot.pause()
                         r2 = scroll.scroll_y / scroll.max_scroll_y
                         assert abs(r2 - (30 / 37)) < 0.01
 
                         await pilot.resize_terminal(100, 40)
-                        await pilot.pause(0.25)
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_resize_settle(pilot, viewer)
                         assert scroll.max_scroll_y > 20
                         assert abs((scroll.scroll_y / scroll.max_scroll_y) - r2) < 0.05
                 finally:
@@ -2492,10 +2521,10 @@ class TestImageSinglePageScrolling:
                         assert scroll.scroll_x == 0
 
                         viewer.go_to_page(2)
-                        await pilot.pause(0.08)
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
-                        scroll.scroll_to(x=8, y=max(0, scroll.max_scroll_y - 10), animate=False, immediate=True)
+                        await _wait_for_page_settle(pilot, viewer)
+                        scroll.scroll_to(
+                            x=8, y=max(0, scroll.max_scroll_y - 10), animate=False, immediate=True
+                        )
                         await pilot.pause()
                         viewer.current_page = 2
                         viewer.last_page()
@@ -2517,9 +2546,7 @@ class TestImageSinglePageScrolling:
                         assert scroll.max_scroll_x == 0
 
                         await pilot.resize_terminal(180, 40)
-                        await pilot.pause(0.25)
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_resize_settle(pilot, viewer)
 
                         img = viewer.query_one("#pdf-image")
                         avail_180 = viewer._stable_image_cols(scroll.size.width, scroll)
@@ -2685,9 +2712,7 @@ class TestImageContinuousScroll:
 
                         # Jump to near end and scroll to absolute bottom -> current_page reaches final page 19
                         viewer.go_to_page(18)
-                        await pilot.pause(0.08)
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_page_settle(pilot, viewer)
                         assert viewer.current_page == 18
                         scroll.scroll_end(animate=False, immediate=True)
                         await pilot.pause()
@@ -2787,9 +2812,7 @@ class TestImageContinuousScroll:
 
                         # Resize terminal wider -> immediate reflow + debounced resolution upgrade preserves page 3
                         await pilot.resize_terminal(130, 34)
-                        await pilot.pause(0.25)
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_resize_settle(pilot, viewer)
                         assert viewer.current_page == 3
                         assert scroll.max_scroll_x == 0
                         assert viewer._last_continuous_render_width == 1300
@@ -2809,39 +2832,27 @@ class TestImageContinuousScroll:
 
                         # Navigation: next_page, prev_page, go_to_page, G, gg, jump_back/forward
                         viewer.next_page()
-                        await pilot.pause(0.08)
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_page_settle(pilot, viewer)
                         assert viewer.current_page == 4
 
                         viewer.prev_page()
-                        await pilot.pause(0.08)
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_page_settle(pilot, viewer)
                         assert viewer.current_page == 3
 
                         viewer.last_page()
-                        await pilot.pause(0.08)
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_page_settle(pilot, viewer)
                         assert viewer.current_page == 9
 
                         viewer.first_page()
-                        await pilot.pause(0.08)
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_page_settle(pilot, viewer)
                         assert viewer.current_page == 0
 
                         assert viewer.jump_back() is True
-                        await pilot.pause(0.08)
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_page_settle(pilot, viewer)
                         assert viewer.current_page == 9
 
                         assert viewer.jump_forward() is True
-                        await pilot.pause(0.08)
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_page_settle(pilot, viewer)
                         assert viewer.current_page == 0
 
                         # Race guard: switching document while continuous image worker is in flight
@@ -2947,9 +2958,7 @@ class TestImageContinuousScroll:
                             # Widen terminal while page 4 is mid-render at 800px; release before 0.15s debounce
                             await pilot.resize_terminal(150, 30)
                             p4_release.set()
-                            await pilot.pause(0.25)
-                            await app.workers.wait_for_complete()
-                            await pilot.pause()
+                            await _wait_for_resize_settle(pilot, viewer)
 
                         widths = {
                             p: viewer.query_one(f"#page-{p}").image.width
@@ -3048,9 +3057,7 @@ class TestImageContinuousScroll:
                         assert ratio_before > 0.97
 
                         await pilot.resize_terminal(150, 55)
-                        await pilot.pause(0.25)
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_resize_settle(pilot, viewer)
 
                         ratio_after = scroll.scroll_y / scroll.max_scroll_y
                         assert ratio_after > 0.95
@@ -3118,9 +3125,9 @@ class TestImageContinuousScroll:
         pdf_path = tmp_path / "mixed_centering.pdf"
         doc = pymupdf.open()
         page_dims = [
-            (600, 850),   # p.0 portrait
-            (960, 540),   # p.1 16:9 landscape
-            (600, 850),   # p.2 portrait
+            (600, 850),  # p.0 portrait
+            (960, 540),  # p.1 16:9 landscape
+            (600, 850),  # p.2 portrait
             (1200, 420),  # p.3 wide panorama
         ]
         for idx, (pw, ph) in enumerate(page_dims):
@@ -3276,9 +3283,7 @@ class TestImageContinuousScroll:
                         viewer.zoom_reset()
                         await _wait_for_zoom_flush(pilot, viewer)
                         await pilot.resize_terminal(160, 45)
-                        await pilot.pause(0.25)
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_resize_settle(pilot, viewer)
 
                         avail_160 = viewer._stable_image_cols(scroll.size.width, scroll)
                         assert scroll.max_scroll_x == 0
@@ -3367,9 +3372,7 @@ class TestImageContinuousScroll:
 
                         # 2. IMAGE + PAGINATED landscape (width-bound in FIT-P): '+' stays at FIT-P
                         viewer.go_to_page(1)
-                        await pilot.pause(0.08)
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_page_settle(pilot, viewer)
                         assert viewer._zoom_mode == ZoomMode.FIT_PAGE
                         _assert_paginated_bounded()
                         for _ in range(6):
@@ -3397,9 +3400,7 @@ class TestImageContinuousScroll:
 
                         # 4. IMAGE + CONTINUOUS portrait: '+' steps 5% to FIT-W, caps cleanly, '-' steps back
                         viewer.go_to_page(0)
-                        await pilot.pause(0.08)
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_page_settle(pilot, viewer)
                         assert viewer.current_page == 0
                         for _ in range(25):
                             viewer.zoom_in()
@@ -3420,9 +3421,7 @@ class TestImageContinuousScroll:
                         _assert_continuous_bounded()
 
                         viewer.go_to_page(1)
-                        await pilot.pause(0.08)
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_page_settle(pilot, viewer)
                         assert viewer.current_page == 1
                         viewer.zoom_in()
                         await _wait_for_zoom_flush(pilot, viewer)
@@ -3433,27 +3432,78 @@ class TestImageContinuousScroll:
                         # 5. Terminal resizes in FIT-W and CUSTOM 95% never exceed avail_cols
                         for term_w, term_h in ((72, 24), (140, 36), (100, 28)):
                             await pilot.resize_terminal(term_w, term_h)
-                            await pilot.pause(0.25)
-                            await app.workers.wait_for_complete()
-                            await pilot.pause()
+                            await _wait_for_resize_settle(pilot, viewer)
                             _assert_continuous_bounded()
 
                         viewer.go_to_page(0)
-                        await pilot.pause(0.08)
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_page_settle(pilot, viewer)
                         viewer.zoom_out()
                         await _wait_for_zoom_flush(pilot, viewer)
                         assert viewer._zoom_mode == ZoomMode.CUSTOM
                         assert viewer._zoom_scale == 0.95
                         for term_w, term_h in ((72, 24), (140, 36)):
                             await pilot.resize_terminal(term_w, term_h)
-                            await pilot.pause(0.25)
-                            await app.workers.wait_for_complete()
-                            await pilot.pause()
+                            await _wait_for_resize_settle(pilot, viewer)
                             _assert_continuous_bounded()
                 finally:
                     engine.close()
+
+        asyncio.run(_run())
+
+    def test_interleaved_scroll_during_screen_refresh_rearms_scroll_check(
+        self, tmp_path: Path
+    ) -> None:
+        pdf_path = _create_pdf(
+            tmp_path / "interleaved_scroll_race.pdf",
+            [f"Scroll race page {i + 1}" for i in range(6)],
+        )
+
+        async def _run() -> None:
+            app = _ViewerApp()
+            with patch.object(PDFViewer, "_cell_aspect_ratio", return_value=2.0):
+                async with app.run_test(size=(130, 28)) as pilot:
+                    viewer = app.query_one(PDFViewer)
+                    engine = PDFEngine(pdf_path)
+                    try:
+                        with patch.object(engine, "_render_with_pdf2image", return_value=None):
+                            viewer.load_pdf(engine)
+                            await app.workers.wait_for_complete()
+                            await pilot.pause()
+                            viewer.view_mode = ViewMode.IMAGE
+                            await app.workers.wait_for_complete()
+                            await pilot.pause()
+                            viewer.scroll_mode = ScrollMode.CONTINUOUS
+                            await app.workers.wait_for_complete()
+                            await pilot.pause()
+
+                            # Pause the 0.2s periodic fallback timer so only event-driven
+                            # _on_container_scrolled / _run_scheduled_scroll_check can update current_page.
+                            assert viewer._scroll_timer is not None
+                            viewer._scroll_timer.pause()
+                            assert not viewer._scroll_timer._active.is_set()
+
+                            scroll = viewer.query_one("#pdf-scroll")
+                            # Scroll #1 (still on page 1) schedules call_after_refresh; allow InvokeLater
+                            # to register on app.screen._callbacks before 60fps _on_timer_update fires.
+                            scroll.scroll_to(y=29, animate=False, immediate=True)
+                            await asyncio.sleep(0)
+                            assert len(app.screen._callbacks) >= 1
+                            app.screen._scroll_required = True
+                            app.screen._on_timer_update()
+                            # Populate compositor _full_map at y=29 (matching any off-screen .region query).
+                            assert viewer._page_widgets[2][0].region.y == 30
+
+                            # Scroll #2 arrives before _invoke_and_clear_callbacks runs, while widget
+                            # regions in the compositor still reflect y=29 rather than y=56.
+                            scroll.scroll_to(y=56, animate=False, immediate=True)
+                            assert viewer._page_widgets[2][0].region.y == 30
+
+                            await pilot.pause()
+                            await pilot.pause()
+                            assert viewer.current_page == 2
+                            assert not viewer._scroll_check_scheduled
+                    finally:
+                        engine.close()
 
         asyncio.run(_run())
 
