@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import ClassVar, TypeVar, cast
 
+from rich.text import Text
 from textual.app import ComposeResult
+from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Button, Checkbox, Label, ListItem, ListView, TextArea
@@ -82,9 +85,12 @@ class _FormModal(_BaseModal[_ModalResultT]):
     def _submit(self) -> None:
         raise NotImplementedError
 
+    def _handle_input_submitted(self, event: TextInput.Submitted) -> None:
+        self._submit()
+
     def on_input_submitted(self, event: TextInput.Submitted) -> None:
         event.stop()
-        self._submit()
+        self._handle_input_submitted(event)
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == self._confirm_button_id:
@@ -197,56 +203,151 @@ class BookmarkEditResult:
     excerpt: str
 
 
+class BookmarkParagraphItem(ListItem):
+    """A selectable page paragraph inside EditBookmarkScreen."""
+
+    def __init__(self, paragraph: str, *, selected: bool = False) -> None:
+        super().__init__()
+        self.paragraph = paragraph
+        self._selected = selected
+
+    @property
+    def is_selected(self) -> bool:
+        return self._selected
+
+    def set_selected(self, selected: bool) -> None:
+        if self._selected != selected:
+            self._selected = selected
+            self.refresh()
+
+    def render(self) -> Text:
+        preview = " ".join(self.paragraph.split())
+        line = Text(no_wrap=True, overflow="ellipsis")
+        marker = "[x] " if self._selected else "[ ] "
+        line.append(marker, style="bold" if self._selected else "dim")
+        line.append(preview, style="bold" if self._selected else "")
+        return line
+
+
+class _BookmarkParagraphList(ListView):
+    """Keyboard-navigable paragraph list supporting both Enter and Space toggling."""
+
+    BINDINGS = [
+        Binding("space", "select_cursor", "Toggle Paragraph", show=False),
+    ]
+
+
 class EditBookmarkScreen(_FormModal[BookmarkEditResult | None]):
     """Modal to edit a bookmark title, reading note, and optional excerpt."""
 
     DEFAULT_CSS = """
+    EditBookmarkScreen #bookmark-fields {
+        height: auto;
+        max-height: 1fr;
+    }
+
+    EditBookmarkScreen #bookmark-title-input {
+        margin: 0 0 1 0;
+    }
+
     EditBookmarkScreen #bookmark-note-input {
         height: 4;
         margin: 0 0 1 0;
         border: tall $primary-darken-1;
     }
+
+    EditBookmarkScreen #bookmark-paragraphs-label {
+        padding: 0;
+    }
+
+    EditBookmarkScreen #bookmark-paragraph-list {
+        height: auto;
+        max-height: 5;
+        margin: 0 0 1 0;
+        border: tall $primary-darken-1;
+    }
+
+    EditBookmarkScreen #bookmark-paragraph-list > BookmarkParagraphItem {
+        height: 1;
+    }
+
+    EditBookmarkScreen #bookmark-excerpt-input {
+        height: 4;
+        margin: 0;
+        border: tall $primary-darken-1;
+    }
     """
 
-    BINDINGS = [("ctrl+s", "save", "Save")]
+    BINDINGS = [Binding("ctrl+s", "save", "Save", priority=True)]
 
     _confirm_button_id = "bookmark-save"
     _cancel_button_id = "bookmark-cancel"
 
-    def __init__(self, title: str, note: str = "", excerpt: str = "") -> None:
+    def __init__(
+        self,
+        current_title: str = "",
+        note: str = "",
+        excerpt: str = "",
+        paragraphs: Sequence[str] = (),
+        *,
+        title: str | None = None,
+    ) -> None:
         super().__init__()
-        self._title = title
+        self._title = title if title is not None else current_title
         self._note = note
         self._excerpt = excerpt
+        self._paragraphs = [p.strip() for p in paragraphs if p and p.strip()]
+
+    @staticmethod
+    def _split_excerpt_blocks(text: str) -> list[str]:
+        stripped = text.strip()
+        if not stripped:
+            return []
+        return [block.strip() for block in stripped.split("\n\n") if block.strip()]
 
     def compose(self) -> ComposeResult:
+        selected_blocks = set(self._split_excerpt_blocks(self._excerpt))
         with Vertical(id="bookmark-edit-container", classes="modal-container"):
             yield Label(
                 "Bookmark & Reading Note",
                 id="bookmark-edit-heading",
                 classes="modal-title",
             )
-            yield Label("Title:")
-            yield TextInput(
-                value=self._title,
-                id="bookmark-title-input",
-                compact=True,
-            )
-            yield Label("Note:")
-            yield TextArea(
-                self._note,
-                soft_wrap=True,
-                show_line_numbers=False,
-                placeholder="Write reading notes or takeaways...",
-                id="bookmark-note-input",
-            )
-            yield Label("Excerpt / Quote (optional):")
-            yield TextInput(
-                value=self._excerpt,
-                placeholder="Quoted passage from this page",
-                id="bookmark-excerpt-input",
-                compact=True,
-            )
+            with VerticalScroll(id="bookmark-fields"):
+                yield Label("Title:")
+                yield TextInput(
+                    value=self._title,
+                    id="bookmark-title-input",
+                    compact=True,
+                )
+                yield Label("Note:")
+                yield TextArea(
+                    self._note,
+                    soft_wrap=True,
+                    show_line_numbers=False,
+                    placeholder="Write reading notes or takeaways...",
+                    id="bookmark-note-input",
+                )
+                if self._paragraphs:
+                    yield Label(
+                        "Page paragraphs (Enter/Space to toggle into excerpt):",
+                        id="bookmark-paragraphs-label",
+                        classes="modal-muted",
+                    )
+                    with _BookmarkParagraphList(id="bookmark-paragraph-list"):
+                        for para in self._paragraphs:
+                            yield BookmarkParagraphItem(
+                                para,
+                                selected=para in selected_blocks,
+                            )
+                yield Label("Excerpt / Quote (optional):")
+                yield TextArea(
+                    self._excerpt,
+                    soft_wrap=True,
+                    show_line_numbers=False,
+                    placeholder="Quoted passage from this page...",
+                    id="bookmark-excerpt-input",
+                )
             with Horizontal(id="bookmark-actions", classes="modal-actions"):
                 yield Button(
                     "Save",
@@ -260,10 +361,45 @@ class EditBookmarkScreen(_FormModal[BookmarkEditResult | None]):
     def on_mount(self) -> None:
         self._focus_end("#bookmark-title-input")
 
+    def _handle_input_submitted(self, event: TextInput.Submitted) -> None:
+        """Move focus from title to note instead of prematurely closing the modal."""
+        if event.input.id == "bookmark-title-input":
+            self.query_one("#bookmark-note-input", TextArea).focus()
+
+    def on_list_view_selected(self, event: ListView.Selected) -> None:
+        if event.list_view.id == "bookmark-paragraph-list" and isinstance(
+            event.item, BookmarkParagraphItem
+        ):
+            event.stop()
+            self._toggle_paragraph(event.item.paragraph)
+
+    def on_text_area_changed(self, event: TextArea.Changed) -> None:
+        if event.text_area.id == "bookmark-excerpt-input" and self._paragraphs:
+            self._sync_paragraph_markers(event.text_area.text)
+
+    def _toggle_paragraph(self, paragraph: str) -> None:
+        target = paragraph.strip()
+        if not target:
+            return
+        excerpt_area = self.query_one("#bookmark-excerpt-input", TextArea)
+        blocks = self._split_excerpt_blocks(excerpt_area.text)
+        if target in blocks:
+            new_blocks = [b for b in blocks if b != target]
+        else:
+            new_blocks = [*blocks, target]
+        new_text = "\n\n".join(new_blocks)
+        excerpt_area.load_text(new_text)
+        self._sync_paragraph_markers(new_text)
+
+    def _sync_paragraph_markers(self, excerpt_text: str) -> None:
+        selected = set(self._split_excerpt_blocks(excerpt_text))
+        for item in self.query(BookmarkParagraphItem):
+            item.set_selected(item.paragraph in selected)
+
     def _submit(self) -> None:
         title = self.query_one("#bookmark-title-input", TextInput).value.strip()
         note = self.query_one("#bookmark-note-input", TextArea).text.strip()
-        excerpt = self.query_one("#bookmark-excerpt-input", TextInput).value.strip()
+        excerpt = self.query_one("#bookmark-excerpt-input", TextArea).text.strip()
         if not title:
             self.notify("Bookmark title cannot be empty.", severity="error")
             return

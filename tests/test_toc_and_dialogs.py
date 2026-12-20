@@ -64,12 +64,15 @@ class TestTOCPanelSafety:
                 root_children = tree.root.children
                 assert len(root_children) == 2
                 assert isinstance(root_children[0].label, Text)
-                assert root_children[0].label.plain == "[/] Closing Slash"
+                assert root_children[0].label.plain == "[/] Closing Slash p.1"
                 assert len(root_children[0].children) == 1
                 assert isinstance(root_children[0].children[0].label, Text)
-                assert root_children[0].children[0].label.plain == "[/b] Bold Closer [red]Title"
+                assert (
+                    root_children[0].children[0].label.plain
+                    == "[/b] Bold Closer [red]Title p.2"
+                )
                 assert isinstance(root_children[1].label, Text)
-                assert root_children[1].label.plain == "[unclosed bracket [1"
+                assert root_children[1].label.plain == "[unclosed bracket [1 p.3"
 
         asyncio.run(_run())
 
@@ -96,13 +99,50 @@ class TestTOCPanelSafety:
                 tree = panel.query_one(Tree)
                 top = tree.root.children
                 assert [node.label.plain for node in top] == [
-                    "Zero Level",
-                    "Negative Level",
-                    "Normal Sibling",
-                    "Back To Root",
+                    "Zero Level p.1",
+                    "Negative Level p.2",
+                    "Normal Sibling p.3",
+                    "Back To Root p.5",
                 ]
-                assert [node.label.plain for node in top[2].children] == ["Nested Child"]
-                assert [node.label.plain for node in top[3].children] == ["Deep Under Zero"]
+                assert [node.label.plain for node in top[2].children] == ["Nested Child p.4"]
+                assert [node.label.plain for node in top[3].children] == ["Deep Under Zero p.6"]
+
+        asyncio.run(_run())
+
+    def test_skipped_levels_and_negative_pages_never_vanish(self) -> None:
+        entries = [
+            TOCEntry(level=1, title="Unresolved Frontmatter", page=-1),
+            TOCEntry(level=1, title="Chapter 1", page=0),
+            TOCEntry(level=3, title="Skipped 1.0.1", page=2),
+            TOCEntry(level=3, title="Skipped 1.0.2", page=4),
+            TOCEntry(level=2, title="Section 1.1", page=5),
+            TOCEntry(level=3, title="Broken Leaf", page=-2),
+            TOCEntry(level=4, title="Deep 1.1.0.1", page=7),
+            TOCEntry(level=1, title="Chapter 2", page=10),
+        ]
+
+        async def _run() -> None:
+            app = _TOCTestApp()
+            async with app.run_test() as pilot:
+                panel = app.query_one(TOCPanel)
+                panel.load_toc(entries)
+                await pilot.pause()
+
+                tree = panel.query_one(Tree)
+                top = tree.root.children
+                assert [n.label.plain for n in top] == ["Chapter 1 p.1", "Chapter 2 p.11"]
+                ch1_children = top[0].children
+                assert [n.label.plain for n in ch1_children] == [
+                    "Skipped 1.0.1 p.3",
+                    "Skipped 1.0.2 p.5",
+                    "Section 1.1 p.6",
+                ]
+                assert ch1_children[0].allow_expand is False
+                assert ch1_children[1].allow_expand is False
+                assert ch1_children[2].allow_expand is True
+                assert [n.label.plain for n in ch1_children[2].children] == [
+                    "Deep 1.1.0.1 p.8"
+                ]
 
         asyncio.run(_run())
 
