@@ -441,22 +441,39 @@ class TestLazyImportsAndWidgetsInit:
         )
 
         app_check = (
-            "import sys; "
-            "import aura.app; "
-            "import aura.widgets.pdf_viewer; "
-            "import aura.pdf_engine; "
-            "assert 'litellm' not in sys.modules; "
-            "assert not any(m == 'textual_image' or m.startswith('textual_image.') for m in sys.modules); "
-            "assert not any(m == 'pymupdf4llm' or m.startswith('pymupdf4llm.') for m in sys.modules)"
+            "import asyncio, os, shutil, sys, tempfile\n"
+            "tmp = tempfile.mkdtemp()\n"
+            "try:\n"
+            "    os.environ['HOME'] = tmp\n"
+            "    os.environ['XDG_CONFIG_HOME'] = tmp + '/cfg'\n"
+            "    os.environ['XDG_DATA_HOME'] = tmp + '/data'\n"
+            "    os.environ['XDG_CACHE_HOME'] = tmp + '/cache'\n"
+            "    import aura.app\n"
+            "    import aura.widgets.pdf_viewer\n"
+            "    import aura.pdf_engine\n"
+            "    assert 'litellm' not in sys.modules\n"
+            "    assert not any(m == 'textual_image' or m.startswith('textual_image.') for m in sys.modules)\n"
+            "    assert not any(m == 'pymupdf4llm' or m.startswith('pymupdf4llm.') for m in sys.modules)\n"
+            "    from aura.config import AppConfig\n"
+            "    async def _headless():\n"
+            "        app = aura.app.AuraApp(config=AppConfig())\n"
+            "        async with app.run_test(size=(80, 24)) as pilot:\n"
+            "            await pilot.pause()\n"
+            "    asyncio.run(_headless())\n"
+            "    assert 'litellm' not in sys.modules\n"
+            "    assert not any(m == 'textual_image' or m.startswith('textual_image.') for m in sys.modules)\n"
+            "    assert not any(m == 'pymupdf4llm' or m.startswith('pymupdf4llm.') for m in sys.modules)\n"
+            "finally:\n"
+            "    shutil.rmtree(tmp, ignore_errors=True)\n"
         )
-        subprocess.run(
+        res = subprocess.run(
             [sys.executable, "-c", app_check],
-            check=True,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             text=True,
         )
+        assert res.returncode == 0, res.stderr
 
 
 class TestSearchResultDirectRender:

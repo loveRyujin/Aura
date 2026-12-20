@@ -1377,7 +1377,363 @@ class TestLazyTerminalProbeSafety:
         )
         assert detect_terminal_graphics_from_env({"TERM_PROGRAM": "Alacritty"}) == (False, False)
         assert detect_terminal_graphics_from_env({"VSCODE_PID": "1234"}) == (False, False)
+        assert detect_terminal_graphics_from_env({"TERM_PROGRAM": "WarpTerminal"}) is None
         assert detect_terminal_graphics_from_env(
             {"KITTY_WINDOW_ID": "1", "TMUX": "/tmp/tmux-501/default,1,0"}
         ) == (False, False)
         assert detect_terminal_graphics_from_env({"TERM": "xterm-256color"}) is None
+
+    def test_real_pty_probe_detects_tgp_sixel_cell_size_and_tmux_passthrough(self) -> None:
+        import json
+        import select
+        import subprocess
+        import threading
+
+        if sys.platform == "win32":
+            pytest.skip("POSIX pty test")
+        import pty
+
+        stripped_keys = {
+            "AURA_RENDERER",
+            "TERM_PROGRAM",
+            "KITTY_WINDOW_ID",
+            "GHOSTTY_RESOURCES_DIR",
+            "WEZTERM_EXECUTABLE",
+            "WEZTERM_PANE",
+            "ITERM_SESSION_ID",
+            "WT_SESSION",
+            "KONSOLE_VERSION",
+            "KONSOLE_DBUS_SESSION",
+            "ALACRITTY_WINDOW_ID",
+            "VSCODE_PID",
+            "TMUX",
+            "STY",
+            "TEXTUAL_CELL_WIDTH",
+            "TEXTUAL_CELL_HEIGHT",
+        }
+
+        probe_script = (
+            "import json, sys, time\n"
+            "import aura.app\n"
+            "import aura.widgets.pdf_viewer as pv\n"
+            "from aura.widgets.tgp_image import ensure_terminal_probed\n"
+            "assert 'textual_image' not in sys.modules\n"
+            "t0 = time.perf_counter()\n"
+            "caps = ensure_terminal_probed()\n"
+            "cls = pv._get_ti_image_class()\n"
+            "ms = (time.perf_counter() - t0) * 1000.0\n"
+            "payload = {\n"
+            "    'cls': cls.__name__,\n"
+            "    'is_fast_tgp': bool(getattr(cls, 'is_fast_tgp', False)),\n"
+            "    'is_optimized_sixel': bool(getattr(cls, 'is_optimized_sixel', False)),\n"
+            "    'sixel': bool(caps.sixel),\n"
+            "    'tgp': bool(caps.tgp),\n"
+            "    'cell_w': int(caps.cell_size.width),\n"
+            "    'cell_h': int(caps.cell_size.height),\n"
+            "    'ms': ms,\n"
+            "}\n"
+            "print('JSON:' + json.dumps(payload), file=sys.stderr)\n"
+        )
+
+        def _run_pty_probe(
+            env_overrides: dict[str, str], reply_bytes: bytes
+        ) -> tuple[dict[str, object], bytes, str]:
+            master, slave = pty.openpty()
+            received = bytearray()
+            stop = threading.Event()
+
+            def _responder() -> None:
+                replied = False
+                while not stop.is_set():
+                    ready, _, _ = select.select([master], [], [], 0.01)
+                    if not ready:
+                        continue
+                    try:
+                        chunk = os.read(master, 4096)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    received.extend(chunk)
+                    if not replied and b"\x1b[c" in received:
+                        replied = True
+                        if reply_bytes:
+                            os.write(master, reply_bytes)
+
+            worker = threading.Thread(target=_responder, daemon=True)
+            worker.start()
+
+            env = {k: v for k, v in os.environ.items() if k not in stripped_keys}
+            env["TERM"] = "xterm-256color"
+            env["TERM_PROGRAM"] = ""
+            env.update(env_overrides)
+
+            try:
+                proc = subprocess.run(
+                    [sys.executable, "-c", probe_script],
+                    stdin=slave,
+                    stdout=slave,
+                    stderr=subprocess.PIPE,
+                    env=env,
+                    text=True,
+                    timeout=5.0,
+                )
+            finally:
+                stop.set()
+                os.close(slave)
+                worker.join(timeout=1.0)
+                os.close(master)
+
+            assert proc.returncode == 0, proc.stderr
+            lines = [ln for ln in proc.stderr.splitlines() if ln.startswith("JSON:")]
+            assert len(lines) == 1, proc.stderr
+            non_json_stderr = "\n".join(
+                ln for ln in proc.stderr.splitlines() if not ln.startswith("JSON:")
+            ).strip()
+            return json.loads(lines[0][len("JSON:") :]), bytes(received), non_json_stderr
+
+        # 1. Generic PTY (e.g. Herdr / SSH with TERM=xterm-256color, TERM_PROGRAM="") answering TGP + 16t + DA1
+        res_tgp, raw_tgp, err_tgp = _run_pty_probe(
+            {}, b"\x1b_Gi=1;OK\x1b\\\x1b[6;22;11t\x1b[?62c"
+        )
+        assert err_tgp == ""
+        assert b"\x1b_G" in raw_tgp and b"\x1b[c" in raw_tgp
+        assert res_tgp["tgp"] is True
+        assert res_tgp["sixel"] is False
+        assert res_tgp["is_fast_tgp"] is True
+        assert (res_tgp["cell_w"], res_tgp["cell_h"]) == (11, 22)
+
+        # 2. Inside TMUX with passthrough enabled answering TGP OK + DA1 -> FastTGP (never forced to Halfcell!)
+        res_tmux, raw_tmux, err_tmux = _run_pty_probe(
+            {"TMUX": "/tmp/tmux-1000/default,123,0"},
+            b"\x1b_Gi=1;OK\x1b\\\x1b[6;20;10t\x1b[?62c",
+        )
+        assert err_tmux == ""
+        assert b"\x1bPtmux;" in raw_tmux
+        assert res_tmux["tgp"] is True
+        assert res_tmux["sixel"] is False
+        assert res_tmux["is_fast_tgp"] is True
+
+        # 3. Generic / Warp PTY answering Sixel DA1 (\x1b[?62;4c) -> OptimizedSixelImage (never Halfcell!)
+        res_sixel, _, err_sixel = _run_pty_probe(
+            {"TERM_PROGRAM": "WarpTerminal"},
+            b"\x1b[6;18;9t\x1b[?62;4c",
+        )
+        assert err_sixel == ""
+        assert res_sixel["sixel"] is True
+        assert res_sixel["tgp"] is False
+        assert res_sixel["is_optimized_sixel"] is True
+        assert (res_sixel["cell_w"], res_sixel["cell_h"]) == (9, 18)
+
+        # 4. Non-responding PTY times out cleanly via 0.25s cap with zero stderr traceback noise
+        res_timeout, _, err_timeout = _run_pty_probe({}, b"")
+        assert err_timeout == ""
+        assert res_timeout["sixel"] is False
+        assert res_timeout["tgp"] is False
+        assert res_timeout["cls"] == "StableHalfcellImage"
+        assert float(res_timeout["ms"]) < 1500.0  # type: ignore[arg-type]
+
+    def test_already_running_external_app_uses_nonblocking_env_fallback(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import textual_image._terminal as ti_terminal
+
+        saved = getattr(ti_terminal.probe_terminal, "_result", None)
+        try:
+            monkeypatch.delenv("AURA_RENDERER", raising=False)
+            with (
+                patch.object(tgp_image_mod, "_stdin_supports_cbreak", return_value=True),
+                patch.object(
+                    tgp_image_mod, "_is_textual_app_running", return_value=(True, False)
+                ),
+                patch.object(
+                    ti_terminal,
+                    "probe_terminal",
+                    side_effect=AssertionError("Must not touch stdin while Textual owns it"),
+                ) as mock_probe,
+            ):
+                for env_map, expected in (
+                    ({"KITTY_WINDOW_ID": "7"}, (False, True)),
+                    ({"WEZTERM_PANE": "1"}, (True, False)),
+                    ({"TERM": "xterm-256color"}, (False, False)),
+                ):
+                    if hasattr(mock_probe, "_result"):
+                        delattr(mock_probe, "_result")
+                    with patch.dict(os.environ, env_map, clear=True):
+                        caps = ensure_terminal_probed()
+                    assert (caps.sixel, caps.tgp) == expected
+        finally:
+            if saved is not None:
+                ti_terminal.probe_terminal._result = saved  # type: ignore[attr-defined]
+            elif hasattr(ti_terminal.probe_terminal, "_result"):
+                delattr(ti_terminal.probe_terminal, "_result")
+                ensure_terminal_probed()
+
+    def test_aura_app_run_probes_before_textual_starts_while_headless_skips_probe(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import aura.app as app_mod
+
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+        monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+        monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+
+        events: list[tuple[str, bool]] = []
+        app = AuraApp(config=AppConfig())
+        try:
+            with (
+                patch.object(
+                    app_mod,
+                    "ensure_terminal_probed",
+                    side_effect=lambda: events.append(("probe", app.is_running)),
+                ),
+                patch.object(
+                    App,
+                    "run",
+                    autospec=True,
+                    side_effect=lambda self_app, *a, **kw: (
+                        events.append(("super_run", bool(kw.get("headless", False)))),
+                        "RUN_OK",
+                    )[1],
+                ),
+            ):
+                # 1. Interactive AuraApp.run() probes BEFORE super().run() starts Textual
+                assert app.run() == "RUN_OK"
+                assert events == [("probe", False), ("super_run", False)]
+
+                # 2. Explicit headless=True skips TTY probing
+                events.clear()
+                assert app.run(headless=True) == "RUN_OK"
+                assert events == [("super_run", True)]
+        finally:
+            app._rag_service.close()
+            app._db.close()
+
+        # 3. Headless AuraApp.run_test() never invokes AuraApp.run() TTY probing
+        probe_calls: list[str] = []
+
+        async def _run_headless() -> None:
+            headless_app = AuraApp(config=AppConfig())
+            with patch.object(
+                app_mod,
+                "ensure_terminal_probed",
+                side_effect=lambda: probe_calls.append("called"),
+            ):
+                async with headless_app.run_test(size=(80, 24)) as pilot:
+                    await pilot.pause()
+            assert probe_calls == []
+
+        asyncio.run(_run_headless())
+
+        # 4. End-to-end PTY test: pre-run probe in AuraApp.run() enables FastTGP on pressing `v`
+        if sys.platform != "win32":
+            import pty
+            import select
+            import subprocess
+            import threading
+
+            pdf_path = _create_portrait_pdf(tmp_path / "pty_view_toggle.pdf", pages=1)
+            master, slave = pty.openpty()
+            rx = bytearray()
+            stop = threading.Event()
+
+            def _responder() -> None:
+                replied = False
+                while not stop.is_set():
+                    ready, _, _ = select.select([master], [], [], 0.01)
+                    if not ready:
+                        continue
+                    try:
+                        chunk = os.read(master, 4096)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    rx.extend(chunk)
+                    if not replied and b"\x1b[c" in rx:
+                        replied = True
+                        os.write(master, b"\x1b_Gi=1;OK\x1b\\\x1b[6;20;10t\x1b[?62c")
+
+            t = threading.Thread(target=_responder, daemon=True)
+            t.start()
+
+            e2e_script = (
+                "import asyncio, os, sys\n"
+                "from pathlib import Path\n"
+                "from types import SimpleNamespace\n"
+                "from unittest.mock import patch\n"
+                "from textual.app import App\n"
+                "from aura.app import AuraApp\n"
+                "from aura.config import AIConfig, AppConfig\n"
+                "from aura.pdf_engine import PDFEngine\n"
+                "from aura.widgets.pdf_viewer import PDFViewer, ViewMode\n"
+                "import aura.widgets.tgp_image as tgp_mod\n"
+                "pdf = Path(sys.argv[1])\n"
+                "app = AuraApp(file_path=pdf, config=AppConfig(ai=AIConfig(provider='ollama')))\n"
+                "# Trigger AuraApp.run() pre-Textual probe before Textual owns stdin\n"
+                "with patch.object(App, 'run', return_value=None):\n"
+                "    app.run()\n"
+                "async def _drive():\n"
+                "    with (\n"
+                "        patch.object(tgp_mod, '_write_tgp_sequences'),\n"
+                "        patch.object(PDFEngine, '_render_with_pdf2image', return_value=None),\n"
+                "        patch(\n"
+                "            'aura.rag.RAGService.get_index_status',\n"
+                "            return_value=SimpleNamespace(exists=True, ready=True, stale=False, chunk_count=1),\n"
+                "        ),\n"
+                "    ):\n"
+                "        async with app.run_test(size=(100, 28)) as pilot:\n"
+                "            if app._open_worker:\n"
+                "                await app._open_worker.wait()\n"
+                "            await app.workers.wait_for_complete()\n"
+                "            await pilot.press('v')\n"
+                "            await app.workers.wait_for_complete()\n"
+                "            await pilot.pause()\n"
+                "            viewer = app.query_one(PDFViewer)\n"
+                "            assert viewer.view_mode == ViewMode.IMAGE\n"
+                "            img = viewer.query_one('#pdf-image')\n"
+                "            inner = getattr(img, '_inner', img)\n"
+                "            print(f'WIDGET:{type(inner).__name__}:{getattr(inner, \"is_fast_tgp\", False)}', file=sys.stderr)\n"
+                "asyncio.run(_drive())\n"
+            )
+            env = {
+                k: v
+                for k, v in os.environ.items()
+                if k
+                not in {
+                    "AURA_RENDERER",
+                    "TERM_PROGRAM",
+                    "KITTY_WINDOW_ID",
+                    "GHOSTTY_RESOURCES_DIR",
+                    "WEZTERM_EXECUTABLE",
+                    "WEZTERM_PANE",
+                    "ITERM_SESSION_ID",
+                }
+            }
+            env["HOME"] = str(tmp_path)
+            env["XDG_CONFIG_HOME"] = str(tmp_path / "cfg_e2e")
+            env["XDG_DATA_HOME"] = str(tmp_path / "data_e2e")
+            env["XDG_CACHE_HOME"] = str(tmp_path / "cache_e2e")
+            env["TERM"] = "xterm-256color"
+            env["TERM_PROGRAM"] = ""
+            env["TMUX"] = "/tmp/tmux-1000/default,7,0"
+
+            try:
+                proc = subprocess.run(
+                    [sys.executable, "-c", e2e_script, str(pdf_path)],
+                    stdin=slave,
+                    stdout=slave,
+                    stderr=subprocess.PIPE,
+                    env=env,
+                    text=True,
+                    timeout=10.0,
+                )
+            finally:
+                stop.set()
+                os.close(slave)
+                t.join(timeout=1.0)
+                os.close(master)
+
+            assert proc.returncode == 0, proc.stderr
+            assert "WIDGET:FastTGPTGPImage:True" in proc.stderr

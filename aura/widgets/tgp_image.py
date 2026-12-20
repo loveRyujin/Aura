@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import logging
 import os
 import sys
 import threading
@@ -155,7 +156,7 @@ def detect_terminal_graphics_from_env(
         return (True, False)
 
     if (
-        term_program in {"apple_terminal", "vscode", "alacritty", "warpterminal", "hyper"}
+        term_program in {"apple_terminal", "vscode", "alacritty", "hyper"}
         or "alacritty" in term
         or environ.get("ALACRITTY_WINDOW_ID")
         or environ.get("VSCODE_PID")
@@ -170,8 +171,9 @@ def ensure_terminal_probed(renderer_override: str | None = None) -> Any:
     """Safely populate ``textual_image._terminal.probe_terminal._result`` before widget imports.
 
     Prevents ``termios.error`` crashes when ``stdin`` is redirected (e.g. ``/dev/null``),
-    skips blocking DA1 queries when ``AURA_RENDERER`` is explicit or terminal capabilities
-    are known from env vars, and avoids racing Textual's active ``stdin`` input thread.
+    skips escape-sequence queries when ``AURA_RENDERER`` is explicit, probes the live TTY
+    directly when Textual does not yet own ``stdin``, and falls back to non-blocking
+    environment detection only if a Textual app is already running.
     """
     import textual_image._terminal as ti_terminal
 
@@ -215,28 +217,44 @@ def ensure_terminal_probed(renderer_override: str | None = None) -> Any:
             probe_fn._result = caps
             return caps
 
-        env_caps = detect_terminal_graphics_from_env()
-        if env_caps is not None:
-            sixel, tgp = env_caps
+        if app_running:
+            env_caps = detect_terminal_graphics_from_env()
+            sixel, tgp = env_caps if env_caps is not None else (False, False)
             caps = ti_terminal.TerminalCapabilities(cell_size, sixel=sixel, tgp=tgp)
             probe_fn._result = caps
             return caps
 
-        if app_running:
-            caps = ti_terminal.TerminalCapabilities(cell_size, sixel=False, tgp=False)
-            probe_fn._result = caps
-            return caps
-
+        ti_logger = getattr(ti_terminal, "logger", None) or logging.getLogger(
+            "textual_image._terminal"
+        )
+        old_level = ti_logger.level
         old_timeout = getattr(ti_terminal, "_PROBE_TIMEOUT", 2.0)
+        orig_get_tiocgwinsz = getattr(ti_terminal, "get_tiocgwinsz", None)
+
+        def _safe_get_tiocgwinsz() -> tuple[int, int, int, int]:
+            assert orig_get_tiocgwinsz is not None
+            rows, columns, screen_width, screen_height = orig_get_tiocgwinsz()
+            if rows <= 0 or columns <= 0:
+                raise OSError("TIOCGWINSZ reported zero rows or columns")
+            return rows, columns, screen_width, screen_height
+
         try:
+            ti_logger.setLevel(max(old_level, logging.ERROR))
             ti_terminal._PROBE_TIMEOUT = min(float(old_timeout), 0.25)
+            if callable(orig_get_tiocgwinsz):
+                ti_terminal.get_tiocgwinsz = _safe_get_tiocgwinsz
             return probe_fn()
         except Exception:
+            if hasattr(probe_fn, "_result"):
+                return probe_fn._result
             caps = ti_terminal.TerminalCapabilities(cell_size, sixel=False, tgp=False)
             probe_fn._result = caps
             return caps
         finally:
+            if callable(orig_get_tiocgwinsz):
+                ti_terminal.get_tiocgwinsz = orig_get_tiocgwinsz
             ti_terminal._PROBE_TIMEOUT = old_timeout
+            ti_logger.setLevel(old_level)
 
 
 @lru_cache(maxsize=1)

@@ -63,7 +63,11 @@ from aura.widgets.modals import (
 )
 from aura.widgets.pdf_viewer import PageLayout, PDFViewer, ViewMode
 from aura.widgets.search_dialog import SearchDialog, SearchSelection
-from aura.widgets.tgp_image import drain_tgp_sequences, set_tgp_sync_mode
+from aura.widgets.tgp_image import (
+    drain_tgp_sequences,
+    ensure_terminal_probed,
+    set_tgp_sync_mode,
+)
 from aura.widgets.toc_panel import TOCPanel
 
 _INDEX_BUILDING_MSG = "Building retrieval index..."
@@ -262,6 +266,11 @@ class AuraApp(App):
         self._active_book_path = ""
         self._auto_switched_image_for_cbz = False
         self._toc_entries: list[TOCEntry] = []
+
+    def run(self, *args: Any, **kwargs: Any) -> Any:
+        if not kwargs.get("headless", False):
+            ensure_terminal_probed()
+        return super().run(*args, **kwargs)
 
     def compose(self) -> ComposeResult:
         yield Header()

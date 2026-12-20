@@ -254,6 +254,116 @@ class TestDoctorAndHelpUnits:
         assert "NOT CONFIGURED" in formatted
         assert "Aura Doctor" in buf.getvalue()
 
+    def test_doctor_probes_live_pty_under_generic_term_and_tmux(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        import json
+        import os
+        import select
+        import subprocess
+        import sys
+        import threading
+
+        if sys.platform == "win32":
+            pytest.skip("POSIX pty test")
+        import pty
+
+        stripped_keys = {
+            "AURA_RENDERER",
+            "TERM_PROGRAM",
+            "KITTY_WINDOW_ID",
+            "GHOSTTY_RESOURCES_DIR",
+            "WEZTERM_EXECUTABLE",
+            "WEZTERM_PANE",
+            "ITERM_SESSION_ID",
+            "WT_SESSION",
+            "KONSOLE_VERSION",
+            "KONSOLE_DBUS_SESSION",
+            "ALACRITTY_WINDOW_ID",
+            "VSCODE_PID",
+            "TMUX",
+            "STY",
+            "TEXTUAL_CELL_WIDTH",
+            "TEXTUAL_CELL_HEIGHT",
+        }
+        script = (
+            "import json, sys\n"
+            "from aura.config import AppConfig\n"
+            "from aura.doctor import collect_doctor_report\n"
+            "rep = collect_doctor_report(config=AppConfig())\n"
+            "print('DOC:' + json.dumps(rep['terminal']), file=sys.stderr)\n"
+        )
+
+        def _probe_doctor(extra_env: dict[str, str], reply: bytes) -> dict[str, object]:
+            master, slave = pty.openpty()
+            buf = bytearray()
+            stop = threading.Event()
+
+            def _responder() -> None:
+                replied = False
+                while not stop.is_set():
+                    ready, _, _ = select.select([master], [], [], 0.01)
+                    if not ready:
+                        continue
+                    try:
+                        chunk = os.read(master, 4096)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    if not replied and b"\x1b[c" in buf:
+                        replied = True
+                        os.write(master, reply)
+
+            t = threading.Thread(target=_responder, daemon=True)
+            t.start()
+
+            env = {k: v for k, v in os.environ.items() if k not in stripped_keys}
+            env["HOME"] = str(tmp_path)
+            env["XDG_CONFIG_HOME"] = str(tmp_path / "cfg")
+            env["XDG_DATA_HOME"] = str(tmp_path / "data")
+            env["XDG_CACHE_HOME"] = str(tmp_path / "cache")
+            env["TERM"] = "xterm-256color"
+            env["TERM_PROGRAM"] = ""
+            env.update(extra_env)
+
+            try:
+                proc = subprocess.run(
+                    [sys.executable, "-c", script],
+                    stdin=slave,
+                    stdout=slave,
+                    stderr=subprocess.PIPE,
+                    env=env,
+                    text=True,
+                    timeout=5.0,
+                )
+            finally:
+                stop.set()
+                os.close(slave)
+                t.join(timeout=1.0)
+                os.close(master)
+
+            assert proc.returncode == 0, proc.stderr
+            line = next(ln for ln in proc.stderr.splitlines() if ln.startswith("DOC:"))
+            return json.loads(line[len("DOC:") :])
+
+        tgp_term = _probe_doctor(
+            {"TMUX": "/tmp/tmux-1000/default,99,0"},
+            b"\x1b_Gi=1;OK\x1b\\\x1b[6;22;11t\x1b[?62c",
+        )
+        assert tgp_term["kitty_tgp"] is True
+        assert tgp_term["sixel"] is False
+        assert tgp_term["effective_protocol"] == "Kitty TGP (auto-detected)"
+        assert tgp_term["cell_size"] == "11x22 px"
+
+        sixel_term = _probe_doctor({}, b"\x1b[6;18;9t\x1b[?62;4c")
+        assert sixel_term["sixel"] is True
+        assert sixel_term["kitty_tgp"] is False
+        assert sixel_term["effective_protocol"] == "Sixel (auto-detected)"
+        assert sixel_term["cell_size"] == "9x18 px"
+
     def test_help_screen_key_formatter_and_override_rendering(self) -> None:
         assert format_binding_spec("right,l,space") == "→ / l / Space"
         assert format_binding_spec("ctrl+p") == "Ctrl+P"
