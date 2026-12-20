@@ -67,15 +67,15 @@
 
 ## `v0.2.2`：P1 体验打磨（阅读、搜索与侧边栏高频快赢）
 
-- [ ] **建索引期间解除非全书模式输入锁定与 Embedding 重试兼容**：索引构建期间放开 `Page` / `Chapter` 作用域及 `/summary`、`/vision`、`/translate` 输入；为 Embedding 429 限流补充指数退避等待，并对不支持 `dimensions` 参数的第三方 OpenAI 兼容接口自动降级（`aura/widgets/ai_sidebar.py`、`aura/rag.py`、`aura/embedding.py`）
-- [ ] **目录树跳级修复、加密 PDF 句柄防泄漏与缩窄钳制**：`TOCPanel` 将 `node_stack` 改为记录 `(level, node)` 修复 `1 -> 3` 跳级节点丢失并过滤 `page <= 0` 无效页码；加密 PDF 抛错时关闭 `_doc` 并给出友好提示；终端缩窄时同步钳制 `TOCPanel` 宽度（`aura/widgets/toc_panel.py`、`aura/pdf_engine.py`）
-- [ ] **文件选择器上级导航与隐藏目录过滤**：`FileDialog` 新增 `..` / `Backspace` 返回上级目录、`~` 回主目录及路径输入栏，默认隐藏 `.git` / `.cache` 等点文件与点目录（`aura/widgets/file_dialog.py`）
-- [ ] **页内搜索跨行断词定位、单页多命中遍历与列表高亮保护**：统一搜索与摘要提取的 `TEXT_DEHYPHENATE` 标志，放开每页仅返回 1 处匹配的限制并复用文档句柄，保护 Markdown 无序列表符号 `-` / `*` 不被高亮标记破坏，支持命中结果自动滚入视口（`aura/pdf_engine.py`、`aura/widgets/pdf_viewer.py`）
-- [ ] **图像模式比例修正、`FIT_HEIGHT` 循环、格式切换复位与扫描页引导**：移除 `_compressed_image_target_aspect` 对页面的非等比挤压变形；让 `f` 键循环覆盖 `FIT_PAGE -> FIT_WIDTH -> FIT_HEIGHT`；修复打开 `.cbz` 后再开普通 PDF/EPUB 仍卡在 `IMAGE` 模式的问题；扫描页在文本模式空白时提示按 `v` 切图像模式或用 `/vision`（`aura/widgets/pdf_viewer.py`）
-- [ ] **AI 侧边栏命令参数透传、`Tab` 补全、键盘切换会话与引用区间解析**：为 `/summary`、`/keypoints`、`/quiz` 透传 `{args}` 附加指令；补齐 `#slash-hint` 的 `Tab` 自动补全；让历史会话列表支持键盘焦点切换并突破 10 条硬上限；支持 `[p.12-14]` / `[pp. 12, 15]` 页码区间引用点击及越界校验（`aura/ai_service.py`、`aura/widgets/ai_sidebar.py`）
-- [ ] **TUI 文本选中复制（`y`）、多行摘录编辑与文档链接跳转**：接入 Textual `screen.get_selected_text()` 支持 `y` 复制与 `M` 自动带入选中文本；修复书签标题框按 `Enter` 误提交弹窗的问题，将 `#bookmark-excerpt-input` 升级为多行 `TextArea` 并支持从当前页段落列表键盘勾选摘录；接通文档内 Markdown 链接点击跳转（`aura/widgets/modals.py`、`aura/widgets/pdf_viewer.py`）
-- [ ] **快捷键帮助面板（`?`）、`Ctrl+P` 命令面板、CLI 增强与文档同步**：新增 `?` 快捷键速查弹窗并向 `Ctrl+P` 注册阅读动作/目录/斜杠命令 Provider；CLI 新增 `--page/-p`、`--resume/-r` 与 `--doctor`（整合 `scripts/check_terminal.py`）；在 `README.md` 同步已上线的 `d`/`D` 双页模式、图像连续滚动 `c` 等键位说明（`aura/app.py`、`aura/__main__.py`、`README.md`）
-- [ ] **深色模式图像护眼反色（`i`）与状态栏/目录/搜索实时反馈**：支持 `i` 键切换图像暗色反色/护眼色调；状态栏展示阅读百分比与当前章节名；目录栏显示页码并高亮跟随当前页，搜索弹窗补充实时结果反馈（`aura/pdf_engine.py`、`aura/widgets/toc_panel.py`、`aura/widgets/search_dialog.py`）
+- [x] **建索引期间解除非全书模式输入锁定与 Embedding 重试兼容**：索引构建期间放开 `Page` / `Chapter` 作用域及 `/summary`、`/vision`、`/translate` 输入；为 Embedding 429 限流补充指数退避等待，并对不支持 `dimensions` 参数的第三方 OpenAI 兼容接口自动降级（`aura/widgets/ai_sidebar.py`、`aura/rag.py`、`aura/embedding.py`）
+- [x] **目录树跳级修复、加密 PDF 句柄防泄漏与缩窄钳制**：`TOCPanel` 将 `node_stack` 改为记录 `(level, node)` 修复 `1 -> 3` 跳级节点丢失并过滤 `page <= 0` 无效页码；加密 PDF 抛错时关闭 `_doc` 并给出友好提示；终端缩窄时同步钳制 `TOCPanel` 宽度（`aura/widgets/toc_panel.py`、`aura/pdf_engine.py`）
+- [x] **文件选择器上级导航与隐藏目录过滤**：`FileDialog` 新增 `..` / `Backspace` 返回上级目录、`~` 回主目录及路径输入栏，默认隐藏 `.git` / `.cache` 等点文件与点目录（`aura/widgets/file_dialog.py`）
+- [x] **页内搜索跨行断词定位、单页多命中遍历与列表高亮保护**：统一搜索与摘要提取的 `TEXT_DEHYPHENATE` 标志，放开每页仅返回 1 处匹配的限制并复用文档句柄，保护 Markdown 无序列表符号 `-` / `*` 不被高亮标记破坏，支持命中结果自动滚入视口（`aura/pdf_engine.py`、`aura/widgets/pdf_viewer.py`）
+- [x] **图像模式比例修正、`FIT_HEIGHT` 循环、格式切换复位与扫描页引导**：移除 `_compressed_image_target_aspect` 对页面的非等比挤压变形；让 `f` 键循环覆盖 `FIT_PAGE -> FIT_WIDTH -> FIT_HEIGHT`；修复打开 `.cbz` 后再开普通 PDF/EPUB 仍卡在 `IMAGE` 模式的问题；扫描页在文本模式空白时提示按 `v` 切图像模式或用 `/vision`（`aura/widgets/pdf_viewer.py`）
+- [x] **AI 侧边栏命令参数透传、`Tab` 补全、键盘切换会话与引用区间解析**：为 `/summary`、`/keypoints`、`/quiz` 透传 `{args}` 附加指令；补齐 `#slash-hint` 的 `Tab` 自动补全；让历史会话列表支持键盘焦点切换并突破 10 条硬上限；支持 `[p.12-14]` / `[pp. 12, 15]` 页码区间引用点击及越界校验（`aura/ai_service.py`、`aura/widgets/ai_sidebar.py`）
+- [x] **TUI 文本选中复制（`y`）、多行摘录编辑与文档链接跳转**：接入 Textual `screen.get_selected_text()` 支持 `y` 复制与 `M` 自动带入选中文本；修复书签标题框按 `Enter` 误提交弹窗的问题，将 `#bookmark-excerpt-input` 升级为多行 `TextArea` 并支持从当前页段落列表键盘勾选摘录；接通文档内 Markdown 链接点击跳转（`aura/widgets/modals.py`、`aura/widgets/pdf_viewer.py`）
+- [x] **快捷键帮助面板（`?`）、`Ctrl+P` 命令面板、CLI 增强与文档同步**：新增 `?` 快捷键速查弹窗并向 `Ctrl+P` 注册阅读动作/目录/斜杠命令 Provider；CLI 新增 `--page/-p`、`--resume/-r` 与 `--doctor`（整合 `scripts/check_terminal.py`）；在 `README.md` 同步已上线的 `d`/`D` 双页模式、图像连续滚动 `c` 等键位说明（`aura/app.py`、`aura/__main__.py`、`README.md`）
+- [x] **深色模式图像护眼反色（`i`）与状态栏/目录/搜索实时反馈**：支持 `i` 键切换图像暗色反色/护眼色调；状态栏展示阅读百分比与当前章节名；目录栏显示页码并高亮跟随当前页，搜索弹窗补充实时结果反馈（`aura/pdf_engine.py`、`aura/widgets/toc_panel.py`、`aura/widgets/search_dialog.py`）
 
 ---
 
