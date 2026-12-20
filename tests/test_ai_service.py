@@ -175,12 +175,12 @@ class TestSystemPromptAndMessages:
         assert "Current page: p.1" in prompt
         assert "Current section:" not in prompt
 
-    def test_build_messages_injects_summary_window_page_and_rag_context(self):
+    def test_build_messages_injects_summary_full_active_history_page_and_rag_context(self):
         svc = AIService(AIConfig())
         svc.set_pdf_metadata("book.pdf", 50, "Ch1")
         svc.update_location(page=2, section="Ch1")
 
-        session = _make_session(num_rounds=5)  # 10 messages; window keeps last 6
+        session = _make_session(num_rounds=5)  # 10 active messages; all unsummarized kept
         session.compressed_summary = "Earlier discussion summary."
         svc.bind_session(session)
 
@@ -190,7 +190,7 @@ class TestSystemPromptAndMessages:
             page_context="Full text of page 3.",
         )
 
-        # System prompt + summary + 6 recent + page_context + rag_context + user_input
+        # System prompt + summary + all 10 active history msgs + page_context + rag_context + user_input
         assert messages[0].role == "system"
         assert "Current page: p.3" in messages[0].content
 
@@ -199,18 +199,18 @@ class TestSystemPromptAndMessages:
             content="Previous conversation summary:\nEarlier discussion summary.",
         )
 
-        recent = messages[2:8]
-        assert recent == session.messages[-6:]
+        active_history = messages[2:12]
+        assert active_history == session.messages
 
-        assert messages[8] == ChatMessage(
+        assert messages[12] == ChatMessage(
             role="system",
             content="Current page content (p.3, Ch1):\nFull text of page 3.",
         )
-        assert messages[9] == ChatMessage(
+        assert messages[13] == ChatMessage(
             role="system",
             content="Related content from document:\nChunk A from book.",
         )
-        assert messages[10] == ChatMessage(
+        assert messages[14] == ChatMessage(
             role="user",
             content="What does this mean?",
         )
@@ -317,7 +317,37 @@ class TestSystemPromptAndMessages:
         assert asyncio.run(_run_mid_error()) == "Stream broken"
         assert session.messages == initial_msgs
 
-        # Mid-stream cancellation rolls back user message
+        # 0-token cancellation (before first token) rolls back user message
+        async def _pre_token_slow_acompletion(**kwargs):
+            await asyncio.sleep(5)
+            return _fake_stream_chunks(["never"])
+
+        async def _run_zero_token_cancel():
+            entered = asyncio.Event()
+
+            async def _gated_acompletion(**kwargs):
+                entered.set()
+                return await _pre_token_slow_acompletion(**kwargs)
+
+            with patch("aura.ai_service.acompletion", side_effect=_gated_acompletion):
+
+                async def _consume_zero():
+                    async for _ in svc.stream_response("Cancelled before first token"):
+                        pass
+
+                task = asyncio.create_task(_consume_zero())
+                await entered.wait()
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    return True
+            return False
+
+        assert asyncio.run(_run_zero_token_cancel()) is True
+        assert session.messages == initial_msgs
+
+        # Mid-stream cancellation (after partial tokens) preserves user + partial *[Cancelled]* reply
         async def _slow_acompletion(**kwargs):
             async def _gen():
                 yield SimpleNamespace(
@@ -345,7 +375,11 @@ class TestSystemPromptAndMessages:
             return False
 
         assert asyncio.run(_run_cancel()) is True
-        assert session.messages == initial_msgs
+        assert session.messages == [
+            *initial_msgs,
+            ChatMessage(role="user", content="Cancelled question"),
+            ChatMessage(role="assistant", content="tok1\n\n*[Cancelled]*"),
+        ]
 
 
 class TestMaybeCompress:
@@ -355,15 +389,14 @@ class TestMaybeCompress:
         svc = AIService(AIConfig())
         assert asyncio.run(svc.maybe_compress()) is False
 
-        session = _make_session(num_rounds=5)
+        session = _make_session(num_rounds=4)
         svc.bind_session(session)
-        svc._rounds_since_compress = 4
 
         with patch("aura.ai_service.acompletion", new_callable=AsyncMock) as mock_comp:
             assert asyncio.run(svc.maybe_compress()) is False
             mock_comp.assert_not_called()
 
-        # Exactly keep (6) messages even with >=5 rounds should not compress
+        # Exactly keep (6) messages even with >=5 rounds counter should not compress
         session_short = _make_session(num_rounds=3)
         svc.bind_session(session_short)
         svc._rounds_since_compress = 5

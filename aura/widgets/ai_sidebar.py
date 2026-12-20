@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from contextlib import suppress
+from typing import Any
 
 from textual.app import ComposeResult
 from textual.binding import Binding
@@ -27,13 +28,93 @@ from aura.ai_service import (
 )
 from aura.markup import escape_markup as _escape_markup
 from aura.rag import RetrievedChunk
-from aura.session import ChatSession, SessionSummary, display_session_title
+from aura.session import (
+    ChatSession,
+    SessionSummary,
+    display_session_title,
+    serialize_message_sources,
+)
 
 MIN_WIDTH = 30
 MAX_WIDTH_RATIO = 0.7
 _MIN_VIEWER_WIDTH = 20
 _STREAM_CHUNK_FREEZE_CHARS = 1600
 _STREAM_SINGLE_LINE_MAX_CHARS = 8192
+
+
+def _deserialize_sources(raw_sources: Sequence[dict[str, Any]] | None) -> list[RetrievedChunk]:
+    """Reconstruct RetrievedChunk instances from persisted ChatMessage.sources dicts."""
+    if not raw_sources:
+        return []
+    chunks: list[RetrievedChunk] = []
+    for src in serialize_message_sources(raw_sources):
+        chunks.append(
+            RetrievedChunk(
+                text=str(src["text"]),
+                page_num=int(src["page_num"]),
+                section=str(src["section"]),
+                distance=float(src["distance"]),
+            )
+        )
+    return chunks
+
+
+class CompressedSummaryBanner(Vertical):
+    """Subtle, collapsible banner indicating earlier turns were summarized."""
+
+    DEFAULT_CSS = """
+    CompressedSummaryBanner {
+        width: 100%;
+        height: auto;
+        margin: 0 0 1 0;
+        padding: 0 2;
+        background: $surface-darken-1;
+        border-left: solid $primary;
+    }
+    CompressedSummaryBanner #summary-toggle {
+        width: 100%;
+        height: 1;
+        color: $text-muted;
+    }
+    CompressedSummaryBanner #summary-toggle:hover {
+        color: $accent;
+        text-style: bold;
+    }
+    CompressedSummaryBanner #summary-body {
+        width: 100%;
+        height: auto;
+        display: none;
+        padding: 1 0 0 0;
+        color: $text-muted;
+    }
+    """
+
+    def __init__(self, summary: str) -> None:
+        super().__init__()
+        self._summary = summary.strip()
+        self._expanded = False
+
+    @property
+    def summary_text(self) -> str:
+        return self._summary
+
+    @property
+    def expanded(self) -> bool:
+        return self._expanded
+
+    def _toggle_label(self) -> str:
+        arrow = "▾" if self._expanded else "▸"
+        return f"\\[Earlier conversation summarized] {arrow}"
+
+    def compose(self) -> ComposeResult:
+        yield Static(self._toggle_label(), id="summary-toggle")
+        yield Static(_escape_markup(self._summary), id="summary-body")
+
+    def on_click(self, event: Click) -> None:
+        event.stop()
+        self._expanded = not self._expanded
+        self.query_one("#summary-body", Static).display = self._expanded
+        self.query_one("#summary-toggle", Static).update(self._toggle_label())
 
 
 # ── Chat bubble ──────────────────────────────────────────────────
@@ -844,6 +925,8 @@ class AISidebar(Widget):
         self._ready_for_questions = False
         self._has_document = False
         self._empty_visible = True
+        self._active_session: ChatSession | None = None
+        self._pending_user_bubble: ChatBubble | None = None
         self._current_bubble: _StreamingBubble | None = None
         self._stream_scroll: VerticalScroll | None = None
         self._ai_tokens: list[str] = []
@@ -874,7 +957,9 @@ class AISidebar(Widget):
                 yield Label("Chat 1 ▾", id="session-bar")
                 with Horizontal(id="session-actions"):
                     yield _ToolbarButton("+New", id="session-new-btn", classes="session-action")
-                    yield _ToolbarButton("Rename", id="session-rename-btn", classes="session-action")
+                    yield _ToolbarButton(
+                        "Rename", id="session-rename-btn", classes="session-action"
+                    )
                     yield _ToolbarButton("Del", id="session-del-btn", classes="session-action")
             with Horizontal(id="ai-toolbar"):
                 yield _ToolbarButton("Scope: Book [^S]", id="scope-btn")
@@ -1061,6 +1146,10 @@ class AISidebar(Widget):
     # ── Session picker ───────────────────────────────────────────
 
     def update_session_bar(self, session: ChatSession | None) -> None:
+        if session is None:
+            self._active_session = None
+        elif self._active_session is None or self._active_session.id != session.id:
+            self._active_session = session
         raw_title = (
             display_session_title(session.title, session.book_path) if session else "No session"
         )
@@ -1133,16 +1222,35 @@ class AISidebar(Widget):
             bubble.remove()
         return text
 
+    def _resolve_active_session(self) -> ChatSession | None:
+        if self.is_mounted:
+            app_mgr = getattr(self.app, "_session_mgr", None)
+            app_active = getattr(app_mgr, "active_session", None)
+            if isinstance(app_active, ChatSession):
+                self._active_session = app_active
+                return app_active
+        return self._active_session
+
     def _clear_chat_widgets(self) -> VerticalScroll:
         """Remove all chat message widgets and reset citation/pin state."""
         scroll = self.query_one("#chat-scroll", VerticalScroll)
         to_remove = [
             child
             for child in scroll.children
-            if isinstance(child, (ChatBubble, _StreamingBubble, AiMarkdownBubble, CitationBar))
+            if isinstance(
+                child,
+                (
+                    ChatBubble,
+                    _StreamingBubble,
+                    AiMarkdownBubble,
+                    CitationBar,
+                    CompressedSummaryBanner,
+                ),
+            )
         ]
         if to_remove:
             scroll.remove_children(to_remove)
+        self._pending_user_bubble = None
         self._last_cited_pages = []
         self._citation_cycle_idx = -1
         self._last_assistant_idx = None
@@ -1151,7 +1259,9 @@ class AISidebar(Widget):
     def append_user_message(self, text: str) -> None:
         self._set_empty_state(False)
         scroll = self.query_one("#chat-scroll", VerticalScroll)
-        scroll.mount(self._make_user_bubble(text))
+        bubble = self._make_user_bubble(text)
+        self._pending_user_bubble = bubble
+        scroll.mount(bubble)
         scroll.scroll_end(animate=False)
 
     def begin_ai_response(self, model_name: str = "AI") -> None:
@@ -1193,6 +1303,7 @@ class AISidebar(Widget):
         message_index: int | None = None,
         pinned: bool = False,
     ) -> None:
+        self._pending_user_bubble = None
         text = self._finish_streaming(remove_bubble=True)
         scroll = self.query_one("#chat-scroll", VerticalScroll)
         cited_pages = extract_cited_pages(text)
@@ -1201,6 +1312,16 @@ class AISidebar(Widget):
         scroll.mount(md_bubble)
 
         source_list = list(sources) if sources else []
+        if source_list and message_index is not None:
+            active_session = self._resolve_active_session()
+            if (
+                active_session is not None
+                and 0 <= message_index < len(active_session.messages)
+                and active_session.messages[message_index].role == "assistant"
+            ):
+                active_session.messages[message_index].sources = serialize_message_sources(
+                    source_list
+                )
         if cited_pages or source_list or message_index is not None:
             scroll.mount(
                 CitationBar(
@@ -1227,8 +1348,48 @@ class AISidebar(Widget):
         self._render_status_line()
 
     def end_ai_response_cancelled(self) -> None:
-        """Finalize a partial response after cancellation."""
+        """Finalize a partial response or roll back transient bubbles on 0-token cancel."""
+        if not self._streaming and self._current_bubble is None:
+            return
+        full_text = "".join(self._ai_tokens)
         pending = "".join(self._ai_tokens[self._flushed_token_count :])
+        if not full_text:
+            stream_bubble = self._current_bubble
+            user_bubble = self._pending_user_bubble
+            self._pending_user_bubble = None
+            self._finish_streaming(remove_bubble=True)
+            if user_bubble is not None:
+                with suppress(Exception):
+                    user_bubble.remove()
+            with suppress(NoMatches):
+                scroll = self.query_one("#chat-scroll", VerticalScroll)
+                has_chat_items = any(
+                    child is not stream_bubble
+                    and child is not user_bubble
+                    and not getattr(child, "_pruning", False)
+                    and isinstance(
+                        child,
+                        (
+                            ChatBubble,
+                            _StreamingBubble,
+                            AiMarkdownBubble,
+                            CitationBar,
+                            CompressedSummaryBanner,
+                        ),
+                    )
+                    for child in scroll.children
+                )
+                if not has_chat_items:
+                    self._set_empty_state(True)
+            self._render_status_line()
+            if not self._has_context_info and not (
+                self._ctx_usage and self._ctx_usage.total_tokens > 0
+            ):
+                with suppress(NoMatches):
+                    self.query_one("#status-line", Label).update("[dim]Cancelled[/]")
+            return
+
+        self._pending_user_bubble = None
         bubble = self._current_bubble
         self._finish_streaming(remove_bubble=False)
         if bubble is not None:
@@ -1236,6 +1397,7 @@ class AISidebar(Widget):
         self._render_status_line()
 
     def show_error(self, error: str) -> None:
+        self._pending_user_bubble = None
         self._finish_streaming(remove_bubble=True)
         self._set_empty_state(False)
         scroll = self.query_one("#chat-scroll", VerticalScroll)
@@ -1246,37 +1408,50 @@ class AISidebar(Widget):
 
     def reset_streaming_state(self) -> None:
         """Stop timers and clear any active streaming state cleanly."""
+        self._pending_user_bubble = None
         self._finish_streaming(remove_bubble=True)
         self._render_status_line()
 
     def rebuild_chat(self, session: ChatSession) -> None:
         """Rebuild bubbles from a loaded session's history."""
+        self._active_session = session
         self.reset_streaming_state()
         scroll = self._clear_chat_widgets()
+        has_summary = bool(session.compressed_summary.strip())
 
-        if not session.messages:
+        if not session.messages and not has_summary:
             self._set_empty_state(True)
             return
 
         self._set_empty_state(False)
+        if has_summary:
+            scroll.mount(CompressedSummaryBanner(session.compressed_summary))
         for idx, msg in enumerate(session.messages):
             if msg.role == "user":
                 scroll.mount(self._make_user_bubble(msg.content))
             elif msg.role == "assistant":
                 cited = extract_cited_pages(msg.content)
+                rebuilt_sources = _deserialize_sources(msg.sources)
                 md_bubble = AiMarkdownBubble(linkify_citations(msg.content))
                 scroll.mount(md_bubble)
                 scroll.mount(
                     CitationBar(
                         cited,
-                        [],
+                        rebuilt_sources,
                         message_index=idx,
                         pinned=msg.pinned,
                     )
                 )
                 self._last_assistant_idx = idx
-                if cited:
-                    self._last_cited_pages = cited
+                jump_targets = list(cited)
+                if not jump_targets and rebuilt_sources:
+                    seen_src: set[int] = set()
+                    for chunk in rebuilt_sources:
+                        if chunk.page_num not in seen_src:
+                            seen_src.add(chunk.page_num)
+                            jump_targets.append(chunk.page_num)
+                if jump_targets:
+                    self._last_cited_pages = jump_targets
         scroll.scroll_end(animate=False)
 
     # ── Actions ──────────────────────────────────────────────────
