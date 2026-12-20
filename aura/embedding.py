@@ -45,11 +45,49 @@ def _indexed_sort_key(pair: tuple[int, Any]) -> int:
     return idx if idx is not None else fallback
 
 
+def _is_unsupported_dimensions_error(exc: BaseException) -> bool:
+    """Return True if *exc* indicates the provider rejects the ``dimensions`` parameter."""
+    cls_name = type(exc).__name__
+    if cls_name == "UnsupportedParamsError":
+        return True
+    msg = str(exc).lower()
+    if "dimension" not in msg:
+        return False
+    if isinstance(exc, TypeError) or cls_name == "BadRequestError":
+        return True
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+    if status == 400:
+        return True
+    return any(
+        token in msg
+        for token in (
+            "400",
+            "bad request",
+            "unsupported",
+            "not support",
+            "unknown",
+            "unrecognized",
+            "unexpected",
+            "extra",
+            "not permitted",
+            "not allowed",
+            "invalid",
+        )
+    )
+
+
 class EmbeddingService:
     """Generates embeddings for text using OpenAI or Ollama via LiteLLM."""
 
     def __init__(self, config: EmbeddingConfig) -> None:
         self._config = config
+        self._supports_dimensions: bool = True
+
+    @property
+    def supports_dimensions(self) -> bool:
+        return self._supports_dimensions
 
     async def embed_texts(self, texts: list[str]) -> list[list[float]]:
         """Embed a list of texts, batching automatically."""
@@ -74,7 +112,7 @@ class EmbeddingService:
             raise ValueError("Embedding response contained no data")
         return data[0]["embedding"]
 
-    async def _call(self, inputs: list[str]):
+    async def _call(self, inputs: list[str]) -> Any:
         kwargs: dict[str, Any] = {
             "model": self._config.resolved_model,
             "input": inputs,
@@ -85,6 +123,17 @@ class EmbeddingService:
         api_base = self._config.resolved_api_base
         if api_base:
             kwargs["api_base"] = api_base
-        if self._config.dimension and self._config.provider != "ollama":
+        if (
+            self._supports_dimensions
+            and self._config.dimension
+            and self._config.provider != "ollama"
+        ):
             kwargs["dimensions"] = self._config.dimension
-        return await aembedding(**kwargs)
+        try:
+            return await aembedding(**kwargs)
+        except Exception as exc:
+            if "dimensions" in kwargs and _is_unsupported_dimensions_error(exc):
+                self._supports_dimensions = False
+                kwargs.pop("dimensions", None)
+                return await aembedding(**kwargs)
+            raise

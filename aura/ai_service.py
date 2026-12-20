@@ -90,44 +90,112 @@ class TokenUsage:
         return f"{prefix}{self.total_tokens} tok"
 
 
+_MAX_CITATION_RANGE_SPAN = 20
+_CITATION_SEGMENT_PATTERN = r"(?:pp?\.?\s*)?\d+(?:\s*[-–—]\s*(?:pp?\.?\s*)?\d+)?"
 _CODE_OR_CITATION_RE = re.compile(
-    r"(```[\s\S]*?```|`[^`\n]*`|\[p\.?\s*(\d+)\](?!\())",
+    rf"(```[\s\S]*?```|`[^`\n]*`|\[pp?\.?\s*(\d+(?:\s*[-–—]\s*(?:pp?\.?\s*)?\d+)?(?:\s*,\s*{_CITATION_SEGMENT_PATTERN})*)\](?!\())",
     re.IGNORECASE,
 )
+_CITATION_RANGE_SPLIT_RE = re.compile(r"\s*[-–—]\s*")
+_CITATION_PAGE_PREFIX_RE = re.compile(r"^pp?\.?\s*", re.IGNORECASE)
 _CITATION_HREF_RE = re.compile(r"aura://page/(\d+)")
 
 
-def extract_cited_pages(text: str, max_page: int | None = None) -> list[int]:
-    """Extract unique 0-indexed page numbers from ``[p.N]`` citations outside code blocks."""
+def _is_page_in_bounds(page_0based: int, max_page: int | None) -> bool:
+    if page_0based < 0:
+        return False
+    if max_page is not None and max_page > 0 and page_0based >= max_page:
+        return False
+    return True
+
+
+def _parse_citation_segment(segment: str) -> tuple[int, int] | None:
+    """Parse a single ``12`` or ``12-14`` / ``p.12–14`` segment into 1-based ``(start, end)``."""
+    cleaned = _CITATION_PAGE_PREFIX_RE.sub("", segment.strip())
+    if not cleaned:
+        return None
+    parts = _CITATION_RANGE_SPLIT_RE.split(cleaned, maxsplit=1)
+    start_str = _CITATION_PAGE_PREFIX_RE.sub("", parts[0].strip())
+    if not start_str.isdigit():
+        return None
+    start_1 = int(start_str)
+    if len(parts) == 1:
+        return (start_1, start_1)
+    end_str = _CITATION_PAGE_PREFIX_RE.sub("", parts[1].strip())
+    if not end_str.isdigit():
+        return None
+    end_1 = int(end_str)
+    return (start_1, end_1)
+
+
+def _expand_citation_spec_0based(spec: str, max_page: int | None = None) -> list[int]:
+    """Expand a matched citation body (e.g. ``12-14`` or ``12, p.15``) into 0-based pages."""
     pages: list[int] = []
-    seen: set[int] = set()
-    for match in _CODE_OR_CITATION_RE.finditer(text):
-        num_str = match.group(2)
-        if not num_str:
+    for raw_seg in spec.split(","):
+        parsed = _parse_citation_segment(raw_seg)
+        if parsed is None:
             continue
-        page_1based = int(num_str)
-        if page_1based < 1:
+        start_1, end_1 = parsed
+        if start_1 < 1:
             continue
-        page_0based = page_1based - 1
-        if max_page is not None and page_0based >= max_page:
-            continue
-        if page_0based not in seen:
-            seen.add(page_0based)
-            pages.append(page_0based)
+        if end_1 < start_1:
+            candidates_1based = [start_1] + ([end_1] if end_1 >= 1 else [])
+        elif end_1 - start_1 <= _MAX_CITATION_RANGE_SPAN:
+            candidates_1based = list(range(start_1, end_1 + 1))
+        else:
+            candidates_1based = [start_1]
+        for p1 in candidates_1based:
+            p0 = p1 - 1
+            if _is_page_in_bounds(p0, max_page):
+                pages.append(p0)
     return pages
 
 
-def linkify_citations(text: str) -> str:
-    """Convert inline ``[p.N]`` citations into clickable ``aura://page/N`` Markdown links."""
+def extract_cited_pages(text: str, max_page: int | None = None) -> list[int]:
+    """Extract unique 0-indexed page numbers from ``[p.N]`` / ``[p.A-B]`` / ``[pp. A, B]`` citations."""
+    pages: list[int] = []
+    seen: set[int] = set()
+    for match in _CODE_OR_CITATION_RE.finditer(text):
+        spec = match.group(2)
+        if not spec:
+            continue
+        for page_0based in _expand_citation_spec_0based(spec, max_page=max_page):
+            if page_0based not in seen:
+                seen.add(page_0based)
+                pages.append(page_0based)
+    return pages
+
+
+def linkify_citations(text: str, max_page: int | None = None) -> str:
+    """Convert inline ``[p.N]``, ``[p.A-B]``, and ``[pp. A, B]`` citations into ``aura://page/N`` links."""
 
     def _replace(match: re.Match[str]) -> str:
-        num_str = match.group(2)
-        if not num_str:
+        spec = match.group(2)
+        if not spec:
             return match.group(0)
-        page_1based = int(num_str)
-        if page_1based < 1:
+        raw_segments = [seg.strip() for seg in spec.split(",") if seg.strip()]
+        rendered_parts: list[str] = []
+        any_linked = False
+        for seg in raw_segments:
+            parsed = _parse_citation_segment(seg)
+            if parsed is None:
+                return match.group(0)
+            start_1, end_1 = parsed
+            if start_1 < 1:
+                return match.group(0)
+            start_0 = start_1 - 1
+            if start_1 == end_1:
+                label = f"p.{start_1}"
+            else:
+                label = f"p.{start_1}-{end_1}"
+            if _is_page_in_bounds(start_0, max_page):
+                rendered_parts.append(f"[{label}](aura://page/{start_1})")
+                any_linked = True
+            else:
+                rendered_parts.append(f"[{label}]")
+        if not any_linked:
             return match.group(0)
-        return f"[p.{page_1based}](aura://page/{page_1based})"
+        return ", ".join(rendered_parts)
 
     return _CODE_OR_CITATION_RE.sub(_replace, text)
 
@@ -197,6 +265,9 @@ class SlashCommand:
     needs_page_context: bool = False
     needs_vision: bool = False
     is_local: bool = False
+    accepts_extra_instructions: bool = False
+    requires_args: bool = False
+    usage: str = ""
 
 
 @dataclass
@@ -206,6 +277,10 @@ class ParsedSlashCommand:
     needs_page_context: bool
     needs_vision: bool = False
     is_local: bool = False
+    validation_error: str | None = None
+
+
+SlashCommandResult = ParsedSlashCommand
 
 
 SLASH_COMMANDS: dict[str, SlashCommand] = {
@@ -214,6 +289,7 @@ SLASH_COMMANDS: dict[str, SlashCommand] = {
         description="Summarize current page / section",
         prompt_template="Please provide a concise summary of the following content.",
         needs_page_context=True,
+        accepts_extra_instructions=True,
     ),
     "keypoints": SlashCommand(
         name="keypoints",
@@ -222,6 +298,7 @@ SLASH_COMMANDS: dict[str, SlashCommand] = {
             "Extract the key points from the following content as a bullet-point list."
         ),
         needs_page_context=True,
+        accepts_extra_instructions=True,
     ),
     "translate": SlashCommand(
         name="translate",
@@ -238,6 +315,8 @@ SLASH_COMMANDS: dict[str, SlashCommand] = {
         description="Explain a concept in context",
         prompt_template="Explain the concept of '{args}' based on the current context.",
         needs_page_context=False,
+        requires_args=True,
+        usage="Usage: /explain <concept>",
     ),
     "quiz": SlashCommand(
         name="quiz",
@@ -246,6 +325,7 @@ SLASH_COMMANDS: dict[str, SlashCommand] = {
             "Generate 3-5 quiz questions (with answers) based on the following content."
         ),
         needs_page_context=True,
+        accepts_extra_instructions=True,
     ),
     "vision": SlashCommand(
         name="vision",
@@ -278,11 +358,22 @@ def parse_slash_command(raw_input: str) -> ParsedSlashCommand | None:
         return None
     parts = stripped.split(maxsplit=1)
     cmd_name = parts[0][1:]
-    args = parts[1] if len(parts) > 1 else ""
+    args = parts[1].strip() if len(parts) > 1 else ""
     cmd = SLASH_COMMANDS.get(cmd_name)
     if not cmd:
         return None
+    if cmd.requires_args and not args:
+        return ParsedSlashCommand(
+            name=cmd.name,
+            expanded_prompt="",
+            needs_page_context=cmd.needs_page_context,
+            needs_vision=cmd.needs_vision,
+            is_local=cmd.is_local,
+            validation_error=cmd.usage or f"Usage: /{cmd.name} <args>",
+        )
     expanded = cmd.prompt_template.replace("{args}", args).strip()
+    if args and cmd.accepts_extra_instructions:
+        expanded = f"{expanded}\n\nAdditional instructions: {args}"
     return ParsedSlashCommand(
         name=cmd.name,
         expanded_prompt=expanded,
@@ -295,7 +386,9 @@ def parse_slash_command(raw_input: str) -> ParsedSlashCommand | None:
 def expand_slash_command(raw_input: str) -> str | None:
     """If *raw_input* starts with ``/cmd``, return expanded prompt; else None."""
     parsed = parse_slash_command(raw_input)
-    return parsed.expanded_prompt if parsed else None
+    if parsed is None or parsed.validation_error:
+        return None
+    return parsed.expanded_prompt
 
 
 # ── Compression prompt ───────────────────────────────────────────

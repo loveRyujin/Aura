@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -17,7 +18,7 @@ from litellm.types.utils import Embedding
 import aura.embedding as embedding_mod
 from aura.config import EmbeddingConfig
 from aura.embedding import EmbeddingService
-from aura.rag import RAGService, RetrievedChunk
+from aura.rag import RAGService, RetrievedChunk, _retry_backoff_delay
 from aura.vector_store import VectorStore
 
 
@@ -833,3 +834,216 @@ class TestEmbeddingService:
         assert asyncio.run(svc.embed_query("one")) == [0.5, 0.25]
         assert asyncio.run(svc.embed_query("two")) == [0.5, 0.25]
         assert load_calls == 1
+
+    def test_dimensions_unsupported_fallback_latches_and_preserves_other_errors(self, monkeypatch):
+        class UnsupportedParamsError(Exception):
+            pass
+
+        class BadRequestError(Exception):
+            status_code = 400
+
+        calls: list[dict] = []
+
+        async def _reject_dimensions(**kwargs):
+            calls.append(dict(kwargs))
+            if "dimensions" in kwargs:
+                raise BadRequestError("HTTP 400: Extra inputs are not permitted: dimensions")
+            return SimpleNamespace(data=[{"index": 0, "embedding": [0.1, 0.2, 0.3, 0.4]}])
+
+        monkeypatch.setattr("aura.embedding.aembedding", _reject_dimensions)
+        svc = EmbeddingService(
+            EmbeddingConfig(
+                provider="openai",
+                model="bge-m3",
+                api_key="sk-compat",
+                dimension=1536,
+            )
+        )
+        assert svc.supports_dimensions is True
+
+        vec1 = asyncio.run(svc.embed_query("first"))
+        assert vec1 == [0.1, 0.2, 0.3, 0.4]
+        assert svc.supports_dimensions is False
+        assert len(calls) == 2
+        assert calls[0]["dimensions"] == 1536
+        assert "dimensions" not in calls[1]
+
+        # Next call omits dimensions immediately without a failing request
+        vec2 = asyncio.run(svc.embed_query("second"))
+        assert vec2 == [0.1, 0.2, 0.3, 0.4]
+        assert len(calls) == 3
+        assert "dimensions" not in calls[2]
+
+        # UnsupportedParamsError is also caught
+        calls_u: list[dict] = []
+
+        async def _raise_unsupported(**kwargs):
+            calls_u.append(dict(kwargs))
+            if "dimensions" in kwargs:
+                raise UnsupportedParamsError("param not supported")
+            return SimpleNamespace(data=[{"index": 0, "embedding": [1.0, 2.0]}])
+
+        monkeypatch.setattr("aura.embedding.aembedding", _raise_unsupported)
+        svc_u = EmbeddingService(
+            EmbeddingConfig(provider="openai", model="custom-emb", api_key="sk-1", dimension=512)
+        )
+        assert asyncio.run(svc_u.embed_query("q")) == [1.0, 2.0]
+        assert svc_u.supports_dimensions is False
+        assert len(calls_u) == 2
+
+        # Unrelated BadRequestError must NOT be swallowed
+        async def _unrelated_400(**kwargs):
+            raise BadRequestError("input array must not be empty")
+
+        monkeypatch.setattr("aura.embedding.aembedding", _unrelated_400)
+        svc_err = EmbeddingService(
+            EmbeddingConfig(provider="openai", model="custom-emb", api_key="sk-1", dimension=512)
+        )
+        with pytest.raises(BadRequestError, match="input array"):
+            asyncio.run(svc_err.embed_query("q"))
+        assert svc_err.supports_dimensions is True
+
+    def test_rag_adapts_vector_store_dimension_when_provider_returns_different_dim(
+        self, monkeypatch
+    ):
+        class _Http400Error(Exception):
+            status_code = 400
+
+        async def _compat_aembedding(**kwargs):
+            if "dimensions" in kwargs:
+                raise _Http400Error("Unknown parameter: 'dimensions'")
+            inputs = kwargs["input"]
+            return SimpleNamespace(
+                data=[
+                    {"index": idx, "embedding": [1.0, 0.5, 0.25, float(idx + 1)]}
+                    for idx in range(len(inputs))
+                ]
+            )
+
+        monkeypatch.setattr("aura.embedding.aembedding", _compat_aembedding)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            book_path = Path(tmpdir) / "book.pdf"
+            book_path.write_text("content")
+            db_path = Path(tmpdir) / "compat.db"
+
+            # Pre-populate db_path with default 1536-d vec_chunks schema
+            stale_store = VectorStore(db_path, dimension=1536)
+            stale_store.clear()
+            stale_store.close()
+
+            cfg = EmbeddingConfig(
+                provider="openai",
+                model="bge-m3",
+                api_key="sk-compat",
+                dimension=1536,
+            )
+            rag = RAGService(cfg)
+            rag._db_path = lambda _: db_path
+            engine = FakeEngine(book_path)
+
+            count = asyncio.run(rag.build_index(engine, str(book_path)))
+            status = rag.get_index_status(str(book_path))
+            hits = asyncio.run(rag.retrieve("Paragraph", str(book_path)))
+            rag.close()
+
+            assert count > 0
+            assert status.ready is True
+            assert status.stale is False
+            assert len(hits) > 0
+
+            raw = sqlite3.connect(str(db_path))
+            vec_sql = raw.execute(
+                "SELECT sql FROM sqlite_master WHERE name = 'vec_chunks'"
+            ).fetchone()[0]
+            actual_dim_meta = raw.execute(
+                "SELECT value FROM metadata WHERE key = 'actual_embedding_dimension'"
+            ).fetchone()[0]
+            raw.close()
+            assert "float[4]" in vec_sql
+            assert actual_dim_meta == "4"
+
+
+class TestEmbedBackoffAndCancellation:
+    def test_exponential_backoff_delays_and_time_sleep_vs_cancel_event(self, monkeypatch):
+        assert [_retry_backoff_delay(i) for i in range(6)] == [0.5, 1.0, 2.0, 4.0, 8.0, 8.0]
+
+        recorded_sleeps: list[float] = []
+        monkeypatch.setattr("aura.rag.time.sleep", lambda d: recorded_sleeps.append(d))
+
+        class _RateLimit429(Exception):
+            status_code = 429
+
+        class _RetryThenSucceedEmbedder:
+            def __init__(self) -> None:
+                self.attempts = 0
+
+            async def embed_texts(self, texts: list[str]) -> list[list[float]]:
+                self.attempts += 1
+                if self.attempts <= 3:
+                    raise _RateLimit429("429 Too Many Requests")
+                if self.attempts == 4:
+                    raise ConnectionError("connection reset by peer")
+                return [[1.0, 0.0, 0.0] for _ in texts]
+
+            async def embed_query(self, text: str) -> list[float]:
+                return [1.0, 0.0, 0.0]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            book_path = Path(tmpdir) / "book.pdf"
+            book_path.write_text("test")
+            rag = RAGService(EmbeddingConfig(provider="openai", dimension=3))
+            embedder = _RetryThenSucceedEmbedder()
+            rag._embedder = embedder
+            rag._db_path = lambda _: Path(tmpdir) / "retry.db"
+
+            # Without cancel_event -> uses time.sleep with exponential backoff 0.5, 1.0, 2.0, 4.0
+            count = asyncio.run(rag.build_index(FakeEngine(book_path), str(book_path)))
+            rag.close()
+
+            assert count > 0
+            assert embedder.attempts == 5
+            assert recorded_sleeps == [0.5, 1.0, 2.0, 4.0]
+
+    def test_backoff_sleep_via_cancel_event_wakes_immediately_on_cancel(self):
+        class _Always429Embedder:
+            def __init__(self) -> None:
+                self.attempts = 0
+
+            async def embed_texts(self, texts: list[str]) -> list[list[float]]:
+                self.attempts += 1
+                raise RuntimeError("HTTP 429 rate limit exceeded")
+
+            async def embed_query(self, text: str) -> list[float]:
+                return [1.0, 0.0, 0.0]
+
+        cancel_event = threading.Event()
+
+        def _trigger_cancel_soon() -> None:
+            time.sleep(0.05)
+            cancel_event.set()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            book_path = Path(tmpdir) / "book.pdf"
+            book_path.write_text("test")
+            rag = RAGService(EmbeddingConfig(provider="openai", dimension=3))
+            rag._embedder = _Always429Embedder()
+            rag._db_path = lambda _: Path(tmpdir) / "cancel_backoff.db"
+
+            timer_thread = threading.Thread(target=_trigger_cancel_soon, daemon=True)
+            start = time.monotonic()
+            timer_thread.start()
+            count = asyncio.run(
+                rag.build_index(
+                    FakeEngine(book_path),
+                    str(book_path),
+                    cancel_event=cancel_event,
+                )
+            )
+            elapsed = time.monotonic() - start
+            timer_thread.join(timeout=1.0)
+            rag.close()
+
+            assert count == 0
+            # Backoff delay is 0.5s+, but cancel_event.set() at 50ms wakes immediately!
+            assert elapsed < 0.35
