@@ -15,13 +15,14 @@ import math
 import os
 import re
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import nullcontext, suppress
 from enum import Enum
 from functools import lru_cache, partial
 from typing import TYPE_CHECKING, Any, cast
 
 from PIL import Image as PILImage
+from rich.markup import escape as escape_markup
 from textual.actions import SkipAction
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, ScrollableContainer, Vertical
@@ -34,8 +35,9 @@ from textual.reactive import reactive
 from textual.scrollbar import ScrollDown, ScrollLeft, ScrollRight, ScrollTo, ScrollUp
 from textual.widget import Widget
 from textual.widgets import Label, Markdown, Static
+from textual.widgets._markdown import MarkdownBlock
 
-from aura.pdf_engine import PDFEngine
+from aura.pdf_engine import RECOLOR_MODES, PDFEngine, recolor_page_image
 from aura.widgets.tgp_image import (
     encode_pil_png_base64,
     ensure_terminal_probed,
@@ -134,17 +136,26 @@ def __getattr__(name: str) -> Any:
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-def _renderer_label() -> str:
-    ti_cls = _get_ti_image_class()
-    if getattr(ti_cls, "is_fast_tgp", False) or is_tgp_image_class(ti_cls):
+def _renderer_label(ti_cls: type[Any] | None = None) -> str:
+    cls = _get_ti_image_class() if ti_cls is None else ti_cls
+    if getattr(cls, "is_fast_tgp", False) or is_tgp_image_class(cls):
         return "TGP"
     if (
-        getattr(ti_cls, "is_optimized_sixel", False)
-        or is_sixel_image_class(ti_cls)
-        or "sixel" in getattr(ti_cls, "__module__", "")
+        getattr(cls, "is_optimized_sixel", False)
+        or is_sixel_image_class(cls)
+        or "sixel" in getattr(cls, "__module__", "").lower()
     ):
         return "SIXEL"
-    return "IMG"
+    renderable_mod = getattr(getattr(cls, "_Renderable", None), "__module__", "").lower()
+    mro_names = " ".join(
+        f"{getattr(base, '__module__', '')}.{getattr(base, '__name__', '')}".lower()
+        for base in getattr(cls, "__mro__", (cls,))
+    )
+    if "halfcell" in renderable_mod or "halfcell" in mro_names:
+        return "HALFCELL"
+    if "unicode" in renderable_mod or "unicode" in mro_names:
+        return "UNICODE"
+    return "UNICODE"
 
 
 class _LazyPDFImage(Widget):
@@ -349,10 +360,30 @@ _MD_PROTECT_RE = re.compile(
     r"|<(?i:https?://|mailto:)[^>\n]+>"
     r"|\]\((?:[^()\n]|\([^)\n]*\))*\)"
     r"|^[ \t]*#{1,6}(?:[ \t]+|$)"
-    r"|^[ \t]*(?:>[ \t]*)+"
+    r"|^[ \t]*(?:>[ \t]*)+(?:(?:[-*+]|\d+[.)])[ \t]+)?"
+    r"|^[ \t]*(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$"
+    r"|^[ \t]*(?:[-*+]|\d+[.)])[ \t]+"
     r"|^(?=[ \t|:-]*\|)(?=[ \t|:-]*-)[ \t|:-]+$",
     re.MULTILINE,
 )
+
+_SCANNED_PAGE_HINT = (
+    "> *No extractable text on this page — press `v` for Image Mode or ask AI with `/vision`.*"
+)
+_INTERNAL_PAGE_HREF_RE = re.compile(
+    r"^(?:#(?:page[=:_.-]?|p[=:_.-]?)?|page:(?://)?)(\d+)(?:[&#?].*)?$",
+    re.IGNORECASE,
+)
+_PAGE_SEP_LINE_RE = re.compile(r"^[ \t]*---[ \t]*Page[ \t]+\d+(?:[ \t]*/[ \t]*\d+)?[ \t]*---[ \t]*$")
+_HR_LINE_RE = re.compile(r"^[ \t]*(?:[-*_][ \t]*){3,}$")
+_CHAPTER_TITLE_MAX_LEN = 28
+
+
+def _truncate_chapter_title(title: str, max_len: int = _CHAPTER_TITLE_MAX_LEN) -> str:
+    clean = " ".join(title.split())
+    if not clean or len(clean) <= max_len:
+        return clean
+    return clean[: max(1, max_len - 1)].rstrip() + "…"
 
 
 def _wrap_highlight_segment(text: str) -> str:
@@ -428,14 +459,20 @@ class PageIndicator(Static):
     zoom_label = reactive("FIT-P")
     text_width_label = reactive("FIT")
     search_status = reactive("")
+    chapter_title: reactive[str] = reactive("")
+    recolor_mode: reactive[str] = reactive("none")
 
     def render(self) -> str:
         if self.total == 0:
             return "No file loaded"
+        eff_end = self.end_page if self.end_page > self.page else self.page
+        pct = min(100, max(0, round(((eff_end + 1) / self.total) * 100)))
         if self.end_page > self.page:
-            page_part = f"Pages {self.page + 1}-{self.end_page + 1}/{self.total}"
+            page_part = f"Pages {self.page + 1}-{self.end_page + 1}/{self.total} ({pct}%)"
         else:
-            page_part = f"Page {self.page + 1}/{self.total}"
+            page_part = f"Page {self.page + 1}/{self.total} ({pct}%)"
+        chapter = _truncate_chapter_title(self.chapter_title)
+        chapter_part = f"  {escape_markup(chapter)}" if chapter else ""
         if self.mode == ViewMode.TEXT:
             mode_label = f"TXT {self.text_width_label}" if self.text_width_label else "TXT"
             hint = "[v]view [d]spread [c]scroll"
@@ -443,13 +480,16 @@ class PageIndicator(Static):
             zoom = f" {self.zoom_label}" if self.zoom_label else ""
             mode_label = f"{_renderer_label()}{zoom}"
             hint = "[v]view [d]spread [c]scroll [f]fit"
+        recolor_part = (
+            f"  [{self.recolor_mode.upper()}]" if self.recolor_mode in ("dark", "sepia") else ""
+        )
         scroll_label = "SCROLL" if self.scroll_mode == ScrollMode.CONTINUOUS else "PAGE"
         layout_part = f"  [{self.layout_label}]" if self.layout_label else ""
         bookmark_label = "  BM" if self.bookmarked else ""
         search_label = f"  {self.search_status}" if self.search_status else ""
         return (
-            f" {page_part}"
-            f"  [{mode_label}]{layout_part}  [{scroll_label}]"
+            f" {page_part}{chapter_part}"
+            f"  [{mode_label}]{recolor_part}{layout_part}  [{scroll_label}]"
             f"{bookmark_label}{search_label}"
             f"  {hint} "
         )
@@ -733,6 +773,7 @@ class PDFViewer(Widget):
         self._loaded_pages: set[int] = set()
         self._loading_pages: set[int] = set()
         self._page_widgets: dict[int, tuple[Static, Widget]] = {}
+        self._page_raw_images: dict[int, Any] = {}
         self._page_cell_sizes: dict[int, tuple[int, int]] = {}
         self._pending_removals: list[tuple[AwaitRemove, tuple[Widget, ...]]] = []
         self._pending_refresh_events: list[asyncio.Event] = []
@@ -764,6 +805,7 @@ class PDFViewer(Widget):
         self._pending_resize_width: int = 0
         self._last_viewport_height: int = 0
         self._last_image_size: tuple[int, int] = (0, 0)
+        self._last_raw_image: Any = None
         self._last_image_aspect: float | None = None
         self._last_rendered_pages: tuple[int, ...] = ()
         self._reset_scroll_on_image_render: bool = True
@@ -781,6 +823,8 @@ class PDFViewer(Widget):
         self._text_width_ratio: float = 0.8
         self._zoom_mode: ZoomMode = ZoomMode.FIT_PAGE
         self._zoom_scale: float = 1.0
+        self._image_recolor: str = "none"
+        self._chapter_title: str = ""
         self._last_effective_layout: PageLayout = PageLayout.SINGLE
         self._back_stack: list[int] = []
         self._forward_stack: list[int] = []
@@ -834,6 +878,8 @@ class PDFViewer(Widget):
         self._continuous_res_seq += 1
         for pair in list(self._page_widgets.values()):
             self._release_dynamic_widget(pair[1])
+        self._page_raw_images.clear()
+        self._last_raw_image = None
         if self._scroll_timer is not None:
             self._scroll_timer.stop()
             self._scroll_timer = None
@@ -990,6 +1036,83 @@ class PDFViewer(Widget):
             regex=self._search_regex,
         )
 
+    def _format_display_markdown(self, markdown: str) -> str:
+        """Return Markdown for display, showing a scanned-page hint when blank."""
+        if not markdown.strip() and self._engine is not None and self._engine.page_count > 0:
+            return _SCANNED_PAGE_HINT
+        return self._apply_search_highlight(markdown)
+
+    @staticmethod
+    def _prepare_display_image(raw_img: Any, recolor_mode: str, *, preencode: bool = False) -> Any:
+        """Apply active LUT recolor mode (and optional fast-TGP PNG pre-encode) to *raw_img*."""
+        img = (
+            recolor_page_image(raw_img, recolor_mode)
+            if isinstance(raw_img, PILImage.Image)
+            else raw_img
+        )
+        if preencode and isinstance(img, PILImage.Image):
+            encode_pil_png_base64(img)
+        return img
+
+    @property
+    def image_recolor(self) -> str:
+        return self._image_recolor
+
+    @image_recolor.setter
+    def image_recolor(self, mode: str) -> None:
+        self.set_image_recolor(mode)
+
+    def set_image_recolor(self, mode: str) -> None:
+        """Set active image recolor mode ('none' | 'dark' | 'sepia') and refresh active images."""
+        normalized = str(mode).strip().lower()
+        if normalized not in RECOLOR_MODES:
+            normalized = "none"
+        if normalized == self._image_recolor:
+            self._sync_indicators()
+            return
+        self._image_recolor = normalized
+        self._sync_indicators()
+        if (
+            not self.is_mounted
+            or not self._engine
+            or self._engine.page_count <= 0
+            or self.view_mode != ViewMode.IMAGE
+        ):
+            return
+        preencode = bool(getattr(_get_ti_image_class(), "is_fast_tgp", False))
+        if self.effective_scroll_mode == ScrollMode.CONTINUOUS:
+            for p, (_, widget) in list(self._page_widgets.items()):
+                raw_img = self._page_raw_images.get(p)
+                if raw_img is not None and widget.parent is not None:
+                    cast(Any, widget).image = self._prepare_display_image(
+                        raw_img, normalized, preencode=preencode
+                    )
+            return
+        try:
+            img_widget = self.query_one("#pdf-image", _LazyPDFImage)
+        except NoMatches:
+            return
+        if self._last_raw_image is not None and self._last_rendered_pages == self.get_visible_pages():
+            img_widget.image = self._prepare_display_image(
+                self._last_raw_image, normalized, preencode=preencode
+            )
+        elif img_widget.display:
+            self._schedule_image_render()
+
+    def cycle_image_recolor(self) -> str:
+        """Cycle image recolor mode ('none' -> 'dark' -> 'sepia' -> 'none') and return new mode."""
+        idx = RECOLOR_MODES.index(self._image_recolor) if self._image_recolor in RECOLOR_MODES else 0
+        next_mode = RECOLOR_MODES[(idx + 1) % len(RECOLOR_MODES)]
+        self.set_image_recolor(next_mode)
+        return self._image_recolor
+
+    def set_chapter_title(self, title: str) -> None:
+        """Update active TOC chapter title shown in PageIndicator (truncated cleanly)."""
+        self._chapter_title = _truncate_chapter_title(title)
+        if self.is_mounted:
+            with suppress(NoMatches):
+                self.query_one(PageIndicator).chapter_title = self._chapter_title
+
     def get_visible_pages(self) -> tuple[int, ...]:
         """Return 0-indexed page numbers currently shown in the viewport."""
         if not self._engine or self._engine.page_count <= 0:
@@ -1037,6 +1160,8 @@ class PDFViewer(Widget):
             "fit-height": ZoomMode.FIT_HEIGHT,
         }
         self._default_zoom_mode = fit_map.get(ui_config.image_fit, ZoomMode.FIT_PAGE)
+        raw_recolor = str(getattr(ui_config, "image_recolor", self._image_recolor)).strip().lower()
+        self._image_recolor = raw_recolor if raw_recolor in RECOLOR_MODES else "none"
 
         self._text_width_mode = self._default_text_width_mode
         self._text_width_ratio = self._default_text_width_ratio
@@ -1247,37 +1372,7 @@ class PDFViewer(Widget):
         *,
         visible: tuple[int, ...] | None = None,
     ) -> float | None:
-        """Return target width/height ratio for horizontally compressed 1P/2P IMAGE view."""
-        if (
-            self.view_mode != ViewMode.IMAGE
-            or self.effective_scroll_mode == ScrollMode.CONTINUOUS
-            or self._zoom_mode not in (ZoomMode.FIT_PAGE, ZoomMode.FIT_WIDTH)
-            or cols <= 0
-            or rows <= 0
-        ):
-            return None
-        vis = self.get_visible_pages() if visible is None else visible
-        if len(vis) not in (1, 2):
-            return None
-        try:
-            avail_cols = self._stable_image_cols(cols, self.query_one("#pdf-scroll"))
-        except Exception:
-            avail_cols = cols
-        avail_cols = min(avail_cols, self._MAX_TGP_CELLS)
-        avail_rows = min(rows, self._MAX_TGP_CELLS)
-        if avail_cols <= 0 or avail_rows <= 0:
-            return None
-        box_ar = avail_cols / (avail_rows * self._get_cell_aspect_ratio())
-        if len(vis) == 2:
-            base_ar = self._natural_visible_aspect_ratio(vis)
-            render_w = self._compressed_boosted_render_width(vis, rows, base_ar, cols=cols)
-            natural_ar = self._natural_visible_aspect_ratio(vis, total_width=render_w)
-            rounded_ar = round(box_ar, 4)
-            return rounded_ar if rounded_ar < natural_ar else None
-        natural_ar = self._natural_visible_aspect_ratio(vis)
-        if box_ar < natural_ar:
-            rounded_ar = round(max(box_ar, natural_ar * self._SINGLE_IMAGE_MIN_SQUEEZE), 4)
-            return rounded_ar if rounded_ar < natural_ar else None
+        """Return None so rendered pages always preserve their true natural aspect ratio."""
         return None
 
     def _effective_image_zoom_scale(self) -> float:
@@ -1801,11 +1896,10 @@ class PDFViewer(Widget):
     ) -> None:
         preencode = bool(getattr(_get_ti_image_class(), "is_fast_tgp", False))
 
-        def _render_one(page_num: int) -> Any:
-            img = engine.render_page_image(page_num, render_width)
-            if preencode and isinstance(img, PILImage.Image):
-                encode_pil_png_base64(img)
-            return img
+        def _render_one(page_num: int, mode: str) -> tuple[Any, str, Any]:
+            raw_img = engine.render_page_image(page_num, render_width)
+            disp_img = self._prepare_display_image(raw_img, mode, preencode=preencode)
+            return raw_img, mode, disp_img
 
         visited: set[int] = set()
         queue = list(pages)
@@ -1824,11 +1918,12 @@ class PDFViewer(Widget):
             existing = getattr(pair[1], "image", None)
             if existing is not None and getattr(existing, "width", 0) == render_width:
                 continue
+            req_mode = self._image_recolor
             try:
                 if engine.is_image_cached(p, render_width):
-                    pil_img = _render_one(p)
+                    raw_img, used_mode, pil_img = _render_one(p, req_mode)
                 else:
-                    pil_img = await asyncio.to_thread(_render_one, p)
+                    raw_img, used_mode, pil_img = await asyncio.to_thread(_render_one, p, req_mode)
             except Exception:
                 if self._engine is not engine or getattr(engine, "_closed", False):
                     return
@@ -1839,6 +1934,11 @@ class PDFViewer(Widget):
                 return
             pair = self._page_widgets.get(p)
             if pair is not None and pair[1].parent is not None:
+                if used_mode != self._image_recolor:
+                    pil_img = self._prepare_display_image(
+                        raw_img, self._image_recolor, preencode=preencode
+                    )
+                self._page_raw_images[p] = raw_img
                 cast(Any, pair[1]).image = pil_img
             if not queue:
                 anchor = self.current_page
@@ -1886,6 +1986,8 @@ class PDFViewer(Widget):
         indicator.total = total
         indicator.mode = self.view_mode
         indicator.scroll_mode = self.effective_scroll_mode
+        indicator.chapter_title = self._chapter_title
+        indicator.recolor_mode = self._image_recolor
 
         if self.page_layout == PageLayout.SINGLE:
             indicator.layout_label = "1P"
@@ -2084,6 +2186,7 @@ class PDFViewer(Widget):
         img_widget = self.query_one("#pdf-image", _LazyPDFImage)
         img_widget.display = False
         img_widget.flush_retired()
+        self._last_raw_image = None
 
     def show_loading(self, message: str = "Loading PDF...") -> None:
         """Show immediate loading state while a PDF opens off the UI thread."""
@@ -2140,6 +2243,7 @@ class PDFViewer(Widget):
         self._last_continuous_render_width = 0
         self._last_viewport_height = 0
         self._last_image_size = (0, 0)
+        self._last_raw_image = None
         self._last_image_aspect = None
         self._last_rendered_pages = ()
         self._pinned_scroll_target = None
@@ -2150,6 +2254,7 @@ class PDFViewer(Widget):
         self._text_width_ratio = self._default_text_width_ratio
         self._zoom_mode = self._default_zoom_mode
         self._zoom_scale = 1.0
+        self._chapter_title = ""
         self._search_query = ""
         self._search_case_sensitive = False
         self._search_regex = False
@@ -2168,6 +2273,8 @@ class PDFViewer(Widget):
 
         indicator = self.query_one(PageIndicator)
         indicator.search_status = ""
+        indicator.chapter_title = ""
+        indicator.recolor_mode = self._image_recolor
         self.current_page = target
         self._rebuild()
 
@@ -2335,6 +2442,65 @@ class PDFViewer(Widget):
 
     # ── Paginated helpers ────────────────────────────────────────
 
+    def _scroll_markdown_to_first_match(self, md_widgets: Sequence[Widget]) -> bool:
+        """Scroll to the first leaf MarkdownBlock matching the active search query."""
+        if not self._search_query or not self.is_mounted:
+            return False
+        pattern = _compile_search_pattern(
+            self._search_query,
+            self._search_case_sensitive,
+            self._search_regex,
+        )
+        if pattern is None:
+            return False
+        try:
+            scroll = self.query_one("#pdf-scroll")
+        except Exception:
+            return False
+        for md_w in md_widgets:
+            if not isinstance(md_w, Markdown) or not md_w.is_mounted or not md_w.display:
+                continue
+            for block in md_w.query(MarkdownBlock):
+                if any(isinstance(child, MarkdownBlock) for child in block.children):
+                    continue
+                content = getattr(block, "_content", None)
+                plain = getattr(content, "plain", "") if content is not None else ""
+                if not plain:
+                    plain = str(getattr(block, "source", "") or "")
+                if plain and pattern.search(plain):
+                    self._compensating_scroll = True
+                    try:
+                        scroll.scroll_to_widget(
+                            block,
+                            top=False,
+                            animate=False,
+                            immediate=True,
+                        )
+                    finally:
+                        self._compensating_scroll = False
+                    return True
+        return False
+
+    async def _scroll_paginated_search_after_update(
+        self,
+        awaitables: list[Any],
+        targets: tuple[Markdown, ...],
+        seq: int,
+        query: str,
+    ) -> None:
+        for aw in awaitables:
+            with suppress(Exception):
+                await aw
+        if (
+            seq != self._text_render_seq
+            or self._search_query != query
+            or not self.is_mounted
+            or self.view_mode != ViewMode.TEXT
+            or self.effective_scroll_mode != ScrollMode.PAGINATED
+        ):
+            return
+        self.call_after_refresh(lambda: self._scroll_markdown_to_first_match(targets))
+
     def _apply_paginated_text(
         self,
         pages: tuple[int, ...],
@@ -2342,6 +2508,8 @@ class PDFViewer(Widget):
         total: int,
     ) -> None:
         """Apply rendered (and highlighted) markdown to single or spread widgets."""
+        awaitables: list[Any] = []
+        targets: tuple[Markdown, ...]
         if len(pages) == 2:
             self.query_one("#spread-left-sep", Static).update(
                 f"── Page {pages[0] + 1} / {total} ──"
@@ -2349,15 +2517,22 @@ class PDFViewer(Widget):
             self.query_one("#spread-right-sep", Static).update(
                 f"── Page {pages[1] + 1} / {total} ──"
             )
-            self.query_one("#pdf-spread-left", Markdown).update(
-                self._apply_search_highlight(markdowns[0])
-            )
-            self.query_one("#pdf-spread-right", Markdown).update(
-                self._apply_search_highlight(markdowns[1])
-            )
+            left_md = self.query_one("#pdf-spread-left", Markdown)
+            right_md = self.query_one("#pdf-spread-right", Markdown)
+            awaitables.append(left_md.update(self._format_display_markdown(markdowns[0])))
+            awaitables.append(right_md.update(self._format_display_markdown(markdowns[1])))
+            targets = (left_md, right_md)
         else:
-            self.query_one("#pdf-content", Markdown).update(
-                self._apply_search_highlight(markdowns[0])
+            single_md = self.query_one("#pdf-content", Markdown)
+            awaitables.append(single_md.update(self._format_display_markdown(markdowns[0])))
+            targets = (single_md,)
+        if self._search_query and (app := self._get_app()) is not None:
+            app.run_worker(
+                self._scroll_paginated_search_after_update(
+                    awaitables, targets, self._text_render_seq, self._search_query
+                ),
+                exclusive=True,
+                group="pdf-search-scroll",
             )
 
     def _show_paginated_page(self) -> None:
@@ -2440,6 +2615,7 @@ class PDFViewer(Widget):
         self._loaded_pages.clear()
         self._loading_pages.clear()
         self._page_widgets.clear()
+        self._page_raw_images.clear()
         self._page_cell_sizes.clear()
         self._pending_scroll_target = None
         self._pinned_scroll_target = None
@@ -2593,7 +2769,7 @@ class PDFViewer(Widget):
             )
             sep_widget.styles.width = single_width
             batch.append(sep_widget)
-            rendered = self._apply_search_highlight(md)
+            rendered = self._format_display_markdown(md)
             md_widget = Markdown(
                 rendered,
                 id=f"page-{p}",
@@ -2711,9 +2887,11 @@ class PDFViewer(Widget):
                             self._compensating_scroll = True
                             try:
                                 pair[0].scroll_visible(top=True, animate=False, immediate=True)
-                                self._pin_scroll_page(target)
                             finally:
                                 self._compensating_scroll = False
+                            if self._search_query:
+                                self._scroll_markdown_to_first_match((pair[1],))
+                            self._pin_scroll_page(target)
 
                 if not await self._run_after_refresh(_scroll_later):
                     if self._pending_scroll_target == scroll_to:
@@ -2809,9 +2987,11 @@ class PDFViewer(Widget):
                         )
                         cached_img: Any = None
                         if engine.is_image_cached(p, render_width):
-                            cached_img = engine.render_page_image(p, render_width)
-                            if preencode and isinstance(cached_img, PILImage.Image):
-                                encode_pil_png_base64(cached_img)
+                            raw_cached = engine.render_page_image(p, render_width)
+                            self._page_raw_images[p] = raw_cached
+                            cached_img = self._prepare_display_image(
+                                raw_cached, self._image_recolor, preencode=preencode
+                            )
                         sep_w = Static(
                             f"── Page {p + 1} / {total_pages} ──",
                             id=f"sep-{p}",
@@ -2854,6 +3034,7 @@ class PDFViewer(Widget):
                                 pair = self._page_widgets.get(p)
                                 if pair is not None and pair[0] in batch_set:
                                     self._page_widgets.pop(p, None)
+                                    self._page_raw_images.pop(p, None)
                                     self._page_cell_sizes.pop(p, None)
                                     self._loaded_pages.discard(p)
                             return
@@ -2953,11 +3134,10 @@ class PDFViewer(Widget):
                 key=lambda p: (abs(p - anchor), p),
             )
 
-            def _render_single(page_num: int, rw: int) -> Any:
-                img = engine.render_page_image(page_num, rw)
-                if preencode and isinstance(img, PILImage.Image):
-                    encode_pil_png_base64(img)
-                return img
+            def _render_single(page_num: int, rw: int, mode: str) -> tuple[Any, str, Any]:
+                raw_img = engine.render_page_image(page_num, rw)
+                disp_img = self._prepare_display_image(raw_img, mode, preencode=preencode)
+                return raw_img, mode, disp_img
 
             for p in uncached_pages:
                 if self._is_continuous_load_stale(engine, seq, ViewMode.IMAGE):
@@ -2968,8 +3148,11 @@ class PDFViewer(Widget):
                 cur_cols, _ = self._viewport_dimensions()
                 target_cols = cur_cols if cur_cols > 0 else cols
                 cur_rw = self._get_image_render_width(spread=False, cols=target_cols)
+                req_mode = self._image_recolor
                 try:
-                    pil_img = await asyncio.to_thread(_render_single, p, cur_rw)
+                    raw_img, used_mode, pil_img = await asyncio.to_thread(
+                        _render_single, p, cur_rw, req_mode
+                    )
                 except Exception:
                     if self._engine is not engine or getattr(engine, "_closed", False):
                         return
@@ -2988,6 +3171,11 @@ class PDFViewer(Widget):
                         and getattr(existing_img, "width", 0) == now_rw
                         and cur_rw != now_rw
                     ):
+                        if used_mode != self._image_recolor:
+                            pil_img = self._prepare_display_image(
+                                raw_img, self._image_recolor, preencode=preencode
+                            )
+                        self._page_raw_images[p] = raw_img
                         cast(Any, pair[1]).image = pil_img
 
             self._evict_far_pages()
@@ -3090,6 +3278,7 @@ class PDFViewer(Widget):
         top_image_fallback_height = 0
         for p in to_evict:
             pair = self._page_widgets.pop(p, None)
+            self._page_raw_images.pop(p, None)
             cell_size = self._page_cell_sizes.pop(p, None)
             if pair is not None:
                 widgets.extend(pair)
@@ -3395,28 +3584,28 @@ class PDFViewer(Widget):
 
             ti_cls = _get_ti_image_class()
             preencode = bool(getattr(ti_cls, "is_fast_tgp", False))
+            req_mode = self._image_recolor
 
-            def _render_and_prepare() -> Any:
+            def _render_and_prepare() -> tuple[Any, str, Any]:
                 if is_spread:
                     if target_aspect is not None:
-                        img = engine.render_spread_image(
+                        raw = engine.render_spread_image(
                             visible[0], visible[1], render_width, target_aspect=target_aspect
                         )
                     else:
-                        img = engine.render_spread_image(visible[0], visible[1], render_width)
+                        raw = engine.render_spread_image(visible[0], visible[1], render_width)
                 else:
                     if target_aspect is not None:
-                        img = engine.render_page_image(
+                        raw = engine.render_page_image(
                             visible[0], render_width, target_aspect=target_aspect
                         )
                     else:
-                        img = engine.render_page_image(visible[0], render_width)
-                if preencode and isinstance(img, PILImage.Image):
-                    encode_pil_png_base64(img)
-                return img
+                        raw = engine.render_page_image(visible[0], render_width)
+                disp = self._prepare_display_image(raw, req_mode, preencode=preencode)
+                return raw, req_mode, disp
 
             try:
-                pil_img = await asyncio.to_thread(_render_and_prepare)
+                raw_img, used_mode, pil_img = await asyncio.to_thread(_render_and_prepare)
             except Exception:
                 if self._engine is not engine or getattr(engine, "_closed", False):
                     return
@@ -3430,6 +3619,12 @@ class PDFViewer(Widget):
                 or self.get_visible_pages() != visible
             ):
                 return
+
+            if used_mode != self._image_recolor:
+                pil_img = self._prepare_display_image(
+                    raw_img, self._image_recolor, preencode=preencode
+                )
+            self._last_raw_image = raw_img
 
             if cols > 0:
                 self._last_image_width = cols
@@ -3860,6 +4055,8 @@ class PDFViewer(Widget):
             if self._get_app() is None:
                 return
 
+            recolor_mode = self._image_recolor
+
             def _prefetch_image() -> None:
                 if spread_right_page is not None:
                     if target_aspect is not None:
@@ -3879,6 +4076,7 @@ class PDFViewer(Widget):
                     img = engine.render_page_image(page_num, render_width)
                 if (
                     preencode
+                    and recolor_mode == "none"
                     and getattr(_get_ti_image_class(), "is_fast_tgp", False)
                     and isinstance(img, PILImage.Image)
                 ):
@@ -4257,6 +4455,8 @@ class PDFViewer(Widget):
 
         if self._zoom_mode == ZoomMode.FIT_PAGE:
             self._zoom_mode = ZoomMode.FIT_WIDTH
+        elif self._zoom_mode == ZoomMode.FIT_WIDTH:
+            self._zoom_mode = ZoomMode.FIT_HEIGHT
         else:
             self._zoom_mode = ZoomMode.FIT_PAGE
         self._zoom_scale = 1.0
@@ -4324,9 +4524,11 @@ class PDFViewer(Widget):
             self._compensating_scroll = True
             try:
                 pair[0].scroll_visible(top=True, animate=False, immediate=True)
-                self._pin_scroll_page(page)
             finally:
                 self._compensating_scroll = False
+            if self.view_mode == ViewMode.TEXT and self._search_query:
+                self._scroll_markdown_to_first_match((pair[1],))
+            self._pin_scroll_page(page)
         if self.view_mode == ViewMode.IMAGE:
             min_loaded = min(self._loaded_pages)
             max_loaded = max(self._loaded_pages)
@@ -4356,3 +4558,37 @@ class PDFViewer(Widget):
             return self._engine.get_page_markdown(visible[0])
         parts = [f"--- Page {p + 1} ---\n{self._engine.get_page_markdown(p)}" for p in visible]
         return "\n\n".join(parts)
+
+    def get_current_page_paragraphs(self) -> list[str]:
+        """Return clean, non-empty paragraphs from currently visible page(s)."""
+        raw = self.get_current_text()
+        if not raw or not raw.strip():
+            return []
+        kept_lines = [
+            line
+            for line in raw.splitlines()
+            if not _PAGE_SEP_LINE_RE.match(line) and not _HR_LINE_RE.match(line)
+        ]
+        cleaned = "\n".join(kept_lines)
+        paragraphs: list[str] = []
+        for block in re.split(r"\n[ \t]*\n+", cleaned):
+            collapsed = " ".join(block.split())
+            if not collapsed:
+                continue
+            collapsed = re.sub(r"^#{1,6}[ \t]+", "", collapsed).strip()
+            if collapsed:
+                paragraphs.append(collapsed)
+        return paragraphs
+
+    def on_markdown_link_clicked(self, event: Markdown.LinkClicked) -> None:
+        """Navigate to internal page targets (e.g. #page=42, #p42, page:42, #42)."""
+        href = (event.href or "").strip()
+        match = _INTERNAL_PAGE_HREF_RE.match(href)
+        if match is None:
+            return
+        event.stop()
+        if not self._engine or self._engine.page_count <= 0:
+            return
+        page_idx = int(match.group(1)) - 1
+        if 0 <= page_idx < self._engine.page_count:
+            self.go_to_page(page_idx, record_history=True)

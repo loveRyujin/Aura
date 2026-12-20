@@ -9,7 +9,9 @@ import re
 import shutil
 import threading
 from collections import OrderedDict
+from contextlib import suppress
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, cast
 
@@ -61,6 +63,48 @@ def _image_nbytes(image: Any) -> int:
     return int(width) * int(height) * max(1, bands)
 
 
+_SEARCH_MAX_HITS_PER_PAGE = 20
+
+
+class EncryptedPDFError(ValueError):
+    """Raised when a document requires a password to open."""
+
+
+# ── Image recolor (dark / sepia reading modes) ─────────────────────────
+
+RECOLOR_MODES: tuple[str, ...] = ("none", "dark", "sepia")
+# (paper, ink) RGB endpoints: white paper maps to *paper*, black ink to *ink*.
+_RECOLOR_ENDPOINTS: dict[str, tuple[tuple[int, int, int], tuple[int, int, int]]] = {
+    "dark": ((0x1A, 0x1B, 0x26), (0xE6, 0xE8, 0xF0)),
+    "sepia": ((0xF4, 0xEC, 0xD8), (0x3B, 0x32, 0x28)),
+}
+
+
+@lru_cache(maxsize=8)
+def _recolor_lut(mode: str) -> tuple[int, ...]:
+    """Return a 768-entry RGB channel LUT mapping luminance onto paper/ink endpoints."""
+    paper, ink = _RECOLOR_ENDPOINTS[mode]
+    lut: list[int] = []
+    for ch in range(3):
+        p, k = paper[ch], ink[ch]
+        # v=255 (white paper) -> p, v=0 (black ink) -> k, linear in between.
+        lut.extend(round(k + (p - k) * v / 255) for v in range(256))
+    return tuple(lut)
+
+
+def recolor_page_image(image: PILImage.Image, mode: str) -> PILImage.Image:
+    """Recolor a rendered page for low-glare reading.
+
+    ``"none"`` returns *image* unchanged; ``"dark"`` maps white paper to charcoal
+    ``#1A1B26`` and black ink to off-white ``#E6E8F0``; ``"sepia"`` maps paper to
+    ``#F4ECD8`` and ink to ``#3B3228``. Uses a single per-channel LUT pass.
+    """
+    if mode not in _RECOLOR_ENDPOINTS or not isinstance(image, PILImage.Image):
+        return image
+    rgb = image if image.mode == "RGB" else image.convert("RGB")
+    return rgb.point(_recolor_lut(mode))
+
+
 def is_supported_document(path: Path | str) -> bool:
     """Return True if *path* has a supported document extension."""
     return Path(path).suffix.lower() in SUPPORTED_EXTENSIONS
@@ -110,17 +154,37 @@ class PDFEngine:
         self._aspect_cache: dict[int, float] = {}
         self._toc_cache: tuple[TOCEntry, ...] | None = None
         self._pdftocairo_available: bool | None = None
+        self._search_lock = threading.Lock()
+        self._search_doc: pymupdf.Document | None = None
+        self._page_count: int = 0
         self._doc = pymupdf.open(str(self._path))
-        self._page_count: int = len(self._doc)
-        if self._page_count <= 0:
+        try:
+            if getattr(self._doc, "needs_pass", 0):
+                raise EncryptedPDFError(f"Document is password-protected: {self._path.name}")
+            self._page_count = len(self._doc)
+            if self._page_count <= 0:
+                raise ValueError("Document contains no pages")
+            self._toc_cache = self._build_toc(self._doc.get_toc(), self._page_count)
+        except BaseException:
             self._closed = True
-            if not self._doc.is_closed:
-                self._doc.close()
-            raise ValueError("Document contains no pages")
-        self._toc_cache = tuple(
-            TOCEntry(level=level, title=title, page=page - 1)
-            for level, title, page in self._doc.get_toc()
-        )
+            with suppress(Exception):
+                if not self._doc.is_closed:
+                    self._doc.close()
+            raise
+
+    @staticmethod
+    def _build_toc(raw_toc: list[Any], page_count: int) -> tuple[TOCEntry, ...]:
+        """Convert PyMuPDF outline rows to TOCEntry, dropping unresolved/out-of-range targets."""
+        entries: list[TOCEntry] = []
+        for row in raw_toc:
+            try:
+                level, title, page = int(row[0]), str(row[1]), int(row[2])
+            except (IndexError, TypeError, ValueError):
+                continue
+            if page <= 0 or page - 1 >= page_count:
+                continue
+            entries.append(TOCEntry(level=level, title=title, page=page - 1))
+        return tuple(entries)
 
     @property
     def path(self) -> Path:
@@ -319,7 +383,10 @@ class PDFEngine:
     def get_toc(self) -> list[TOCEntry]:
         """Extract the document's table of contents."""
         toc_cache = self._toc_cache
-        return list(toc_cache) if toc_cache is not None else []
+        if toc_cache is None:
+            return []
+        total = self._page_count
+        return [e for e in toc_cache if 0 <= e.page < total]
 
     def get_toc_outline(self, max_depth: int = 2) -> str:
         """Return a compact text outline of the TOC (for system prompt)."""
@@ -665,59 +732,63 @@ class PDFEngine:
         if not query:
             return []
 
-        pattern: re.Pattern[str] | None = None
+        flags = 0 if case_sensitive else re.IGNORECASE
         if regex:
-            flags = 0 if case_sensitive else re.IGNORECASE
             try:
                 pattern = re.compile(query, flags)
             except re.error as exc:
                 raise ValueError(f"Invalid regex: {exc}") from exc
-
-        query_lower = query.lower()
-        use_cs_prefilter = case_sensitive and ("\n" not in query)
+        else:
+            # Literal query; horizontal whitespace runs match across wrapped lines/tabs
+            # while explicit newlines still require an actual line break.
+            tokens: list[str] = []
+            for tok in re.split(r"(\r?\n|[ \t]+)", query):
+                if not tok:
+                    continue
+                if tok in ("\n", "\r\n"):
+                    tokens.append(r"\r?\n")
+                elif tok[0] in (" ", "\t"):
+                    tokens.append(r"\s+")
+                else:
+                    tokens.append(re.escape(tok))
+            pattern = re.compile("".join(tokens), flags)
 
         def _scan_doc(doc: pymupdf.Document) -> list[tuple[int, str]]:
             results: list[tuple[int, str]] = []
             for i in range(len(doc)):
-                page = doc[i]
-                if pattern is not None:
-                    text = page.get_text()
-                    match = pattern.search(text)
-                    if match:
-                        results.append((i, _snippet_for_span(text, match.start(), match.end())))
-                elif case_sensitive:
-                    if use_cs_prefilter:
-                        tp = page.get_textpage(flags=pymupdf.TEXTFLAGS_TEXT)
-                        if not tp.search(query, hit_max=1, quads=0):
-                            continue
-                        text = tp.extractText()
-                    else:
-                        text = page.get_text()
-                    idx = text.find(query)
-                    if idx != -1:
-                        results.append((i, _snippet_for_span(text, idx, idx + len(query))))
-                else:
-                    tp = page.get_textpage(flags=_SEARCH_FOR_FLAGS)
-                    if tp.search(query, hit_max=1, quads=0):
-                        text = page.get_text()
-                        idx = text.lower().find(query_lower)
-                        if idx == -1:
-                            snippet = text[:80].replace("\n", " ")
-                            results.append((i, f"...{snippet}..."))
-                        else:
-                            results.append((i, _snippet_for_span(text, idx, idx + len(query))))
+                if self._closed:
+                    raise ValueError("document closed")
+                # Dehyphenated extraction (same flags as Page.search_for) so words
+                # split across lines ("atten-\ntion") match as "attention".
+                text = doc[i].get_text("text", flags=_SEARCH_FOR_FLAGS)
+                hits = 0
+                for match in pattern.finditer(text):
+                    if match.end() == match.start():
+                        continue
+                    results.append((i, _snippet_for_span(text, match.start(), match.end())))
+                    hits += 1
+                    if hits >= _SEARCH_MAX_HITS_PER_PAGE:
+                        break
             return results
 
-        try:
-            standalone_doc = pymupdf.open(str(self._path))
-        except Exception:
+        with self._search_lock:
+            if self._closed:
+                raise ValueError("document closed")
+            search_doc = self._search_doc
+            if search_doc is None or search_doc.is_closed:
+                try:
+                    search_doc = pymupdf.open(str(self._path))
+                    if getattr(search_doc, "needs_pass", 0) or len(search_doc) != self._page_count:
+                        search_doc.close()
+                        search_doc = None
+                except Exception:
+                    search_doc = None
+                self._search_doc = search_doc
+            if search_doc is not None:
+                return _scan_doc(search_doc)
             with self._doc_lock:
                 self._ensure_open()
                 return _scan_doc(self._doc)
-        try:
-            return _scan_doc(standalone_doc)
-        finally:
-            standalone_doc.close()
 
     def close(self) -> None:
         with self._doc_lock:
@@ -733,6 +804,13 @@ class PDFEngine:
                 self._toc_cache = None
             if not self._doc.is_closed:
                 self._doc.close()
+        # Acquired after releasing _doc_lock: search may hold _search_lock -> _doc_lock.
+        with self._search_lock:
+            search_doc = self._search_doc
+            self._search_doc = None
+            if search_doc is not None and not search_doc.is_closed:
+                with suppress(Exception):
+                    search_doc.close()
 
     def __del__(self) -> None:
         try:

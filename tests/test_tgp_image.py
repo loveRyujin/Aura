@@ -483,7 +483,7 @@ class TestFastTGPImage:
                                 # Every frame showing the zoom update must already match the settled (x, w, h)
                                 assert all(state == target_state for state in changed)
 
-                            # FIT-P -> 55% -> 65% -> FIT-P -> FIT-W -> FIT-P
+                            # FIT-P -> 55% -> 65% -> FIT-P -> FIT-W -> FIT-H -> FIT-P
                             def _set_custom(scale: float) -> None:
                                 viewer._zoom_mode = ZoomMode.CUSTOM
                                 viewer._zoom_scale = scale
@@ -496,6 +496,15 @@ class TestFastTGPImage:
                             await _verify_step(viewer.toggle_fit_mode)
                             assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
                             await _verify_step(viewer.toggle_fit_mode)
+                            assert viewer._zoom_mode == ZoomMode.FIT_HEIGHT
+                            viewer.toggle_fit_mode()
+                            deadline = asyncio.get_running_loop().time() + 2.0
+                            while (
+                                viewer._zoom_timer is not None
+                                and asyncio.get_running_loop().time() < deadline
+                            ):
+                                await pilot.pause(0.01)
+                            await pilot.pause()
                             assert viewer._zoom_mode == ZoomMode.FIT_PAGE
 
                             # Switching back to TEXT restores automatic scrollbar gutter

@@ -766,7 +766,12 @@ class TestPhase1ReadableWidthAndImageFit:
                             850 / 600
                         ) <= viewer._MAX_TGP_CELLS
 
-                        # 'f' toggles cleanly between FIT-W and FIT-P
+                        # 'f' cycles cleanly FIT-W -> FIT-H -> FIT-P -> FIT-W
+                        viewer.toggle_fit_mode()
+                        await _wait_for_zoom_flush(pilot, viewer)
+                        assert viewer._zoom_mode == ZoomMode.FIT_HEIGHT
+                        assert indicator.zoom_label == "FIT-H"
+
                         viewer.toggle_fit_mode()
                         await _wait_for_zoom_flush(pilot, viewer)
                         assert viewer._zoom_mode == ZoomMode.FIT_PAGE
@@ -1062,8 +1067,8 @@ class TestPhase2SpreadLayout:
                         assert viewer.get_visible_pages() == (1, 2)
                         natural_ar = img_widget.image.width / img_widget.image.height
 
-                        # Narrow to 95 cols (< TEXT 110, >= IMAGE 75): keeps SPREAD, keeps full vertical height,
-                        # and shrinks horizontally immediately without overflow
+                        # Narrow to 95 cols (< TEXT 110, >= IMAGE 75): keeps SPREAD at true natural aspect ratio
+                        # and shrinks horizontally immediately without overflow or distortion
                         with patch.object(viewer, "_TGP_RESIZE_THROTTLE", 10.0):
                             viewer.styles.width = 95
                             await pilot.pause()
@@ -1075,7 +1080,7 @@ class TestPhase2SpreadLayout:
                             assert scroll.max_scroll_x == 0
                             assert scroll.max_scroll_y == 0
                             assert img_widget.region.width == 94
-                            assert img_widget.region.height == scroll.size.height == 44
+                            assert img_widget.region.height < scroll.size.height
 
                             # Quick widen back before resize throttle fires cancels stale timer & restores width
                             viewer.styles.width = "1fr"
@@ -1091,17 +1096,15 @@ class TestPhase2SpreadLayout:
                             < 0.02
                         )
 
-                        # Settle at 95 cols -> rendered image preserves full height & compresses horizontally
+                        # Settle at 95 cols -> rendered image preserves true undistorted natural aspect ratio
                         viewer.styles.width = 95
                         await _wait_for_resize_settle(pilot, viewer)
                         assert img_widget.region.width == 94
-                        assert img_widget.region.height == scroll.size.height == 44
+                        assert img_widget.region.height == 33
                         assert scroll.max_scroll_x == 0
                         assert scroll.max_scroll_y == 0
-                        expected_ar = 94 / (44 * 2.0)
-                        assert (img_widget.image.width / img_widget.image.height) < natural_ar
                         assert (
-                            abs((img_widget.image.width / img_widget.image.height) - expected_ar)
+                            abs((img_widget.image.width / img_widget.image.height) - natural_ar)
                             < 0.02
                         )
 
@@ -1112,14 +1115,14 @@ class TestPhase2SpreadLayout:
                         assert viewer.get_visible_pages() == (1,)
                         assert indicator.layout_label == "2P→1P"
 
-                        # Widen back to 95 cols: auto-restores SPREAD compressed horizontally at full height
+                        # Widen back to 95 cols: auto-restores SPREAD at true natural aspect ratio
                         viewer.styles.width = 95
                         await _wait_for_resize_settle(pilot, viewer)
                         assert viewer.effective_layout == PageLayout.SPREAD
                         assert viewer.get_visible_pages() == (1, 2)
                         assert indicator.layout_label == "2P·C"
                         assert img_widget.region.width == 94
-                        assert img_widget.region.height == scroll.size.height == 44
+                        assert img_widget.region.height == 33
 
                         # Tall viewport is still capped at _spread_min_width (110)
                         assert viewer._effective_spread_min_width(rows=100) == 110
@@ -1244,10 +1247,16 @@ class TestPhase2SpreadLayout:
                         img_widget = viewer.query_one("#pdf-image")
                         assert viewer._last_image_width == 95
                         assert img_widget.region.width == 94
-                        assert img_widget.region.height == 44
-                        # Full vertical resolution preserved despite narrowed horizontal columns
+                        assert img_widget.region.height == 33
+                        # True natural spread aspect ratio preserved without anisotropic distortion
                         assert img_widget.image is not None
-                        assert img_widget.image.height >= 1200
+                        nat_spread_ar = engine.get_spread_aspect_ratio(
+                            1, 2, viewer._get_image_render_width(spread=True, cols=95)
+                        )
+                        assert (
+                            abs((img_widget.image.width / img_widget.image.height) - nat_spread_ar)
+                            < 0.02
+                        )
                 finally:
                     engine.close()
 
@@ -1280,31 +1289,27 @@ class TestPhase2SpreadLayout:
                         img_widget = viewer.query_one("#pdf-image")
                         natural_ar = engine.get_page_aspect_ratio(1)
 
-                        # Narrow to 50 cols (2P->1P fallback, within 65% floor):
-                        # fills 100% vertical height and 49 horizontal cols cleanly.
+                        # Narrow to 50 cols (2P->1P fallback): preserves true natural aspect ratio
+                        # without horizontal squeeze distortion.
                         viewer.styles.width = 50
                         await _wait_for_resize_settle(pilot, viewer)
                         assert viewer.effective_layout == PageLayout.SINGLE
                         assert img_widget.region.width == 49
-                        assert img_widget.region.height == scroll.size.height == 44
+                        assert img_widget.region.height == 35
                         assert scroll.max_scroll_y == 0
                         assert img_widget.image is not None
-                        assert img_widget.image.height >= 1100
-                        expected_ar = 49 / (44 * 2.0)
                         assert (
-                            abs((img_widget.image.width / img_widget.image.height) - expected_ar)
+                            abs((img_widget.image.width / img_widget.image.height) - natural_ar)
                             < 0.02
                         )
 
-                        # Squeeze extremely narrow (30 cols, past 65% floor):
-                        # caps horizontal squeeze at 65% of natural aspect ratio smoothly.
+                        # Very narrow column (30 cols) still preserves true natural aspect ratio.
                         viewer.styles.width = 30
                         await _wait_for_resize_settle(pilot, viewer)
                         assert img_widget.region.width == 29
                         assert img_widget.region.height < scroll.size.height
-                        floor_ar = natural_ar * viewer._SINGLE_IMAGE_MIN_SQUEEZE
                         assert (
-                            abs((img_widget.image.width / img_widget.image.height) - floor_ar)
+                            abs((img_widget.image.width / img_widget.image.height) - natural_ar)
                             < 0.02
                         )
                 finally:
@@ -1946,24 +1951,25 @@ class TestReviewP1ViewerFixes:
                         assert viewer.effective_layout == PageLayout.SPREAD
                         assert viewer.get_visible_pages() == (1, 2)
                         rw2, ta2 = viewer._image_render_params((3, 4))
-                        assert ta2 is not None
-                        assert engine.is_spread_image_cached(3, 4, rw2, target_aspect=ta2)
-                        # Cover page 0 is unpaired and warmed as a single page.
+                        assert ta2 is None
+                        assert engine.is_spread_image_cached(3, 4, rw2)
+                        # Cover page 0 is unpaired and warmed as a single page at natural aspect ratio.
                         rw0, ta0 = viewer._image_render_params((0,))
-                        assert engine.is_image_cached(0, rw0, target_aspect=ta0)
-                        # Final composited compressed spread (not just active display) was PNG pre-encoded.
-                        next_spread_img = engine.render_spread_image(3, 4, rw2, target_aspect=ta2)
+                        assert ta0 is None
+                        assert engine.is_image_cached(0, rw0)
+                        # Final composited spread was PNG pre-encoded.
+                        next_spread_img = engine.render_spread_image(3, 4, rw2)
                         assert next_spread_img.size in encoded_sizes
 
-                        # Compressed 1P fallback prefetches compressed single-page cache entries.
+                        # 1P fallback prefetches single-page cache entries at natural aspect ratio.
                         viewer.styles.width = 50
                         await _wait_for_prefetch_settle(pilot, viewer)
 
                         assert viewer.effective_layout == PageLayout.SINGLE
                         assert viewer.get_visible_pages() == (1,)
                         rw_single, ta_single = viewer._image_render_params((2,))
-                        assert ta_single is not None
-                        assert engine.is_image_cached(2, rw_single, target_aspect=ta_single)
+                        assert ta_single is None
+                        assert engine.is_image_cached(2, rw_single)
                 finally:
                     engine.close()
 
@@ -2141,18 +2147,20 @@ class TestReviewP1ViewerFixes:
                         assert viewer.effective_spread_min_width == cover_min_w
                         assert viewer.effective_layout == PageLayout.SPREAD
 
-                        # H3 (compressed narrow box): shrink width to 75 so box_ar (~1.09) < composed nat_ar (~1.425)
+                        # H3 (narrow box): shrink width to 75 -> preserves true natural spread aspect ratio
                         # while remaining >= effective_spread_min_width (65).
                         viewer.go_to_page(1)
                         viewer.styles.width = 75
                         await _wait_for_resize_settle(pilot, viewer)
                         avail = viewer._stable_image_cols(scroll.size.width, scroll)
-                        expected_ar = round(avail / (scroll.size.height * 2.0), 4)
                         assert avail == 74
                         assert img_widget.region.width == avail
-                        assert img_widget.region.height == scroll.size.height
+                        assert img_widget.region.height < scroll.size.height
+                        nat_narrow_ar = engine.get_spread_aspect_ratio(
+                            1, 2, viewer._get_image_render_width(spread=True, cols=75)
+                        )
                         assert (
-                            abs((img_widget.image.width / img_widget.image.height) - expected_ar)
+                            abs((img_widget.image.width / img_widget.image.height) - nat_narrow_ar)
                             < 0.02
                         )
                 finally:
@@ -2183,10 +2191,10 @@ class TestReviewP1ViewerFixes:
                         viewer.go_to_page(1)
                         await app.workers.wait_for_complete()
 
-                        # Oversized 340x150 exceeds _MAX_TGP_CELLS (290) on both axes;
-                        # target aspect and widget box must both clamp to 290x150 cleanly.
+                        # Oversized 340x150 exceeds _MAX_TGP_CELLS (290);
+                        # target aspect stays None (distortion-free) and widget box clamps to 290x150 cleanly.
                         target_ar = viewer._compressed_image_target_aspect(340, 150, visible=(1, 2))
-                        assert target_ar == round(290 / (150 * 2.0), 4)
+                        assert target_ar is None
 
                         viewer._apply_image_zoom_styles(340, 150, 1200, 1241)
                         img_widget = viewer.query_one("#pdf-image")
@@ -2599,9 +2607,8 @@ class TestImageContinuousScroll:
                         await app.workers.wait_for_complete()
                         await pilot.pause()
 
-                        # Narrow 38x31 box in PAGINATED compresses single page (37 / 62 = 0.597 < 0.706),
-                        # but toggling 'c' into CONTINUOUS disables anisotropic squeeze!
-                        assert viewer._compressed_image_target_aspect(38, 31) is not None
+                        # Both PAGINATED and CONTINUOUS disable anisotropic squeeze (always None).
+                        assert viewer._compressed_image_target_aspect(38, 31) is None
                         assert viewer.toggle_scroll_mode() is True
                         await app.workers.wait_for_complete()
                         await pilot.pause()
@@ -2822,7 +2829,13 @@ class TestImageContinuousScroll:
                             scroll.size.width, scroll
                         )
 
-                        # 'f' back to FIT-P on page 3 stays centered WITHOUT jumping back to page 0!
+                        # 'f' cycles FIT-W -> FIT-H -> FIT-P on page 3, staying centered WITHOUT jumping to page 0!
+                        viewer.toggle_fit_mode()
+                        await _wait_for_zoom_flush(pilot, viewer)
+                        assert viewer._zoom_mode == ZoomMode.FIT_HEIGHT
+                        assert indicator.zoom_label == "FIT-H"
+                        assert viewer.current_page == 3
+
                         viewer.toggle_fit_mode()
                         await _wait_for_zoom_flush(pilot, viewer)
                         assert viewer._zoom_mode == ZoomMode.FIT_PAGE
@@ -3607,7 +3620,13 @@ class TestColdBootAndLiveViewSwitch:
                 "OptimizedSixel",
                 "SIXEL",
             ),
-            ("halfcell", {"TERM": "xterm-256color"}, "StableHalfcell", "IMG"),
+            ("halfcell", {"TERM": "xterm-256color"}, "StableHalfcell", "HALFCELL"),
+            (
+                "unicode",
+                {"TERM": "xterm-256color", "AURA_RENDERER": "unicode"},
+                "StableUnicode",
+                "UNICODE",
+            ),
         ]
         for tag, extra_env, expected_cls_prefix, expected_badge in cases:
             out_path = tmp_path / f"live_result_{tag}.txt"
@@ -3679,3 +3698,268 @@ class TestColdBootAndLiveViewSwitch:
                 assert f"[{expected_badge} " in bar_text, (tag, bar_text)
             finally:
                 os.close(master_fd)
+
+
+class TestP1ViewerPolish:
+    def test_scanned_page_hint_paragraphs_and_internal_markdown_links(
+        self, tmp_path: Path
+    ) -> None:
+        from textual.widgets._markdown import MarkdownBlock
+
+        pdf_path = tmp_path / "scanned_and_links.pdf"
+        doc = pymupdf.open()
+        doc.new_page()  # Page 0: blank/scanned (no extractable text)
+        for body in (
+            "First paragraph on page two.\n\nSecond paragraph on page two.",
+            "Page three content paragraph.",
+            "Page four final paragraph.",
+        ):
+            pg = doc.new_page()
+            pg.insert_textbox(pymupdf.Rect(50, 50, 545, 790), body, fontsize=12)
+        doc.save(str(pdf_path))
+        doc.close()
+
+        async def _run() -> None:
+            app = _ViewerApp()
+            async with app.run_test(size=(120, 28)) as pilot:
+                viewer = app.query_one(PDFViewer)
+                engine = PDFEngine(pdf_path)
+                try:
+                    viewer.load_pdf(engine, initial_page=0)
+                    await app.workers.wait_for_complete()
+                    await pilot.pause()
+
+                    # Blank/scanned page 0 shows muted blockquote hint in UI while raw text/paragraphs stay empty.
+                    md_widget = viewer.query_one("#pdf-content", Markdown)
+                    rendered_plain = " ".join(
+                        getattr(getattr(b, "_content", None), "plain", "")
+                        for b in md_widget.query(MarkdownBlock)
+                    )
+                    assert "No extractable text on this page" in rendered_plain
+                    assert "/vision" in rendered_plain
+                    assert viewer.get_current_text().strip() == ""
+                    assert viewer.get_current_page_paragraphs() == []
+
+                    # Continuous TEXT mode also renders the scanned-page hint without search-highlight pollution.
+                    viewer.set_search_highlight("vision")
+                    assert viewer.toggle_scroll_mode() is True
+                    await app.workers.wait_for_complete()
+                    await pilot.pause()
+                    p0_md = viewer.query_one("#page-0", Markdown)
+                    p0_plain = " ".join(
+                        getattr(getattr(b, "_content", None), "plain", "")
+                        for b in p0_md.query(MarkdownBlock)
+                    )
+                    assert "No extractable text on this page" in p0_plain
+                    viewer.clear_search_highlight()
+                    assert viewer.toggle_scroll_mode() is True
+                    await app.workers.wait_for_complete()
+                    await pilot.pause()
+
+                    # Paragraph splitter handles single page & 2P spread (filtering '--- Page N ---' separators).
+                    viewer.go_to_page(1)
+                    await _wait_for_page_settle(pilot, viewer)
+                    paras_single = viewer.get_current_page_paragraphs()
+                    assert paras_single == [
+                        "First paragraph on page two.",
+                        "Second paragraph on page two.",
+                    ]
+
+                    viewer.toggle_layout()
+                    await app.workers.wait_for_complete()
+                    await pilot.pause()
+                    assert viewer.get_visible_pages() == (1, 2)
+                    paras_spread = viewer.get_current_page_paragraphs()
+                    assert paras_spread == [
+                        "First paragraph on page two.",
+                        "Second paragraph on page two.",
+                        "Page three content paragraph.",
+                    ]
+                    assert all("--- Page" not in p for p in paras_spread)
+                    viewer.toggle_layout()
+                    await app.workers.wait_for_complete()
+                    await pilot.pause()
+
+                    # Internal Markdown link clicks (#page=4, #p3, page:2, #1) navigate & record history.
+                    viewer.on_markdown_link_clicked(Markdown.LinkClicked(md_widget, "#page=4"))
+                    await _wait_for_page_settle(pilot, viewer)
+                    assert viewer.current_page == 3
+
+                    viewer.on_markdown_link_clicked(Markdown.LinkClicked(md_widget, "#p3"))
+                    await _wait_for_page_settle(pilot, viewer)
+                    assert viewer.current_page == 2
+
+                    viewer.on_markdown_link_clicked(Markdown.LinkClicked(md_widget, "page:2"))
+                    await _wait_for_page_settle(pilot, viewer)
+                    assert viewer.current_page == 1
+
+                    viewer.on_markdown_link_clicked(Markdown.LinkClicked(md_widget, "#1"))
+                    await _wait_for_page_settle(pilot, viewer)
+                    assert viewer.current_page == 0
+
+                    # Invalid / out-of-bounds / external hrefs do not jump.
+                    for ignored in ("#page=0", "#page=99", "https://example.com/#page=2"):
+                        viewer.on_markdown_link_clicked(Markdown.LinkClicked(md_widget, ignored))
+                    assert viewer.current_page == 0
+                    assert viewer.jump_back() is True
+                    assert viewer.current_page == 1
+                finally:
+                    engine.close()
+
+        asyncio.run(_run())
+
+    def test_search_highlight_list_safety_and_autoscroll_below_fold(
+        self, tmp_path: Path
+    ) -> None:
+        from textual.widgets._markdown import MarkdownBulletList
+
+        long_page = "\n\n".join(
+            [
+                "- alpha-one\n- beta-two",
+                *[f"Filler paragraph {i} with enough padding text." for i in range(32)],
+                "Deep bottom_needle_token located far below the initial viewport fold.",
+            ]
+        )
+        pdf_path = _create_pdf(tmp_path / "autoscroll_search.pdf", ["Short page 0", "Long page 1"])
+
+        async def _run() -> None:
+            app = _ViewerApp()
+            async with app.run_test(size=(70, 14)) as pilot:
+                viewer = app.query_one(PDFViewer)
+                engine = PDFEngine(pdf_path)
+                try:
+                    with patch.object(
+                        engine,
+                        "get_page_markdown",
+                        side_effect=lambda p: "Short page 0" if p == 0 else long_page,
+                    ):
+                        viewer.load_pdf(engine, initial_page=1)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+
+                        scroll = viewer.query_one("#pdf-scroll")
+                        md_widget = viewer.query_one("#pdf-content", Markdown)
+                        assert scroll.scroll_y == 0
+
+                        # Searching '-' keeps bullet list structure intact.
+                        viewer.set_search_highlight("-")
+                        await _wait_for_page_settle(pilot, viewer)
+                        assert len(list(md_widget.query(MarkdownBulletList))) == 1
+
+                        # Searching a token near the bottom auto-scrolls paginated TEXT into view.
+                        viewer.set_search_highlight("bottom_needle_token")
+                        await _wait_for_page_settle(pilot, viewer)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert scroll.scroll_y > 10
+
+                        # Jumping via go_to_page while _search_query is active also scrolls to the match.
+                        viewer.go_to_page(0)
+                        await _wait_for_page_settle(pilot, viewer)
+                        viewer.go_to_page(1)
+                        await _wait_for_page_settle(pilot, viewer)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert scroll.scroll_y > 10
+
+                        # Continuous TEXT mode also scrolls cleanly to the match on the target page.
+                        viewer.go_to_page(0)
+                        await _wait_for_page_settle(pilot, viewer)
+                        assert viewer.toggle_scroll_mode() is True
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        viewer.go_to_page(1)
+                        await _wait_for_page_settle(pilot, viewer)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert scroll.scroll_y > 10
+                finally:
+                    engine.close()
+
+        asyncio.run(_run())
+
+    def test_image_recolor_paginated_and_continuous_plus_enriched_page_indicator(
+        self, tmp_path: Path
+    ) -> None:
+        from rich.text import Text
+        from textual_image.widget import HalfcellImage, TGPImage, UnicodeImage
+        from textual_image.widget.sixel import Image as SixelWidget
+
+        from aura.widgets.pdf_viewer import _renderer_label
+        from aura.widgets.tgp_image import make_optimized_image_class
+
+        assert _renderer_label(make_optimized_image_class(TGPImage)) == "TGP"
+        assert _renderer_label(make_optimized_image_class(SixelWidget)) == "SIXEL"
+        assert _renderer_label(make_optimized_image_class(HalfcellImage)) == "HALFCELL"
+        assert _renderer_label(make_optimized_image_class(UnicodeImage)) == "UNICODE"
+
+        pdf_path = _create_pdf(
+            tmp_path / "recolor_indicator.pdf",
+            ["Page one", "Page two", "Page three", "Page four"],
+        )
+
+        async def _run() -> None:
+            app = _ViewerApp()
+            async with app.run_test(size=(120, 28)) as pilot:
+                viewer = app.query_one(PDFViewer)
+                engine = PDFEngine(pdf_path)
+                try:
+                    with patch.object(engine, "_render_with_pdf2image", return_value=None):
+                        viewer.load_pdf(engine, initial_page=0)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+
+                        indicator = viewer.query_one(PageIndicator)
+                        assert "Page 1/4 (25%)" in indicator.render()
+
+                        # Chapter title supports markup-safe display and clean <= 28 char truncation.
+                        viewer.set_chapter_title("Chapter [i] 1: Very Long Section Heading Beyond Limit")
+                        assert len(indicator.chapter_title) <= 28
+                        assert indicator.chapter_title.endswith("…")
+                        plain_bar = Text.from_markup(indicator.render()).plain
+                        assert "Chapter [i] 1:" in plain_bar
+
+                        # Paginated IMAGE mode recolor cycling: none -> dark -> sepia -> none.
+                        viewer.view_mode = ViewMode.IMAGE
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        img_widget = viewer.query_one("#pdf-image")
+                        assert img_widget.image.getpixel((0, 0)) == (255, 255, 255)
+                        assert "[DARK]" not in indicator.render()
+
+                        assert viewer.cycle_image_recolor() == "dark"
+                        assert viewer.image_recolor == "dark"
+                        assert "[DARK]" in indicator.render()
+                        assert img_widget.image.getpixel((0, 0)) == (0x1A, 0x1B, 0x26)
+
+                        assert viewer.cycle_image_recolor() == "sepia"
+                        assert viewer.image_recolor == "sepia"
+                        assert "[SEPIA]" in indicator.render()
+                        assert img_widget.image.getpixel((0, 0)) == (0xF4, 0xEC, 0xD8)
+
+                        assert viewer.cycle_image_recolor() == "none"
+                        assert viewer.image_recolor == "none"
+                        assert "[DARK]" not in indicator.render()
+                        assert "[SEPIA]" not in indicator.render()
+                        assert img_widget.image.getpixel((0, 0)) == (255, 255, 255)
+
+                        # Continuous IMAGE mode recolor applies across all mounted #page-* widgets.
+                        assert viewer.toggle_scroll_mode() is True
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        viewer.set_image_recolor("dark")
+                        for p in sorted(viewer._loaded_pages):
+                            p_img = viewer.query_one(f"#page-{p}").image
+                            assert p_img is not None
+                            assert p_img.getpixel((0, 0)) == (0x1A, 0x1B, 0x26)
+
+                        viewer.set_image_recolor("invalid-mode")
+                        assert viewer.image_recolor == "none"
+                        for p in sorted(viewer._loaded_pages):
+                            p_img = viewer.query_one(f"#page-{p}").image
+                            assert p_img is not None
+                            assert p_img.getpixel((0, 0)) == (255, 255, 255)
+                finally:
+                    engine.close()
+
+        asyncio.run(_run())

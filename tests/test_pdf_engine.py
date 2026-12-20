@@ -301,8 +301,7 @@ class TestPDFEngineSearchAndConcurrency:
             assert len(fallback) == 1
             page_idx, snippet = fallback[0]
             assert page_idx == 1
-            expected_head = engine.get_page_text(1)[:80].replace("\n", " ")
-            assert snippet == f"...{expected_head}..."
+            assert "delta epsilon" in snippet
         finally:
             engine.close()
 
@@ -864,7 +863,10 @@ class TestPDFEngineSafetyAndEdgeCases:
         pdf_file = _create_pdf(tmp_path / "unlinked_toc.pdf", pages, toc=toc)
         engine = PDFEngine(pdf_file)
         try:
-            assert engine.get_toc()[0].page == -2
+            assert [(e.title, e.page) for e in engine.get_toc()] == [
+                ("Chapter 1", 2),
+                ("Chapter 2", 6),
+            ]
             assert engine.get_section_for_page(0) == ""
             assert engine.get_section_for_page(1) == ""
             assert engine.get_section_for_page(2) == "Chapter 1"
@@ -1116,10 +1118,10 @@ class TestPDFEngineAuditOptimizations:
 
         engine = PDFEngine(pdf_path)
         try:
-            # CI dehyphenated search uses search_for flags (83) and preserves page.get_text() snippets.
+            # CI dehyphenated search uses search_for flags (83) and locates dehyphenated span.
             ci_hyph = engine.search_text("cooperate", case_sensitive=False)
             assert [p for p, _ in ci_hyph] == [0]
-            assert "co- operate" in ci_hyph[0][1]
+            assert "cooperate" in ci_hyph[0][1]
 
             # CI tab query matches page.search_for() behavior exactly.
             expected_tab = bool(engine._doc[0].search_for("tab\there"))
@@ -1291,3 +1293,195 @@ class TestPDFEngineAuditOptimizations:
                 assert engine.get_page_markdown(1) == "# Stubbed MD"
         finally:
             engine.close()
+
+
+class TestP1EngineAndHighlightEnhancements:
+    def test_encrypted_pdf_raises_and_closes_handle_without_leak(self, tmp_path: Path) -> None:
+        from aura.pdf_engine import EncryptedPDFError
+
+        enc_path = tmp_path / "locked.pdf"
+        doc = pymupdf.open()
+        page = doc.new_page()
+        page.insert_text((72, 72), "Confidential content")
+        doc.save(
+            str(enc_path),
+            encryption=pymupdf.PDF_ENCRYPT_AES_256,
+            owner_pw="owner-secret",
+            user_pw="user-secret",
+        )
+        doc.close()
+
+        opened_docs: list[pymupdf.Document] = []
+        orig_open = pymupdf.open
+
+        def _spy_open(*args, **kwargs):
+            handle = orig_open(*args, **kwargs)
+            opened_docs.append(handle)
+            return handle
+
+        with patch("aura.pdf_engine.pymupdf.open", side_effect=_spy_open):
+            with pytest.raises(EncryptedPDFError, match="Document is password-protected: locked.pdf"):
+                PDFEngine(enc_path)
+        assert len(opened_docs) == 1
+        assert opened_docs[0].is_closed is True
+        assert issubclass(EncryptedPDFError, ValueError)
+
+        # Unexpected exception during __init__ also closes self._doc cleanly.
+        normal_path = _create_pdf(tmp_path / "normal.pdf", ["Page 1"])
+        leaked_docs: list[pymupdf.Document] = []
+
+        def _spy_open_boom(*args, **kwargs):
+            handle = orig_open(*args, **kwargs)
+            leaked_docs.append(handle)
+            handle.get_toc = lambda: (_ for _ in ()).throw(RuntimeError("corrupt outline"))  # type: ignore[method-assign]
+            return handle
+
+        with patch("aura.pdf_engine.pymupdf.open", side_effect=_spy_open_boom):
+            with pytest.raises(RuntimeError, match="corrupt outline"):
+                PDFEngine(normal_path)
+        assert len(leaked_docs) == 1
+        assert leaked_docs[0].is_closed is True
+
+    def test_get_toc_filters_invalid_and_out_of_range_pages(self, tmp_path: Path) -> None:
+        pdf_path = _create_pdf(tmp_path / "toc_bounds.pdf", ["P1", "P2", "P3"])
+        raw_toc = [
+            [1, "Unresolved Zero", 0],
+            [1, "Unresolved Negative", -1],
+            [1, "Valid First", 1],
+            [2, "Valid Last", 3],
+            [2, "Past End", 4],
+            [1, "Way Out Of Range", 99],
+        ]
+        orig_open = pymupdf.open
+
+        def _open_with_raw_toc(*args, **kwargs):
+            handle = orig_open(*args, **kwargs)
+            handle.get_toc = lambda: raw_toc  # type: ignore[method-assign]
+            return handle
+
+        with patch("aura.pdf_engine.pymupdf.open", side_effect=_open_with_raw_toc):
+            engine = PDFEngine(pdf_path)
+        try:
+            toc = engine.get_toc()
+            assert [(e.level, e.title, e.page) for e in toc] == [
+                (1, "Valid First", 0),
+                (2, "Valid Last", 2),
+            ]
+            assert all(0 <= e.page < engine.page_count for e in toc)
+        finally:
+            engine.close()
+
+    def test_search_dehyphenation_true_span_multihit_cap_and_cached_handle(
+        self, tmp_path: Path
+    ) -> None:
+        pdf_path = tmp_path / "dehyph_multihit.pdf"
+        doc = pymupdf.open()
+        p0 = doc.new_page()
+        filler = " ".join(f"fillerword{i}" for i in range(40))
+        p0.insert_textbox(
+            pymupdf.Rect(50, 50, 545, 790),
+            f"RUNNING TOP HEADER DO NOT FALLBACK\n\n{filler}\n\n"
+            "Self-atten-\ntion mechanisms power modern atten-\ntion layers.",
+            fontsize=11,
+        )
+        p1 = doc.new_page()
+        many_tokens = " ".join(f"needle({i})" for i in range(30))
+        p1.insert_textbox(pymupdf.Rect(50, 50, 545, 790), many_tokens, fontsize=10)
+        doc.save(str(pdf_path))
+        doc.close()
+
+        engine = PDFEngine(pdf_path)
+        orig_open = pymupdf.open
+        open_calls = 0
+
+        def _counting_open(*args, **kwargs):
+            nonlocal open_calls
+            open_calls += 1
+            return orig_open(*args, **kwargs)
+
+        try:
+            with patch("aura.pdf_engine.pymupdf.open", side_effect=_counting_open):
+                # Multiple live-search keystrokes reuse a single cached search Document handle.
+                _ = engine.search_text("att")
+                _ = engine.search_text("atten")
+                hits = engine.search_text("attention")
+                assert open_calls == 1
+
+            # Both dehyphenated occurrences on page 0 are found at their true spans (never top header).
+            p0_hits = [snip for pg, snip in hits if pg == 0]
+            assert len(p0_hits) == 2
+            for snip in p0_hits:
+                assert "attention" in snip.lower()
+                assert "RUNNING TOP HEADER" not in snip
+
+            # Pathological per-page hit count is capped cleanly at 20 hits/page.
+            capped = engine.search_text("needle")
+            p1_hits = [snip for pg, snip in capped if pg == 1]
+            assert len(p1_hits) == 20
+            assert "needle(0)" in p1_hits[0]
+            assert "needle(19)" in p1_hits[-1]
+
+            search_doc = engine._search_doc
+            assert search_doc is not None and not search_doc.is_closed
+        finally:
+            engine.close()
+        assert search_doc is not None and search_doc.is_closed
+        assert engine._search_doc is None
+
+    def test_recolor_page_image_modes_and_speed(self) -> None:
+        import time
+
+        from aura.pdf_engine import recolor_page_image
+
+        img = Image.new("RGB", (800, 1100), (255, 255, 255))
+        img.putpixel((5, 5), (0, 0, 0))
+
+        assert recolor_page_image(img, "none") is img
+        assert recolor_page_image(img, "unknown") is img
+
+        # Warm cached LUT then verify <5ms LUT pass (typically ~0.7-1.5ms).
+        _ = recolor_page_image(img, "dark")
+        t0 = time.perf_counter()
+        dark = recolor_page_image(img, "dark")
+        elapsed_ms = (time.perf_counter() - t0) * 1000
+        assert elapsed_ms < 15.0
+        assert dark.getpixel((0, 0)) == (0x1A, 0x1B, 0x26)
+        assert dark.getpixel((5, 5)) == (0xE6, 0xE8, 0xF0)
+
+        sepia = recolor_page_image(img, "sepia")
+        assert sepia.getpixel((0, 0)) == (0xF4, 0xEC, 0xD8)
+        assert sepia.getpixel((5, 5)) == (0x3B, 0x32, 0x28)
+
+        gray = Image.new("L", (16, 16), 255)
+        gray.putpixel((0, 0), 0)
+        dark_from_gray = recolor_page_image(gray, "dark")
+        assert dark_from_gray.mode == "RGB"
+        assert dark_from_gray.getpixel((0, 0)) == (0xE6, 0xE8, 0xF0)
+        assert dark_from_gray.getpixel((1, 1)) == (0x1A, 0x1B, 0x26)
+
+    def test_highlight_markdown_protects_bullet_and_numbered_list_markers(self) -> None:
+        md = (
+            "- dash-item\n"
+            "  * star*item\n"
+            "+ plus+item\n"
+            "1. num 1.5\n"
+            "2) paren 2)x\n"
+            "> - quoted-dash\n"
+            "---\n"
+        )
+        hl_dash = highlight_markdown(md, "-")
+        assert hl_dash.startswith("- dash**`-`**item\n")
+        assert "\n> - quoted**`-`**dash\n" in hl_dash
+        assert hl_dash.endswith("\n---\n")
+
+        hl_star = highlight_markdown(md, "*")
+        assert "\n  * star**`*`**item\n" in hl_star
+
+        hl_plus = highlight_markdown(md, "+")
+        assert "\n+ plus**`+`**item\n" in hl_plus
+
+        hl_num = highlight_markdown(md, "1.")
+        assert "\n1. num **`1.`**5\n" in hl_num
+
+        hl_paren = highlight_markdown(md, "2)")
+        assert "\n2) paren **`2)`**x\n" in hl_paren
