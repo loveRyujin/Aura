@@ -128,6 +128,37 @@ class TestSlashCommands:
         assert with_args is not None
         assert with_args.expanded_prompt.endswith("into Japanese")
 
+    def test_summary_keypoints_quiz_preserve_optional_args(self):
+        for cmd_name, extra in (
+            ("summary", "用中文总结"),
+            ("keypoints", "focus on trade-offs"),
+            ("quiz", "5 hard questions"),
+        ):
+            bare = parse_slash_command(f"/{cmd_name}")
+            assert bare is not None
+            assert bare.validation_error is None
+            assert "Additional instructions:" not in bare.expanded_prompt
+
+            bare_ws = parse_slash_command(f"/{cmd_name}    ")
+            assert bare_ws is not None
+            assert "Additional instructions:" not in bare_ws.expanded_prompt
+
+            with_args = parse_slash_command(f"/{cmd_name}   {extra}  ")
+            assert with_args is not None
+            assert with_args.validation_error is None
+            assert with_args.expanded_prompt.startswith(bare.expanded_prompt)
+            assert with_args.expanded_prompt.endswith(f"Additional instructions: {extra}")
+            assert expand_slash_command(f"/{cmd_name} {extra}") == with_args.expanded_prompt
+
+    def test_bare_explain_returns_validation_error(self):
+        for raw in ("/explain", "  /explain   "):
+            parsed = parse_slash_command(raw)
+            assert parsed is not None
+            assert parsed.name == "explain"
+            assert parsed.validation_error == "Usage: /explain <concept>"
+            assert parsed.expanded_prompt == ""
+            assert expand_slash_command(raw) is None
+
     def test_unknown_commands_return_none(self):
         assert parse_slash_command("/nonexistent") is None
         assert expand_slash_command("/nonexistent") is None
@@ -580,17 +611,27 @@ class TestAISidebar:
                 input_w = sidebar.query_one("#ai-input", ChatInput)
                 rag_label = sidebar.query_one("#rag-status", Label)
 
-                # Blocked state
+                # Non-blocking indexing state (#ai-input stays enabled while indexing!)
                 sidebar.update_rag_status("Building index...", ready=False)
-                assert input_w.disabled is True
-                assert input_w.placeholder == "Wait for indexing to finish before asking questions"
-                assert sidebar._ready_for_questions is False
+                assert input_w.disabled is False
+                assert input_w.placeholder == "Ask about the current page... (/ for commands)"
+                assert sidebar.is_indexing is True
+                assert sidebar._ready_for_questions is True
+                assert "Page/Chapter Q&A ready" in str(rag_label.content)
                 assert not rag_label.has_class("ready")
 
-                # Fallback mode (index unavailable/building, allow page questions)
+                # Explicit allow_questions=False still disables input when requested
+                sidebar.update_rag_status("Locked", ready=False, allow_questions=False)
+                assert input_w.disabled is True
+                assert input_w.placeholder == "Wait for indexing to finish before asking questions"
+                assert sidebar.is_indexing is False
+                assert sidebar._ready_for_questions is False
+
+                # Fallback mode (index unavailable, allow page questions)
                 sidebar.update_rag_status("Index unavailable", ready=False, allow_questions=True)
                 assert input_w.disabled is False
                 assert input_w.placeholder == "Ask about the current page... (/ for commands)"
+                assert sidebar.is_indexing is False
                 assert sidebar._ready_for_questions is True
                 assert not rag_label.has_class("ready")
 
@@ -598,8 +639,15 @@ class TestAISidebar:
                 sidebar.update_rag_status("Ready", ready=True)
                 assert input_w.disabled is False
                 assert input_w.placeholder == "Ask about the book... (/ for commands)"
+                assert sidebar.is_indexing is False
                 assert sidebar._ready_for_questions is True
                 assert rag_label.has_class("ready")
+
+                # Active streaming disables #ai-input until streaming finishes
+                sidebar.begin_ai_response("gpt-4o-mini")
+                assert input_w.disabled is True
+                sidebar.end_ai_response()
+                assert input_w.disabled is False
 
         asyncio.run(_run())
 
@@ -708,6 +756,34 @@ class TestPhase3AIService:
         assert parse_citation_href("aura://page/12") == 11
         assert parse_citation_href("aura://page/0") is None
         assert parse_citation_href("https://example.com") is None
+
+        # Ranges, en-dashes, pp. prefix, comma lists, oversized spans, and max_page bounds
+        range_md = (
+            "Ranges [p.12-14], [p.16–17], [pp. 19-20], lists [pp. 22, 25] and [p.27, p.29], "
+            "oversized [p.40-100], and hallucinated [p.9999]."
+        )
+        assert extract_cited_pages(range_md, max_page=50) == [
+            11,
+            12,
+            13,
+            15,
+            16,
+            18,
+            19,
+            21,
+            24,
+            26,
+            28,
+            39,
+        ]
+        linked_ranges = linkify_citations(range_md, max_page=50)
+        assert "[p.12-14](aura://page/12)" in linked_ranges
+        assert "[p.16-17](aura://page/16)" in linked_ranges
+        assert "[p.19-20](aura://page/19)" in linked_ranges
+        assert "[p.22](aura://page/22), [p.25](aura://page/25)" in linked_ranges
+        assert "[p.27](aura://page/27), [p.29](aura://page/29)" in linked_ranges
+        assert "[p.9999]" in linked_ranges
+        assert "aura://page/9999" not in linked_ranges
 
     def test_vision_payload_usage_tracking_and_stream_options_fallback(self):
         img = Image.new("RGB", (32, 32), (10, 20, 30))

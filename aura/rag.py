@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import re
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,19 +32,59 @@ def _effective_index_dir() -> Path:
 
 _EMBED_BATCH = 50
 _REMOTE_EMBED_CONCURRENCY = 3
+_MAX_EMBED_RETRIES = 6
+_BACKOFF_BASE_SECONDS = 0.5
+_BACKOFF_MAX_SECONDS = 8.0
 _HTTP_429_RE = re.compile(r"\b429\b")
+_TRANSIENT_HTTP_RE = re.compile(r"\b(?:408|500|502|503|504)\b")
+_TRANSIENT_STATUS_CODES = frozenset({408, 500, 502, 503, 504})
+_TRANSIENT_ERROR_NAMES = frozenset(
+    {
+        "APIConnectionError",
+        "ServiceUnavailableError",
+        "InternalServerError",
+        "GatewayTimeoutError",
+        "Timeout",
+        "ReadTimeout",
+        "ConnectTimeout",
+    }
+)
+
+
+def _retry_backoff_delay(attempt: int) -> float:
+    """Compute exponential backoff ``0.5 * (2 ** attempt)`` capped at ``8.0s``."""
+    return float(min(_BACKOFF_MAX_SECONDS, _BACKOFF_BASE_SECONDS * (2**attempt)))
+
+
+def _backoff_sleep(delay: float, cancel_event: threading.Event | None) -> bool:
+    """Sleep for *delay* seconds via ``cancel_event.wait`` or ``time.sleep``.
+
+    Returns True if *cancel_event* fired while waiting.
+    """
+    if cancel_event is not None:
+        return cancel_event.wait(delay)
+    time.sleep(delay)
+    return False
+
+
+def _extract_status_code(exc: BaseException) -> int | None:
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int):
+        return status
+    response = getattr(exc, "response", None)
+    resp_status = getattr(response, "status_code", None)
+    if isinstance(resp_status, int):
+        return resp_status
+    return None
 
 
 def _is_rate_limit_error(exc: BaseException) -> bool:
     """Return True if *exc* indicates a provider rate-limit / HTTP 429 error."""
-    if getattr(exc, "status_code", None) == 429:
-        return True
-    response = getattr(exc, "response", None)
-    if getattr(response, "status_code", None) == 429:
+    if _extract_status_code(exc) == 429:
         return True
     if type(exc).__name__ == "RateLimitError":
         return True
-    if isinstance(exc, ValueError):
+    if isinstance(exc, (ValueError, TypeError)):
         return False
     msg = str(exc).lower()
     return (
@@ -52,6 +93,34 @@ def _is_rate_limit_error(exc: BaseException) -> bool:
         or "too many requests" in msg
         or bool(_HTTP_429_RE.search(msg))
     )
+
+
+def _is_transient_embed_error(exc: BaseException) -> bool:
+    """Return True if *exc* is a transient network, timeout, or 5xx server error."""
+    if isinstance(exc, (ValueError, TypeError)):
+        return False
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return True
+    if type(exc).__name__ in _TRANSIENT_ERROR_NAMES:
+        return True
+    status = _extract_status_code(exc)
+    if status is not None:
+        return status in _TRANSIENT_STATUS_CODES
+    msg = str(exc).lower()
+    return (
+        "service unavailable" in msg
+        or "bad gateway" in msg
+        or "gateway timeout" in msg
+        or "temporarily unavailable" in msg
+        or "connection reset" in msg
+        or "timed out" in msg
+        or bool(_TRANSIENT_HTTP_RE.search(msg))
+    )
+
+
+def _is_retryable_embed_error(exc: BaseException) -> bool:
+    """Return True if *exc* should be retried with exponential backoff."""
+    return _is_rate_limit_error(exc) or _is_transient_embed_error(exc)
 
 
 @dataclass
@@ -77,6 +146,7 @@ class RAGService:
         self._config = config
         self._embedder = EmbeddingService(config)
         self._stores: dict[str, VectorStore] = {}
+        self._store_dims: dict[str, int] = {}
         self._stores_lock = threading.Lock()
 
     @staticmethod
@@ -101,10 +171,23 @@ class RAGService:
         normalized = self._normalize_path(book_path)
         with self._stores_lock:
             if normalized not in self._stores:
-                self._stores[normalized] = VectorStore(
-                    self._db_path(normalized), self._config.dimension
-                )
+                dim = self._config.dimension
+                self._stores[normalized] = VectorStore(self._db_path(normalized), dim)
+                self._store_dims[normalized] = dim
             return self._stores[normalized]
+
+    def _replace_store_dimension(self, normalized_book_path: str, dimension: int) -> VectorStore:
+        """Recreate and clear the VectorStore for *normalized_book_path* with *dimension*."""
+        db_path = self._db_path(normalized_book_path)
+        with self._stores_lock:
+            old_store = self._stores.pop(normalized_book_path, None)
+            if old_store is not None:
+                old_store.close()
+            new_store = VectorStore(db_path, dimension)
+            new_store.clear()
+            self._stores[normalized_book_path] = new_store
+            self._store_dims[normalized_book_path] = dimension
+            return new_store
 
     @staticmethod
     def _file_mtime(book_path: str) -> str | None:
@@ -189,9 +272,16 @@ class RAGService:
                 return 0
 
             def _write_index() -> None:
+                nonlocal store
                 if cancel_event is not None and cancel_event.is_set():
                     return
+                actual_dim = int(all_embeddings.shape[1])
+                with self._stores_lock:
+                    current_dim = self._store_dims.get(normalized, self._config.dimension)
+                if actual_dim > 0 and actual_dim != current_dim:
+                    store = self._replace_store_dimension(normalized, actual_dim)
                 metadata = self._expected_metadata()
+                metadata["actual_embedding_dimension"] = str(actual_dim)
                 mtime = self._file_mtime(normalized)
                 if mtime is not None:
                     metadata["file_mtime"] = mtime
@@ -244,13 +334,18 @@ class RAGService:
 
         concurrency = 1 if self._config.provider == "ollama" else _REMOTE_EMBED_CONCURRENCY
         fallback_sequential = False
+        batch_attempts = [0] * len(batches)
 
         if concurrency > 1 and len(batches) > 1:
             sem = asyncio.Semaphore(concurrency)
 
             async def _worker(batch_idx: int) -> None:
                 async with sem:
-                    await _embed_one(batch_idx)
+                    try:
+                        await _embed_one(batch_idx)
+                    except BaseException:
+                        batch_attempts[batch_idx] += 1
+                        raise
 
             pending: set[asyncio.Task[None]] = {
                 asyncio.create_task(_worker(i)) for i in range(len(batches))
@@ -265,7 +360,10 @@ class RAGService:
                         exc = task.exception()
                         if exc is not None and (
                             first_error is None
-                            or (_is_rate_limit_error(first_error) and not _is_rate_limit_error(exc))
+                            or (
+                                _is_retryable_embed_error(first_error)
+                                and not _is_retryable_embed_error(exc)
+                            )
                         ):
                             first_error = exc
                     if first_error is not None or _is_cancelled():
@@ -279,7 +377,11 @@ class RAGService:
             if _is_cancelled():
                 return None
             if first_error is not None:
-                if _is_rate_limit_error(first_error):
+                if _is_retryable_embed_error(first_error):
+                    delay = _retry_backoff_delay(0)
+                    cancelled = await asyncio.to_thread(_backoff_sleep, delay, cancel_event)
+                    if cancelled or _is_cancelled():
+                        return None
                     fallback_sequential = True
                 else:
                     raise first_error
@@ -290,9 +392,21 @@ class RAGService:
             for i in range(len(batches)):
                 if batch_done[i]:
                     continue
-                if _is_cancelled():
-                    return None
-                await _embed_one(i)
+                attempt = batch_attempts[i]
+                while True:
+                    if _is_cancelled():
+                        return None
+                    try:
+                        await _embed_one(i)
+                        break
+                    except Exception as exc:
+                        if not _is_retryable_embed_error(exc) or attempt >= _MAX_EMBED_RETRIES:
+                            raise
+                        delay = _retry_backoff_delay(attempt)
+                        attempt += 1
+                        cancelled = await asyncio.to_thread(_backoff_sleep, delay, cancel_event)
+                        if cancelled or _is_cancelled():
+                            return None
                 if _is_cancelled():
                     return None
 
@@ -348,3 +462,4 @@ class RAGService:
             for store in self._stores.values():
                 store.close()
             self._stores.clear()
+            self._store_dims.clear()

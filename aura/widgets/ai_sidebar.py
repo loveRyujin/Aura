@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from contextlib import suppress
 from typing import Any
@@ -245,9 +246,10 @@ class _StreamingBubble(Vertical):
 class CitationSelected(Message):
     """Internal message posted when any citation chip, source, or link is clicked."""
 
-    def __init__(self, page: int) -> None:
+    def __init__(self, page: int, snippet: str = "") -> None:
         super().__init__()
         self.page = page
+        self.snippet = snippet
 
 
 class PinToggled(Message):
@@ -368,7 +370,7 @@ class SourcePreviewItem(Static):
         super().__init__(f"[b]p.{chunk.page_num + 1}[/b]{sec}: {_escape_markup(snippet)}")
 
     def on_click(self) -> None:
-        self.post_message(CitationSelected(self._chunk.page_num))
+        self.post_message(CitationSelected(self._chunk.page_num, snippet=self._chunk.text))
 
 
 class PinChip(Static):
@@ -528,6 +530,9 @@ class ChatInput(TextArea):
         self._history: list[str] = []
         self._history_idx: int | None = None
         self._draft: str = ""
+        self._tab_cycle_matches: list[str] = []
+        self._tab_cycle_idx: int = -1
+        self._tab_last_completed: str = ""
 
     @property
     def value(self) -> str:
@@ -535,7 +540,68 @@ class ChatInput(TextArea):
 
     @value.setter
     def value(self, val: str) -> None:
+        self._reset_tab_cycle()
         self.load_text(val)
+
+    def _reset_tab_cycle(self) -> None:
+        self._tab_cycle_matches = []
+        self._tab_cycle_idx = -1
+        self._tab_last_completed = ""
+
+    def _try_tab_complete_slash(self) -> bool:
+        """Complete a leading ``/cmd`` token on Tab; return True if handled."""
+        raw = self.text
+        if "\n" in raw:
+            return False
+
+        # Support cycling across multiple prefix matches on consecutive Tab presses.
+        if (
+            self._tab_cycle_matches
+            and len(self._tab_cycle_matches) > 1
+            and raw == self._tab_last_completed
+        ):
+            self._tab_cycle_idx = (self._tab_cycle_idx + 1) % len(self._tab_cycle_matches)
+            matched_cmd = self._tab_cycle_matches[self._tab_cycle_idx]
+            completed = f"/{matched_cmd} "
+            self._tab_last_completed = completed
+            self.load_text(completed)
+            self.move_cursor((0, len(completed)))
+            return True
+
+        lstripped = raw.lstrip()
+        if not lstripped.startswith("/"):
+            return False
+
+        lead_len = len(raw) - len(lstripped)
+        parts = lstripped.split(maxsplit=1)
+        cmd_token = parts[0] if parts else "/"
+        partial = cmd_token[1:]
+        rest = parts[1] if len(parts) > 1 else ""
+        has_space_after_cmd = len(lstripped) > len(cmd_token)
+
+        # Do not intercept Tab when user has already moved past a completed `/cmd ` into arguments.
+        cursor_row, cursor_col = self.cursor_location
+        if cursor_row != 0:
+            return False
+        if has_space_after_cmd and (
+            rest or (partial in SLASH_COMMANDS and cursor_col > lead_len + len(cmd_token))
+        ):
+            if partial in SLASH_COMMANDS or cursor_col > lead_len + len(cmd_token):
+                return False
+
+        matches = [name for name in SLASH_COMMANDS if name.startswith(partial.lower())]
+        if not matches:
+            return False
+
+        matched_cmd = matches[0]
+        prefix = f"/{matched_cmd} "
+        new_text = f"{prefix}{rest}" if rest else prefix
+        self._tab_cycle_matches = matches if not rest else []
+        self._tab_cycle_idx = 0 if not rest else -1
+        self._tab_last_completed = new_text if not rest else ""
+        self.load_text(new_text)
+        self.move_cursor((0, len(prefix)))
+        return True
 
     def record_history(self, text: str) -> None:
         stripped = text.strip()
@@ -545,11 +611,20 @@ class ChatInput(TextArea):
             self._history.append(stripped)
         self._history_idx = None
         self._draft = ""
+        self._reset_tab_cycle()
 
     async def _on_key(self, event: Key) -> None:
         if self.disabled or self.read_only:
             return
         key = event.key
+        if key == "tab":
+            if self._try_tab_complete_slash():
+                event.stop()
+                event.prevent_default()
+                return
+            await super()._on_key(event)
+            return
+        self._reset_tab_cycle()
         if key == "enter":
             event.stop()
             event.prevent_default()
@@ -628,8 +703,25 @@ class QuickPrompt(Static):
 # ── Session list item ────────────────────────────────────────────
 
 
+class _SessionBarLabel(Label):
+    """Keyboard-focusable session switcher header label."""
+
+    can_focus = True
+
+    class Toggled(Message):
+        """Posted when the user activates the session switcher bar via keyboard."""
+
+    def on_key(self, event: Key) -> None:
+        if event.key in ("enter", "space", "down"):
+            event.stop()
+            event.prevent_default()
+            self.post_message(self.Toggled())
+
+
 class SessionItem(Static):
-    """A clickable session entry in the session picker."""
+    """A clickable and keyboard-focusable session entry in the session picker."""
+
+    can_focus = True
 
     DEFAULT_CSS = """
     SessionItem {
@@ -640,7 +732,17 @@ class SessionItem(Static):
     SessionItem:hover {
         background: $primary-darken-2;
     }
+    SessionItem:focus {
+        background: $primary;
+        color: $text;
+        text-style: bold;
+    }
     SessionItem.-active {
+        color: $accent;
+        text-style: bold;
+    }
+    SessionItem.-active:focus {
+        background: $primary;
         color: $accent;
         text-style: bold;
     }
@@ -660,6 +762,10 @@ class SessionItem(Static):
         )
         self._is_active = is_active
 
+    @property
+    def session_id(self) -> str:
+        return self._session_id
+
     def on_mount(self) -> None:
         if self._is_active:
             self.add_class("-active")
@@ -669,8 +775,43 @@ class SessionItem(Static):
         title = _escape_markup(self._title[:30])
         return f"{marker}{title} ({self._message_count} msgs)"
 
+    def _sibling_items(self) -> list[SessionItem]:
+        if isinstance(self.parent, Widget):
+            return [c for c in self.parent.children if isinstance(c, SessionItem)]
+        return [self]
+
+    def on_key(self, event: Key) -> None:
+        if event.key in ("enter", "space"):
+            event.stop()
+            event.prevent_default()
+            self.post_message(self.Selected(self._session_id))
+            return
+        if event.key in ("up", "down", "home", "end"):
+            items = self._sibling_items()
+            if not items:
+                return
+            event.stop()
+            event.prevent_default()
+            try:
+                idx = items.index(self)
+            except ValueError:
+                idx = 0
+            if event.key == "up":
+                target = items[max(0, idx - 1)]
+            elif event.key == "down":
+                target = items[min(len(items) - 1, idx + 1)]
+            elif event.key == "home":
+                target = items[0]
+            else:
+                target = items[-1]
+            target.focus()
+            target.scroll_visible(animate=False)
+
     def on_click(self) -> None:
         self.post_message(self.Selected(self._session_id))
+
+
+SessionSelected = SessionItem.Selected
 
 
 # ── Drag handle ──────────────────────────────────────────────────
@@ -771,6 +912,11 @@ class AISidebar(Widget):
         text-wrap: nowrap;
         text-overflow: ellipsis;
     }
+    AISidebar #session-bar:hover,
+    AISidebar #session-bar:focus {
+        color: $accent;
+        text-style: bold;
+    }
     AISidebar #session-actions {
         width: auto;
         height: 1;
@@ -815,7 +961,8 @@ class AISidebar(Widget):
 
     AISidebar #session-list {
         height: auto;
-        max-height: 8;
+        max-height: 10;
+        overflow-y: auto;
         display: none;
         background: $surface;
     }
@@ -888,9 +1035,10 @@ class AISidebar(Widget):
     class CitationClicked(Message):
         """Ask the app to jump to a 0-indexed cited page."""
 
-        def __init__(self, page: int) -> None:
+        def __init__(self, page: int, snippet: str = "") -> None:
             super().__init__()
             self.page = page
+            self.snippet = snippet
 
     class ContextScopeChanged(Message):
         """Notify the app that the AI context scope changed."""
@@ -922,8 +1070,11 @@ class AISidebar(Widget):
     def __init__(self) -> None:
         super().__init__()
         self._streaming = False
+        self._is_indexing = False
+        self._restore_input_focus = False
         self._ready_for_questions = False
         self._has_document = False
+        self._max_page: int = 0
         self._empty_visible = True
         self._active_session: ChatSession | None = None
         self._pending_user_bubble: ChatBubble | None = None
@@ -950,11 +1101,42 @@ class AISidebar(Widget):
     def context_scope(self) -> ContextScope:
         return self._context_scope
 
+    @property
+    def is_indexing(self) -> bool:
+        return self._is_indexing
+
+    @property
+    def max_page(self) -> int:
+        return self._max_page
+
+    def _effective_max_page(self) -> int | None:
+        return self._max_page if self._max_page > 0 else None
+
+    def set_max_page(self, max_page: int) -> None:
+        """Set the document page count upper bound to filter hallucinated citations."""
+        new_max = max(0, int(max_page))
+        old_max = self._max_page
+        if new_max == old_max:
+            return
+        self._max_page = new_max
+        self._last_cited_pages = [
+            p for p in self._last_cited_pages if 0 <= p and (new_max <= 0 or p < new_max)
+        ]
+        self._citation_cycle_idx = -1
+        if not self.is_mounted or self._streaming:
+            return
+        if new_max > 0:
+            for chip in list(self.query(CitationChip)):
+                if chip._page < 0 or chip._page >= new_max:
+                    chip.remove()
+            if old_max > 0 and new_max > old_max and self._active_session is not None:
+                self.rebuild_chat(self._active_session)
+
     def compose(self) -> ComposeResult:
         yield SidebarDragHandle()
         with Widget(id="sidebar-body"):
             with Horizontal(id="session-header"):
-                yield Label("Chat 1 ▾", id="session-bar")
+                yield _SessionBarLabel("Chat 1 ▾", id="session-bar")
                 with Horizontal(id="session-actions"):
                     yield _ToolbarButton("+New", id="session-new-btn", classes="session-action")
                     yield _ToolbarButton(
@@ -1077,6 +1259,10 @@ class AISidebar(Widget):
         if not text or self._streaming:
             return
         parsed = parse_slash_command(text)
+        if parsed and parsed.validation_error:
+            self.query_one("#slash-hint", Label).display = False
+            self.show_error(parsed.validation_error)
+            return
         if not (parsed and parsed.is_local) and not self._ready_for_questions:
             self.show_index_blocked_hint()
             return
@@ -1099,7 +1285,7 @@ class AISidebar(Widget):
 
     def on_citation_selected(self, event: CitationSelected) -> None:
         event.stop()
-        self.post_message(self.CitationClicked(event.page))
+        self.post_message(self.CitationClicked(event.page, snippet=event.snippet))
 
     def on_pin_toggled(self, event: PinToggled) -> None:
         event.stop()
@@ -1163,20 +1349,38 @@ class AISidebar(Widget):
     ) -> None:
         container = self.query_one("#session-list", VerticalScroll)
         container.remove_children()
-        items = [SessionItem(s, is_active=(s.id == active_id)) for s in sessions[:10]]
+        items = [SessionItem(s, is_active=(s.id == active_id)) for s in sessions]
         if items:
             container.mount_all(items)
+
+    def _focus_active_session_item(self) -> None:
+        if not self._session_list_open:
+            return
+        with suppress(NoMatches):
+            container = self.query_one("#session-list", VerticalScroll)
+            items = list(container.query(SessionItem))
+            if not items:
+                return
+            target = next((it for it in items if it._is_active), items[0])
+            target.focus()
+            target.scroll_visible(animate=False)
 
     def toggle_session_list(self) -> None:
         container = self.query_one("#session-list", VerticalScroll)
         self._session_list_open = not self._session_list_open
         container.display = self._session_list_open
+        if self._session_list_open:
+            self.call_after_refresh(self._focus_active_session_item)
 
     def close_session_list(self) -> None:
         """Collapse the session dropdown if currently open."""
         self._session_list_open = False
         with suppress(NoMatches):
             self.query_one("#session-list", VerticalScroll).display = False
+
+    def on__session_bar_label_toggled(self, event: _SessionBarLabel.Toggled) -> None:
+        event.stop()
+        self.toggle_session_list()
 
     def on_session_item_selected(self, event: SessionItem.Selected) -> None:
         self.close_session_list()
@@ -1208,6 +1412,14 @@ class AISidebar(Widget):
             self._stream_flush_timer = None
         self._stream_flush_pending = False
 
+    def _sync_input_disabled(self) -> None:
+        with suppress(NoMatches):
+            input_widget = self.query_one("#ai-input", ChatInput)
+            can_enable = (
+                not self._has_document or self._ready_for_questions
+            ) and not self._streaming
+            input_widget.disabled = not can_enable
+
     def _finish_streaming(self, *, remove_bubble: bool = True) -> str:
         """Stop streaming timer/state, return accumulated text, and optionally remove bubble."""
         self._streaming = False
@@ -1220,6 +1432,14 @@ class AISidebar(Widget):
         self._current_bubble = None
         if remove_bubble and bubble is not None:
             bubble.remove()
+        self._sync_input_disabled()
+        if self._restore_input_focus:
+            self._restore_input_focus = False
+            if not self.has_class("hidden"):
+                with suppress(NoMatches):
+                    input_widget = self.query_one("#ai-input", ChatInput)
+                    if not input_widget.disabled:
+                        input_widget.focus()
         return text
 
     def _resolve_active_session(self) -> ChatSession | None:
@@ -1272,6 +1492,13 @@ class AISidebar(Widget):
         self._ai_tokens.clear()
         self._flushed_token_count = 0
         scroll = self.query_one("#chat-scroll", VerticalScroll)
+        with suppress(NoMatches):
+            self.query_one("#slash-hint", Label).display = False
+            input_widget = self.query_one("#ai-input", ChatInput)
+            self._restore_input_focus = input_widget.has_focus
+            input_widget.disabled = True
+            if self._restore_input_focus:
+                scroll.focus()
         bubble = _StreamingBubble(model_name)
         scroll.mount(bubble)
         self._current_bubble = bubble
@@ -1306,8 +1533,9 @@ class AISidebar(Widget):
         self._pending_user_bubble = None
         text = self._finish_streaming(remove_bubble=True)
         scroll = self.query_one("#chat-scroll", VerticalScroll)
-        cited_pages = extract_cited_pages(text)
-        linked_text = linkify_citations(text)
+        eff_max = self._effective_max_page()
+        cited_pages = extract_cited_pages(text, max_page=eff_max)
+        linked_text = linkify_citations(text, max_page=eff_max)
         md_bubble = AiMarkdownBubble(linked_text)
         scroll.mount(md_bubble)
 
@@ -1338,7 +1566,8 @@ class AISidebar(Widget):
         if not jump_targets and source_list:
             seen_src: set[int] = set()
             for chunk in source_list:
-                if chunk.page_num not in seen_src:
+                in_bounds = chunk.page_num >= 0 and (eff_max is None or chunk.page_num < eff_max)
+                if in_bounds and chunk.page_num not in seen_src:
                     seen_src.add(chunk.page_num)
                     jump_targets.append(chunk.page_num)
         self._last_cited_pages = jump_targets
@@ -1424,15 +1653,16 @@ class AISidebar(Widget):
             return
 
         self._set_empty_state(False)
+        eff_max = self._effective_max_page()
         if has_summary:
             scroll.mount(CompressedSummaryBanner(session.compressed_summary))
         for idx, msg in enumerate(session.messages):
             if msg.role == "user":
                 scroll.mount(self._make_user_bubble(msg.content))
             elif msg.role == "assistant":
-                cited = extract_cited_pages(msg.content)
+                cited = extract_cited_pages(msg.content, max_page=eff_max)
                 rebuilt_sources = _deserialize_sources(msg.sources)
-                md_bubble = AiMarkdownBubble(linkify_citations(msg.content))
+                md_bubble = AiMarkdownBubble(linkify_citations(msg.content, max_page=eff_max))
                 scroll.mount(md_bubble)
                 scroll.mount(
                     CitationBar(
@@ -1447,7 +1677,10 @@ class AISidebar(Widget):
                 if not jump_targets and rebuilt_sources:
                     seen_src: set[int] = set()
                     for chunk in rebuilt_sources:
-                        if chunk.page_num not in seen_src:
+                        in_bounds = chunk.page_num >= 0 and (
+                            eff_max is None or chunk.page_num < eff_max
+                        )
+                        if in_bounds and chunk.page_num not in seen_src:
                             seen_src.add(chunk.page_num)
                             jump_targets.append(chunk.page_num)
                 if jump_targets:
@@ -1459,6 +1692,10 @@ class AISidebar(Widget):
     def action_cancel_stream(self) -> None:
         if self._streaming:
             self.post_message(self.CancelRequested())
+            return
+        if self._session_list_open:
+            self.close_session_list()
+            self._focus_input()
 
     def action_clear_chat(self) -> None:
         if self._streaming:
@@ -1534,6 +1771,22 @@ class AISidebar(Widget):
 
     def set_has_document(self, has_doc: bool) -> None:
         self._has_document = has_doc
+        if not has_doc:
+            self._is_indexing = False
+            self._ready_for_questions = False
+            self._max_page = 0
+            self._sync_input_disabled()
+        else:
+            # Reset stale page bound from any previously loaded document until set_max_page runs.
+            self._max_page = 0
+
+    def set_indexing_progress(self, done: int, total: int) -> None:
+        """Update non-blocking RAG indexing progress while keeping ``#ai-input`` enabled."""
+        if total > 0:
+            msg = f"Indexing {done}/{total} (Page/Chapter Q&A ready)..."
+        else:
+            msg = "Indexing (Page/Chapter Q&A ready)..."
+        self.update_rag_status(msg, ready=False)
 
     def update_rag_status(
         self,
@@ -1541,13 +1794,25 @@ class AISidebar(Widget):
         ready: bool = False,
         allow_questions: bool | None = None,
     ) -> None:
-        can_ask = ready if allow_questions is None else allow_questions
+        is_indexing = not ready and allow_questions is None
+        self._is_indexing = is_indexing
+        can_ask = True if allow_questions is None else allow_questions
         self._has_document = True
-        label = self.query_one("#rag-status", Label)
-        label.update(_escape_markup(text))
         self._ready_for_questions = can_ask
+
+        display_text = text
+        if is_indexing:
+            m = re.fullmatch(r"Building index:\s*(\d+)/(\d+)", text.strip())
+            if m:
+                display_text = f"Indexing {m.group(1)}/{m.group(2)} (Page/Chapter Q&A ready)..."
+            elif "ready" not in text.lower():
+                base = text[:-3] if text.endswith("...") else text
+                display_text = f"{base} (Page/Chapter Q&A ready)..."
+
+        label = self.query_one("#rag-status", Label)
+        label.update(_escape_markup(display_text))
         input_widget = self.query_one("#ai-input", ChatInput)
-        input_widget.disabled = not can_ask
+        input_widget.disabled = self._streaming or not can_ask
         if not can_ask:
             input_widget.placeholder = "Wait for indexing to finish before asking questions"
         elif ready:
