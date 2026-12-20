@@ -33,7 +33,7 @@ from aura.ai_service import (
     parse_slash_command,
 )
 from aura.bookmarks import Bookmark, BookmarkManager
-from aura.config import EMBEDDING_PROVIDER_DEFAULTS, AppConfig
+from aura.config import AppConfig
 from aura.exporter import default_export_path, export_book_notes
 from aura.markup import escape_markup as _escape_markup
 from aura.paths import normalize_path
@@ -203,7 +203,9 @@ class AuraApp(App):
         self.file_path = _normalize_path(file_path) if file_path else None
         self._explicit_config = config is not None
         self.config = config or AppConfig.load()
-        if not self._explicit_config and not AppConfig.has_config_file():
+        if not self._explicit_config and (
+            not AppConfig.has_config_file() or self.config.load_error is not None
+        ):
             self.config.apply_env_provider_fallback()
         self._setup_wizard_shown = False
         self._ai_service = AIService(self.config.ai)
@@ -312,6 +314,12 @@ class AuraApp(App):
         if not self.is_headless and self._driver is not None:
             set_tgp_sync_mode(True)
         self._apply_ui_config()
+        if self.config.load_error:
+            self.notify(
+                _escape_markup(self.config.load_error),
+                title="Configuration Error",
+                severity="warning",
+            )
         self.query_one(PDFViewer).configure_defaults(self.config.ui)
         self.query_one(TOCPanel).add_class("hidden")
         sidebar = self.query_one(AISidebar)
@@ -850,7 +858,11 @@ class AuraApp(App):
 
     def on_aisidebar_model_switch_requested(self, event: AISidebar.ModelSwitchRequested) -> None:
         self.push_screen(
-            ModelConfigScreen(self.config.ai, is_first_run=False),
+            ModelConfigScreen(
+                self.config.ai,
+                is_first_run=False,
+                save_path=self.config.save_target_path,
+            ),
             callback=self._on_model_configured,
         )
 
@@ -868,6 +880,20 @@ class AuraApp(App):
             return
         self.theme = name
         self.config.ui.theme = name
+        should_persist = not self.config.load_error and (
+            self.config.source_path is not None
+            or AppConfig.has_config_file()
+            or not self._explicit_config
+        )
+        if should_persist:
+            try:
+                self.config.save()
+            except OSError as exc:
+                self.notify(
+                    f"Switched theme to {name} (failed to save config: {_escape_markup(str(exc))}).",
+                    severity="warning",
+                )
+                return
         self.notify(f"Switched theme to {name}.", severity="information")
 
     def on_aisidebar_message_pin_toggled(self, event: AISidebar.MessagePinToggled) -> None:
@@ -886,36 +912,21 @@ class AuraApp(App):
     def _on_model_configured(self, result: ModelConfigResult | None) -> None:
         if not result:
             return
+        old_provider = self.config.ai.provider
+        old_key = self.config.ai.api_key
+        old_base = self.config.ai.api_base
+
         self.config.ai.provider = result.provider
         self.config.ai.model = result.model
         self.config.ai.api_key = result.api_key
         self.config.ai.api_base = result.api_base
         self._ai_service.update_config(self.config.ai)
 
-        embedding_changed = False
-        if (
-            result.provider in EMBEDDING_PROVIDER_DEFAULTS
-            and self.config.embedding.provider != result.provider
-            and not self.config.embedding.api_key
-        ):
-            emb_defaults = EMBEDDING_PROVIDER_DEFAULTS[result.provider]
-            default_dim = 768 if result.provider == "ollama" else 512
-            raw_dim = emb_defaults.get("dimension")
-            self.config.embedding.provider = result.provider
-            self.config.embedding.model = str(
-                emb_defaults.get("model", self.config.embedding.model)
-            )
-            self.config.embedding.api_base = str(emb_defaults.get("api_base", ""))
-            self.config.embedding.dimension = int(raw_dim) if raw_dim is not None else default_dim
-            embedding_changed = True
-
-        if self.config.embedding.provider == result.provider:
-            if result.api_key and not self.config.embedding.api_key:
-                self.config.embedding.api_key = result.api_key
-                embedding_changed = True
-            if result.api_base and not self.config.embedding.api_base:
-                self.config.embedding.api_base = result.api_base
-                embedding_changed = True
+        embedding_changed = self.config.sync_embedding_with_ai(
+            old_ai_provider=old_provider,
+            old_ai_key=old_key,
+            old_ai_base=old_base,
+        )
 
         if embedding_changed:
             self._cancel_rag_worker()
@@ -1635,7 +1646,11 @@ class AuraApp(App):
             ):
                 self._setup_wizard_shown = True
                 self.push_screen(
-                    ModelConfigScreen(self.config.ai, is_first_run=True),
+                    ModelConfigScreen(
+                        self.config.ai,
+                        is_first_run=True,
+                        save_path=self.config.save_target_path,
+                    ),
                     callback=self._on_model_configured,
                 )
 

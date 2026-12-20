@@ -2762,3 +2762,241 @@ class TestAuraAppIntegration:
                         assert scroll.max_scroll_x == 0
 
         asyncio.run(_run())
+
+    def test_model_config_screen_live_provider_switching_and_gemini_embedding_sync(
+        self, isolated_aura_env: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        for var in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY"):
+            monkeypatch.delenv(var, raising=False)
+        pdf_path = _create_sample_pdf(isolated_aura_env / "live_switch.pdf", pages=2)
+
+        async def _run():
+            with (
+                patch(
+                    "aura.rag.RAGService.get_index_status",
+                    return_value=SimpleNamespace(
+                        exists=True, ready=True, stale=False, chunk_count=2
+                    ),
+                ),
+                patch("aura.rag.RAGService.has_index_async", AsyncMock(return_value=True)),
+            ):
+                app = AuraApp(file_path=pdf_path)
+                async with app.run_test() as pilot:
+                    if app._open_worker:
+                        await app._open_worker.wait()
+                    await pilot.pause()
+
+                    await pilot.press("a")
+                    await pilot.pause()
+                    assert isinstance(app.screen, ModelConfigScreen)
+
+                    prov_in = app.screen.query_one("#cfg-provider", Input)
+                    model_in = app.screen.query_one("#cfg-model", Input)
+                    base_in = app.screen.query_one("#cfg-api-base", Input)
+                    key_in = app.screen.query_one("#cfg-api-key", Input)
+
+                    assert prov_in.value == "openai"
+                    assert model_in.value == "gpt-4o-mini"
+
+                    # Live provider switching auto-updates default model & placeholders
+                    prov_in.value = "ollama"
+                    await pilot.pause()
+                    assert model_in.value == "llama3"
+                    assert "http://localhost:11434" in base_in.placeholder
+
+                    prov_in.value = "gemini"
+                    await pilot.pause()
+                    assert model_in.value == "gemini/gemini-2.5-flash"
+                    assert base_in.placeholder == "Optional custom endpoint URL"
+
+                    prov_in.value = "anthropic"
+                    await pilot.pause()
+                    assert model_in.value == "claude-3-haiku-20240307"
+
+                    prov_in.value = "gemini"
+                    await pilot.pause()
+                    assert model_in.value == "gemini/gemini-2.5-flash"
+                    key_in.value = "AIza-gem-test"
+                    app.screen.query_one("#cfg-save", Checkbox).value = True
+                    await pilot.click("#cfg-apply")
+                    await pilot.pause()
+
+                    assert app.config.ai.provider == "gemini"
+                    assert app.config.ai.model == "gemini/gemini-2.5-flash"
+                    assert app.config.embedding.provider == "gemini"
+                    assert app.config.embedding.model == "text-embedding-004"
+                    assert app.config.embedding.resolved_model == "gemini/text-embedding-004"
+                    assert app.config.embedding.dimension == 768
+                    assert app.config.embedding.api_key == "AIza-gem-test"
+
+                    # Custom user-typed model name is preserved across provider switches
+                    sidebar = app.query_one(AISidebar)
+                    ai_input = sidebar.query_one("#ai-input", ChatInput)
+                    ai_input.value = "/model"
+                    sidebar._handle_input_submit()
+                    await pilot.pause()
+                    assert isinstance(app.screen, ModelConfigScreen)
+
+                    prov_in2 = app.screen.query_one("#cfg-provider", Input)
+                    model_in2 = app.screen.query_one("#cfg-model", Input)
+                    model_in2.value = "my-custom-finetune"
+                    await pilot.pause()
+
+                    for next_provider in ("openai", "ollama", "anthropic"):
+                        prov_in2.value = next_provider
+                        await pilot.pause()
+                        assert model_in2.value == "my-custom-finetune"
+
+                    app.screen.query_one("#cfg-save", Checkbox).value = False
+                    await pilot.click("#cfg-apply")
+                    await pilot.pause()
+                    assert app.config.ai.provider == "anthropic"
+                    assert app.config.ai.model == "my-custom-finetune"
+
+        asyncio.run(_run())
+
+    def test_local_cwd_config_round_trip_preserves_ui_and_persists_theme_across_restart(
+        self, isolated_aura_env: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        cwd_dir = isolated_aura_env / "workspace"
+        cwd_dir.mkdir()
+        xdg_toml = isolated_aura_env / "xdg_config" / "aura" / "aura.toml"
+        local_toml = cwd_dir / "aura.toml"
+        local_toml.write_text(
+            '[ai]\nprovider = "openai"\nmodel = "gpt-4o-mini"\napi_key = "sk-local"\n\n'
+            '[ui]\ntheme = "textual-dark"\n\n'
+            '[ui.colors]\nprimary = "#7AA2F7"\naccent = "#7DCFFF"\n\n'
+            '[ui.keybindings]\nnext_page = "space"\n',
+            encoding="utf-8",
+        )
+        monkeypatch.chdir(cwd_dir)
+        monkeypatch.setattr("aura.config.USER_CONFIG_PATH", xdg_toml)
+        monkeypatch.setattr("aura.config.DEFAULT_CONFIG_PATHS", [local_toml, xdg_toml])
+
+        pdf_path = _create_sample_pdf(cwd_dir / "cwd_cfg.pdf", pages=3)
+
+        async def _run():
+            with patch(
+                "aura.rag.RAGService.get_index_status",
+                return_value=SimpleNamespace(exists=True, ready=True, stale=False, chunk_count=3),
+            ):
+                app1 = AuraApp(file_path=pdf_path)
+                async with app1.run_test() as pilot:
+                    if app1._open_worker:
+                        await app1._open_worker.wait()
+                    await pilot.pause()
+
+                    assert app1.config.source_path == local_toml
+                    assert app1.theme == "custom"
+                    await pilot.press("space")
+                    await pilot.pause()
+                    assert app1.query_one(PDFViewer).current_page == 1
+
+                    # Switch model via /model and save -> must write to ./aura.toml, not XDG
+                    await pilot.press("a")
+                    await pilot.pause()
+                    sidebar = app1.query_one(AISidebar)
+                    ai_input = sidebar.query_one("#ai-input", ChatInput)
+                    ai_input.value = "/model"
+                    sidebar._handle_input_submit()
+                    await pilot.pause()
+                    assert isinstance(app1.screen, ModelConfigScreen)
+                    save_cb = app1.screen.query_one("#cfg-save", Checkbox)
+                    assert str(local_toml) in str(save_cb.label)
+                    app1.screen.query_one("#cfg-provider", Input).value = "ollama"
+                    await pilot.pause()
+                    assert app1.screen.query_one("#cfg-model", Input).value == "llama3"
+                    save_cb.value = True
+                    await pilot.click("#cfg-apply")
+                    await pilot.pause()
+
+                    # Switch theme via /theme nord -> must persist to ./aura.toml
+                    ai_input.value = "/theme nord"
+                    sidebar._handle_input_submit()
+                    await pilot.pause()
+                    assert app1.theme == "nord"
+
+                assert not xdg_toml.exists()
+                reloaded_cfg = AppConfig.load(local_toml)
+                assert reloaded_cfg.ai.provider == "ollama"
+                assert reloaded_cfg.ai.model == "llama3"
+                assert reloaded_cfg.ui.theme == "nord"
+                assert reloaded_cfg.ui.colors == {"primary": "#7AA2F7", "accent": "#7DCFFF"}
+                assert reloaded_cfg.ui.keybindings == {"next_page": "space"}
+
+                # Restart app -> /theme nord, ollama model, custom colors, and keybindings all survive
+                app2 = AuraApp(file_path=pdf_path)
+                async with app2.run_test() as pilot2:
+                    if app2._open_worker:
+                        await app2._open_worker.wait()
+                    await pilot2.pause()
+
+                    assert app2.theme == "nord"
+                    assert "custom" in app2.available_themes
+                    assert app2.config.ai.provider == "ollama"
+                    assert app2.config.ai.model == "llama3"
+                    viewer2 = app2.query_one(PDFViewer)
+                    start_pg = viewer2.current_page
+                    await pilot2.press("space")
+                    await pilot2.pause()
+                    assert viewer2.current_page == start_pg + 1
+
+        asyncio.run(_run())
+
+    def test_malformed_toml_graceful_fallback_and_startup_toast(
+        self, isolated_aura_env: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        for var in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY"):
+            monkeypatch.delenv(var, raising=False)
+        broken_raw = '[ai\nprovider = "broken"\n'
+        bad_toml = isolated_aura_env / "aura.toml"
+        bad_toml.write_text(broken_raw, encoding="utf-8")
+        pdf_path = _create_sample_pdf(isolated_aura_env / "bad_cfg.pdf", pages=2)
+
+        async def _run():
+            notifications: list[tuple[str, str]] = []
+            orig_notify = AuraApp.notify
+
+            def _record_notify(self: AuraApp, message: str, *args, **kwargs) -> None:
+                notifications.append((str(message), str(kwargs.get("severity", "information"))))
+                orig_notify(self, message, *args, **kwargs)
+
+            with (
+                patch(
+                    "aura.rag.RAGService.get_index_status",
+                    return_value=SimpleNamespace(
+                        exists=True, ready=True, stale=False, chunk_count=2
+                    ),
+                ),
+                patch.object(AuraApp, "notify", _record_notify),
+            ):
+                app = AuraApp(file_path=pdf_path)
+                async with app.run_test() as pilot:
+                    if app._open_worker:
+                        await app._open_worker.wait()
+                    await pilot.pause()
+
+                    assert app.is_running is True
+                    assert app.config.load_error is not None
+                    assert "aura.toml" in app.config.load_error
+                    assert app.config.ai.provider == "openai"
+                    assert any(
+                        "aura.toml" in msg and sev in ("warning", "error")
+                        for msg, sev in notifications
+                    )
+
+                    # Runtime /theme still works in memory without clobbering the user's broken file
+                    await pilot.press("a")
+                    await pilot.pause()
+                    if isinstance(app.screen, ModelConfigScreen):
+                        await pilot.press("escape")
+                        await pilot.pause()
+                    sidebar = app.query_one(AISidebar)
+                    ai_input = sidebar.query_one("#ai-input", ChatInput)
+                    ai_input.value = "/theme nord"
+                    sidebar._handle_input_submit()
+                    await pilot.pause()
+                    assert app.theme == "nord"
+                    assert bad_toml.read_text(encoding="utf-8") == broken_raw
+
+        asyncio.run(_run())

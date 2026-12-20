@@ -2,6 +2,7 @@
 
 import os
 import tempfile
+import tomllib
 from pathlib import Path
 
 from aura.config import (
@@ -103,6 +104,12 @@ class TestEmbeddingConfigResolved:
     def test_resolved_model_ollama_adds_prefix(self):
         config = EmbeddingConfig(provider="ollama", model="nomic-embed-text")
         assert config.resolved_model == "ollama/nomic-embed-text"
+
+    def test_resolved_model_gemini_adds_and_preserves_prefix(self):
+        cfg_bare = EmbeddingConfig(provider="gemini", model="text-embedding-004")
+        assert cfg_bare.resolved_model == "gemini/text-embedding-004"
+        cfg_prefixed = EmbeddingConfig(provider="gemini", model="gemini/text-embedding-004")
+        assert cfg_prefixed.resolved_model == "gemini/text-embedding-004"
 
     def test_resolved_api_base_custom(self):
         config = EmbeddingConfig(api_base="https://custom.api.com")
@@ -244,9 +251,24 @@ model = "nomic-embed-text"
     def test_embedding_provider_defaults_include_dimensions(self):
         assert EMBEDDING_PROVIDER_DEFAULTS["ollama"]["dimension"] == "768"
         assert EMBEDDING_PROVIDER_DEFAULTS["openai"]["dimension"] == "512"
+        assert EMBEDDING_PROVIDER_DEFAULTS["gemini"]["dimension"] == "768"
+        assert EMBEDDING_PROVIDER_DEFAULTS["gemini"]["model"] == "text-embedding-004"
         assert EmbeddingConfig.default_dimension_for("ollama") == 768
         assert EmbeddingConfig.default_dimension_for("openai") == 512
+        assert EmbeddingConfig.default_dimension_for("gemini") == 768
         assert EmbeddingConfig().dimension == 512
+
+    def test_load_gemini_ai_inherits_gemini_embedding(self, tmp_path: Path):
+        cfg_file = tmp_path / "gemini.toml"
+        cfg_file.write_text('[ai]\nprovider = "gemini"\n', encoding="utf-8")
+
+        config = AppConfig.load(path=cfg_file)
+        assert config.ai.provider == "gemini"
+        assert config.ai.model == "gemini/gemini-2.5-flash"
+        assert config.embedding.provider == "gemini"
+        assert config.embedding.model == "text-embedding-004"
+        assert config.embedding.resolved_model == "gemini/text-embedding-004"
+        assert config.embedding.dimension == 768
 
 
 class TestConfigEnvAndSave:
@@ -420,3 +442,144 @@ class TestConfigEnvAndSave:
         assert saved == target
         if os.name == "posix":
             assert saved.stat().st_mode & 0o777 == 0o600
+
+    def test_env_fallback_syncs_gemini_and_anthropic_embeddings(self, monkeypatch):
+        for var in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY"):
+            monkeypatch.delenv(var, raising=False)
+
+        # Gemini-only env syncs both AI and embedding to Gemini
+        monkeypatch.setenv("GEMINI_API_KEY", "AIza-gem-only")
+        gem_cfg = AppConfig()
+        assert gem_cfg.apply_env_provider_fallback() is True
+        assert gem_cfg.ai.provider == "gemini"
+        assert gem_cfg.ai.model == "gemini/gemini-2.5-flash"
+        assert gem_cfg.embedding.provider == "gemini"
+        assert gem_cfg.embedding.model == "text-embedding-004"
+        assert gem_cfg.embedding.dimension == 768
+        assert gem_cfg.embedding.resolved_api_key == "AIza-gem-only"
+
+        # Anthropic + Gemini env (no OpenAI key) uses Anthropic for AI and Gemini for embeddings
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-key")
+        ant_gem_cfg = AppConfig()
+        assert ant_gem_cfg.apply_env_provider_fallback() is True
+        assert ant_gem_cfg.ai.provider == "anthropic"
+        assert ant_gem_cfg.embedding.provider == "gemini"
+        assert ant_gem_cfg.embedding.model == "text-embedding-004"
+        assert ant_gem_cfg.embedding.dimension == 768
+
+    def test_sync_embedding_preserves_explicit_custom_embedding(self, tmp_path: Path, monkeypatch):
+        for var in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY"):
+            monkeypatch.delenv(var, raising=False)
+        monkeypatch.setenv("GEMINI_API_KEY", "AIza-env")
+
+        cfg_file = tmp_path / "custom_emb.toml"
+        cfg_file.write_text(
+            '[ai]\nprovider = "openai"\napi_key = "sk-1"\n\n'
+            '[embedding]\nprovider = "ollama"\nmodel = "bge-m3"\ndimension = 1024\n',
+            encoding="utf-8",
+        )
+        cfg = AppConfig.load(cfg_file)
+        cfg.ai.provider = "anthropic"
+        cfg.ai.api_key = "sk-ant"
+        assert (
+            cfg.sync_embedding_with_ai(old_ai_provider="openai", old_ai_key="sk-1") is False
+        )
+        assert cfg.embedding.provider == "ollama"
+        assert cfg.embedding.model == "bge-m3"
+        assert cfg.embedding.dimension == 1024
+
+    def test_active_source_path_save_preserves_local_cwd_and_ui_sections(
+        self, tmp_path: Path, monkeypatch
+    ):
+        cwd_dir = tmp_path / "project"
+        cwd_dir.mkdir()
+        xdg_dir = tmp_path / "xdg"
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg_dir))
+        monkeypatch.chdir(cwd_dir)
+
+        local_toml = cwd_dir / "aura.toml"
+        local_toml.write_text(
+            '[ai]\nprovider = "openai"\nmodel = "gpt-4o-mini"\n\n'
+            '[ui]\ntheme = "textual-dark"\ndefault_layout = "spread"\n'
+            'text_width = "85"\nimage_fit = "fit-width"\n'
+            'spread_cover_page = false\nspread_min_width = 120\n\n'
+            '[ui.colors]\nprimary = "#7AA2F7"\naccent = "#7DCFFF"\n\n'
+            '[ui.keybindings]\nnext_page = "space"\nexport_notes = "E"\n',
+            encoding="utf-8",
+        )
+
+        loaded = AppConfig.load()
+        assert loaded.source_path == local_toml
+        assert loaded.save_target_path == local_toml
+
+        loaded.ai.provider = "ollama"
+        loaded.ai.model = "llama3"
+        loaded.sync_embedding_with_ai(old_ai_provider="openai")
+        loaded.ui.theme = "nord"
+        saved_path = loaded.save()
+
+        assert saved_path == local_toml
+        assert not (xdg_dir / "aura" / "aura.toml").exists()
+
+        reloaded = AppConfig.load()
+        assert reloaded.source_path == local_toml
+        assert reloaded.ai.provider == "ollama"
+        assert reloaded.ai.model == "llama3"
+        assert reloaded.embedding.provider == "ollama"
+        assert reloaded.ui.theme == "nord"
+        assert reloaded.ui.default_layout == "spread"
+        assert reloaded.ui.text_width == "85"
+        assert reloaded.ui.image_fit == "fit-width"
+        assert reloaded.ui.spread_cover_page is False
+        assert reloaded.ui.spread_min_width == 120
+        assert reloaded.ui.colors == {"primary": "#7AA2F7", "accent": "#7DCFFF"}
+        assert reloaded.ui.keybindings == {"next_page": "space", "export_notes": "E"}
+
+    def test_malformed_toml_returns_default_config_with_load_error(self, tmp_path: Path):
+        bad_syntax = tmp_path / "broken.toml"
+        bad_syntax.write_text('[ai\nprovider = "openai"\n', encoding="utf-8")
+
+        cfg = AppConfig.load(bad_syntax)
+        assert cfg.load_error is not None
+        assert str(bad_syntax) in cfg.load_error
+        assert cfg.source_path == bad_syntax
+        assert cfg.ai == AIConfig()
+        assert cfg.embedding == EmbeddingConfig()
+        assert cfg.ui == UIConfig()
+
+        bad_type = tmp_path / "bad_type.toml"
+        bad_type.write_text('ai = "not-a-table"\n', encoding="utf-8")
+        cfg_type = AppConfig.load(bad_type)
+        assert cfg_type.load_error is not None
+        assert str(bad_type) in cfg_type.load_error
+
+    def test_config_example_toml_and_project_license_metadata(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        example_path = repo_root / "config.example.toml"
+        with open(example_path, "rb") as f:
+            raw_example = tomllib.load(f)
+
+        assert raw_example["ai"]["provider"] == "openai"
+        assert raw_example["embedding"]["provider"] == "openai"
+        assert raw_example["embedding"]["model"] == "text-embedding-3-small"
+        assert raw_example["embedding"]["dimension"] == 512
+
+        parsed = AppConfig.load(example_path)
+        assert parsed.load_error is None
+        assert parsed.ai.provider == "openai"
+        assert parsed.ai.model == "gpt-4o-mini"
+        assert parsed.embedding.provider == "openai"
+        assert parsed.embedding.model == "text-embedding-3-small"
+        assert parsed.embedding.dimension == 512
+        assert parsed.ui.theme == "textual-dark"
+
+        license_path = repo_root / "LICENSE"
+        assert license_path.is_file()
+        license_text = license_path.read_text(encoding="utf-8")
+        assert "MIT License" in license_text
+        assert "Copyright (c) 2026 lichen" in license_text
+
+        with open(repo_root / "pyproject.toml", "rb") as f:
+            pyproject = tomllib.load(f)
+        assert pyproject["project"]["license"] == "MIT"
+        assert pyproject["project"]["license-files"] == ["LICENSE"]
