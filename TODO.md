@@ -56,12 +56,12 @@
 
 ## `v0.2.1`：P0 优先修复（核心稳定性、检索召回与首次上手）
 
-- [ ] **延迟 `textual_image` 终端探测与 `pymupdf4llm` 按需导入**：将终端图形协议探测推迟至首次进入 `ViewMode.IMAGE` 并校验 `stdin.isatty() and stdout.isatty()`，修复非交互 `stdin` 重定向导致的 `termios.error` 崩溃与文本模式冷启动 ~2.0s 超时卡顿，同时按需懒加载 `pymupdf4llm`（`aura/widgets/pdf_viewer.py`、`aura/widgets/tgp_image.py`、`aura/pdf_engine.py`）
-- [ ] **修复真实 PDF 切块退化**：将 `PDFEngine` 切块文本提取从 `get_text("text")` 升级为 `page.get_text("blocks", flags=TEXT_DEHYPHENATE)`，按结构化文本块与句边界切分并保留跨页 overlap，解决段落合并失效退化为纯字符滑窗硬切与断词截断问题（`aura/chunker.py`）
-- [ ] **修复中文 FTS5 全文检索 0 命中与停用词稀释**：写入与查询两侧对连续 CJK 字符生成重叠二元词（bigram + 单字兜底），保留含连字符/点号的代码与模型复合标识符（如 `gpt-4o-mini`、`sqlite_vec.load`），并过滤英文高频停用词（`aura/vector_store.py`）
-- [ ] **打通首次配置向导与配置文件写回一致性**：修复 `ModelConfigScreen` 切换 Provider 时残留默认模型名（如 `ollama/gpt-4o-mini`）且未同步切换 `[embedding]` 的问题；统一 `config.example.toml` 默认配置；修复 `AppConfig.save()` 忽略当前 `./aura.toml` 写回路径、`/theme` 切换未持久化及 TOML 语法错误未友好捕获的问题（`aura/widgets/modals.py`、`aura/config.py`、`config.example.toml`、`aura/app.py`）
-- [ ] **修复多轮对话历史断层、压缩后引用丢失与取消状态不同步**：对齐 `_build_messages` 保留轮数（3 轮）与 `maybe_compress()` 触发阈值（5 轮及切换会话重置计数器）避免早期轮次静默丢弃；防止后台压缩完成触发 `rebuild_chat()` 清空刚生成的 `Sources (N) ▸` 溯源卡片；同步 `Esc` 取消流式回答时的界面气泡与底层消息状态（`aura/ai_service.py`、`aura/widgets/ai_sidebar.py`）
-- [ ] **补齐根目录 `LICENSE` 文件与 `pyproject.toml` 许可证元数据**：新增 MIT `LICENSE` 并在 `pyproject.toml` 补充 `license` 字段，满足 `brew audit` 与正式开源分发合规要求（`LICENSE`、`pyproject.toml`、`packaging/homebrew/aura.rb`）
+- [x] **延迟 `textual_image` 终端探测与 `pymupdf4llm` 按需导入**：将终端图形协议探测推迟至首次进入 `ViewMode.IMAGE` 并校验 `stdin.isatty() and stdout.isatty()`，修复非交互 `stdin` 重定向导致的 `termios.error` 崩溃与文本模式冷启动 ~2.0s 超时卡顿，同时按需懒加载 `pymupdf4llm`（`aura/widgets/pdf_viewer.py`、`aura/widgets/tgp_image.py`、`aura/pdf_engine.py`）
+- [x] **修复真实 PDF 切块退化**：将 `PDFEngine` 切块文本提取从 `get_text("text")` 升级为 `page.get_text("blocks", flags=TEXT_DEHYPHENATE)`，按结构化文本块与句边界切分并保留跨页 overlap，解决段落合并失效退化为纯字符滑窗硬切与断词截断问题（`aura/chunker.py`）
+- [x] **修复中文 FTS5 全文检索 0 命中与停用词稀释**：写入与查询两侧对连续 CJK 字符生成重叠二元词（bigram + 单字兜底），保留含连字符/点号的代码与模型复合标识符（如 `gpt-4o-mini`、`sqlite_vec.load`），并过滤英文高频停用词（`aura/vector_store.py`）
+- [x] **打通首次配置向导与配置文件写回一致性**：修复 `ModelConfigScreen` 切换 Provider 时残留默认模型名（如 `ollama/gpt-4o-mini`）且未同步切换 `[embedding]` 的问题；统一 `config.example.toml` 默认配置；修复 `AppConfig.save()` 忽略当前 `./aura.toml` 写回路径、`/theme` 切换未持久化及 TOML 语法错误未友好捕获的问题（`aura/widgets/modals.py`、`aura/config.py`、`config.example.toml`、`aura/app.py`）
+- [x] **修复多轮对话历史断层、压缩后引用丢失与取消状态不同步**：对齐 `_build_messages` 保留轮数（3 轮）与 `maybe_compress()` 触发阈值（5 轮及切换会话重置计数器）避免早期轮次静默丢弃；防止后台压缩完成触发 `rebuild_chat()` 清空刚生成的 `Sources (N) ▸` 溯源卡片；同步 `Esc` 取消流式回答时的界面气泡与底层消息状态（`aura/ai_service.py`、`aura/widgets/ai_sidebar.py`）
+- [x] **补齐根目录 `LICENSE` 文件与 `pyproject.toml` 许可证元数据**：新增 MIT `LICENSE` 并在 `pyproject.toml` 补充 `license` 字段，满足 `brew audit` 与正式开源分发合规要求（`LICENSE`、`pyproject.toml`、`packaging/homebrew/aura.rb`）
 
 ---
 
