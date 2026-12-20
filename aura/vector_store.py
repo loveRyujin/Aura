@@ -14,6 +14,188 @@ import sqlite_vec
 
 from aura.chunker import Chunk
 
+FTS_VERSION = "2"
+_FTS_TOKENIZER = "unicode61 tokenchars '_-+./'"
+_MAX_FTS_QUERY_TERMS = 20
+
+_CJK_RUN_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+")
+_CJK_SINGLE_WRAP_RE = re.compile(
+    r"(?<=[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff])[ \t]*\r?\n[ \t]*"
+    r"(?=[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff])"
+)
+_TOKEN_SCAN_RE = re.compile(
+    r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+"
+    r"|[0-9A-Za-z_]+(?:\+\+|(?:[._+\-/]+[0-9A-Za-z_]+)+)?"
+    r"|[^\W_]+"
+)
+
+_EN_STOP_WORDS: frozenset[str] = frozenset(
+    {
+        "a",
+        "about",
+        "above",
+        "after",
+        "again",
+        "against",
+        "all",
+        "am",
+        "an",
+        "and",
+        "any",
+        "are",
+        "as",
+        "at",
+        "be",
+        "because",
+        "been",
+        "before",
+        "being",
+        "below",
+        "between",
+        "both",
+        "but",
+        "by",
+        "can",
+        "could",
+        "did",
+        "do",
+        "does",
+        "doing",
+        "down",
+        "during",
+        "each",
+        "few",
+        "for",
+        "from",
+        "further",
+        "had",
+        "has",
+        "have",
+        "having",
+        "he",
+        "her",
+        "here",
+        "hers",
+        "herself",
+        "him",
+        "himself",
+        "his",
+        "how",
+        "i",
+        "if",
+        "in",
+        "into",
+        "is",
+        "it",
+        "its",
+        "itself",
+        "just",
+        "me",
+        "more",
+        "most",
+        "must",
+        "my",
+        "myself",
+        "no",
+        "nor",
+        "not",
+        "now",
+        "of",
+        "off",
+        "on",
+        "once",
+        "only",
+        "or",
+        "other",
+        "our",
+        "ours",
+        "ourselves",
+        "out",
+        "over",
+        "own",
+        "same",
+        "she",
+        "should",
+        "so",
+        "some",
+        "such",
+        "than",
+        "that",
+        "the",
+        "their",
+        "theirs",
+        "them",
+        "themselves",
+        "then",
+        "there",
+        "these",
+        "they",
+        "this",
+        "those",
+        "through",
+        "to",
+        "too",
+        "under",
+        "until",
+        "up",
+        "very",
+        "was",
+        "we",
+        "were",
+        "what",
+        "when",
+        "where",
+        "which",
+        "while",
+        "who",
+        "whom",
+        "why",
+        "will",
+        "with",
+        "would",
+        "you",
+        "your",
+        "yours",
+        "yourself",
+        "yourselves",
+    }
+)
+
+_CJK_QUESTION_SPLIT_RE = re.compile(
+    r"请问|为什么|是什么|什么是|有哪些|有什么|指的是|讲的是|意思是|怎么|怎样|如何|哪些|哪个|哪里|什么|为何|是否"
+)
+_CJK_PARTICLE_SPLIT_RE = re.compile(
+    r"(?<=[\u3400-\u4dbf\u4e00-\u9fff]{2})[的是](?=[\u3400-\u4dbf\u4e00-\u9fff]{2})"
+)
+_CJK_DEMO_PREFIX_RE = re.compile(
+    r"^(?:这|那|它|本|该)(?:个|些|段|篇|章|节|书|文)?(?:的|是)"
+)
+_CJK_STOP_CHARS: frozenset[str] = frozenset(
+    {"的", "了", "吗", "呢", "吧", "啊", "呀", "是", "么", "啦"}
+)
+_CJK_STOP_BIGRAMS: frozenset[str] = frozenset(
+    {
+        "什么",
+        "怎么",
+        "怎样",
+        "如何",
+        "哪些",
+        "哪个",
+        "哪里",
+        "为何",
+        "请问",
+        "是否",
+        "这个",
+        "那个",
+        "这些",
+        "那些",
+        "我们",
+        "你们",
+        "他们",
+    }
+)
+_CJK_KEEP_DE_WORDS: frozenset[str] = frozenset({"目的", "标的", "有的", "的确"})
+
 
 @dataclass
 class SearchResult:
@@ -23,18 +205,129 @@ class SearchResult:
     distance: float
 
 
+def _expand_compound_parts(token_lower: str) -> list[str]:
+    """Return unique sub-parts for dotted/hyphenated/underscored compound identifiers."""
+    if not any(ch in token_lower for ch in "._-/+"):
+        return []
+
+    parts: list[str] = []
+    seen = {token_lower}
+
+    stripped = token_lower.strip("_")
+    if len(stripped) >= 2 and stripped not in seen:
+        seen.add(stripped)
+        parts.append(stripped)
+
+    for sub in re.split(r"[.\-/+]+", token_lower):
+        sub_clean = sub.strip("_")
+        if len(sub_clean) >= 2 and sub_clean not in seen:
+            seen.add(sub_clean)
+            parts.append(sub_clean)
+
+    for sub in re.split(r"[._\-/+]+", token_lower):
+        if len(sub) >= 2 and sub not in seen:
+            seen.add(sub)
+            parts.append(sub)
+
+    return parts
+
+
+def _normalize_fts_text(text: str) -> str:
+    """Pre-tokenize text for FTS5 indexing while keeping original `chunks.text` untouched.
+
+    - Contiguous CJK runs of length >= 2 emit overlapping character bigrams plus unigrams
+      (and 1-char CJK runs emit the single character).
+    - Compound code/model identifiers (e.g. `gpt-4o-mini`, `sqlite_vec.load`, `Ctrl+T`)
+      emit both the exact compound token and its alphanumeric sub-parts.
+    """
+    if not text:
+        return ""
+    prepared = _CJK_SINGLE_WRAP_RE.sub("", text)
+    tokens: list[str] = []
+    for match in _TOKEN_SCAN_RE.finditer(prepared):
+        tok = match.group(0)
+        if _CJK_RUN_RE.fullmatch(tok):
+            if len(tok) == 1:
+                tokens.append(tok)
+            else:
+                for i in range(len(tok) - 1):
+                    tokens.append(tok[i : i + 2])
+                tokens.extend(tok)
+        else:
+            low = tok.lower()
+            if not low.strip("_+-./"):
+                continue
+            tokens.append(low)
+            tokens.extend(_expand_compound_parts(low))
+    return " ".join(tokens)
+
+
+def _extract_cjk_query_terms(run: str) -> tuple[list[str], list[str]]:
+    """Extract content CJK bigrams (or 1-char unigram) and raw fallback terms from *run*."""
+    fallback = [run] if len(run) == 1 else [run[i : i + 2] for i in range(len(run) - 1)]
+    trimmed = re.sub(r"[吗呢吧啊呀啦]+$", "", run) if len(run) > 1 else run
+
+    content: list[str] = []
+    for clause in _CJK_QUESTION_SPLIT_RE.split(trimmed):
+        if not clause:
+            continue
+        pref = _CJK_DEMO_PREFIX_RE.match(clause)
+        if pref is not None and len(clause) - pref.end() >= 2:
+            clause = clause[pref.end() :]
+        for seg in _CJK_PARTICLE_SPLIT_RE.split(clause):
+            if not seg:
+                continue
+            if seg not in _CJK_KEEP_DE_WORDS:
+                seg = seg.lstrip("的了是吗呢吧啊呀")
+                if seg not in _CJK_KEEP_DE_WORDS:
+                    seg = seg.rstrip("的了是吗呢吧啊呀")
+            if not seg:
+                continue
+            if len(seg) == 1:
+                if seg not in _CJK_STOP_CHARS:
+                    content.append(seg)
+            else:
+                for i in range(len(seg) - 1):
+                    bigram = seg[i : i + 2]
+                    if bigram not in _CJK_STOP_BIGRAMS:
+                        content.append(bigram)
+    return content, fallback
+
+
 def _build_fts_query(query: str) -> str:
-    """Extract safe FTS5 OR terms from an arbitrary user query string."""
-    raw_tokens = re.findall(r"[0-9A-Za-z_]+|[\u4e00-\u9fff]+|\w+", query)
+    """Extract safe, stop-word-filtered FTS5 OR terms from an arbitrary user query string."""
+    primary: list[str] = []
+    secondary: list[str] = []
+    cjk_fallbacks: list[str] = []
+
+    for match in _TOKEN_SCAN_RE.finditer(query):
+        tok = match.group(0)
+        if _CJK_RUN_RE.fullmatch(tok):
+            c_terms, f_terms = _extract_cjk_query_terms(tok)
+            primary.extend(c_terms)
+            cjk_fallbacks.extend(f_terms)
+        else:
+            low = tok.lower()
+            if not low.strip("_+-./"):
+                continue
+            if any(ch in low for ch in "._-/+"):
+                primary.append(low)
+                for part in _expand_compound_parts(low):
+                    if part not in _EN_STOP_WORDS:
+                        secondary.append(part)
+            elif low not in _EN_STOP_WORDS:
+                primary.append(low)
+
+    candidates = primary + secondary if primary else cjk_fallbacks
     seen: set[str] = set()
     terms: list[str] = []
-    for tok in raw_tokens:
+    for tok in candidates:
         if not tok or tok in seen:
             continue
         seen.add(tok)
         escaped = tok.replace('"', '""')
         terms.append(f'"{escaped}"')
-        if len(terms) >= 16:
+        if len(terms) >= _MAX_FTS_QUERY_TERMS:
             break
     return " OR ".join(terms)
 
@@ -69,11 +362,34 @@ class VectorStore:
 
     def _create_fts_table(self, conn: sqlite3.Connection) -> None:
         conn.execute(
-            "CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5("
-            "  text,"
-            "  section,"
-            "  tokenize='unicode61'"
-            ")"
+            f"CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5("
+            f"  text,"
+            f"  section,"
+            f'  tokenize="{_FTS_TOKENIZER}"'
+            f")"
+        )
+
+    def _rebuild_fts(self, conn: sqlite3.Connection) -> None:
+        """(Re)create `chunks_fts` and backfill normalized tokens from `chunks`."""
+        conn.execute("DROP TABLE IF EXISTS chunks_fts")
+        self._create_fts_table(conn)
+        rows = conn.execute("SELECT id, text, section FROM chunks").fetchall()
+        if rows:
+            conn.executemany(
+                "INSERT INTO chunks_fts (rowid, text, section) VALUES (?, ?, ?)",
+                (
+                    (
+                        int(row[0]),
+                        _normalize_fts_text(str(row[1])),
+                        _normalize_fts_text(str(row[2])),
+                    )
+                    for row in rows
+                ),
+            )
+        conn.execute(
+            "INSERT INTO index_meta (key, value) VALUES ('fts_version', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (FTS_VERSION,),
         )
 
     def _ensure_schema(self) -> None:
@@ -81,6 +397,9 @@ class VectorStore:
         assert conn is not None
         conn.execute(
             "CREATE TABLE IF NOT EXISTS metadata (  key TEXT PRIMARY KEY,  value TEXT NOT NULL)"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS index_meta (  key TEXT PRIMARY KEY,  value TEXT NOT NULL)"
         )
         conn.execute(
             "CREATE TABLE IF NOT EXISTS chunks ("
@@ -92,15 +411,30 @@ class VectorStore:
             ")"
         )
         self._create_vec_table(conn)
-        self._create_fts_table(conn)
-        has_chunks = conn.execute("SELECT 1 FROM chunks LIMIT 1").fetchone() is not None
-        if has_chunks:
-            has_fts = conn.execute("SELECT 1 FROM chunks_fts LIMIT 1").fetchone() is not None
-            if not has_fts:
-                conn.execute(
-                    "INSERT INTO chunks_fts (rowid, text, section) "
-                    "SELECT id, text, section FROM chunks"
-                )
+
+        fts_sql_row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'chunks_fts'"
+        ).fetchone()
+        ver_row = conn.execute(
+            "SELECT value FROM index_meta WHERE key = 'fts_version'"
+        ).fetchone()
+        if ver_row is None:
+            ver_row = conn.execute(
+                "SELECT value FROM metadata WHERE key = 'fts_version'"
+            ).fetchone()
+        stored_ver = str(ver_row[0]) if ver_row is not None else None
+        fts_schema_ok = (
+            fts_sql_row is not None and "tokenchars" in str(fts_sql_row[0] or "").lower()
+        )
+
+        if not fts_schema_ok or stored_ver != FTS_VERSION:
+            self._rebuild_fts(conn)
+        else:
+            has_chunks = conn.execute("SELECT 1 FROM chunks LIMIT 1").fetchone() is not None
+            if has_chunks:
+                has_fts = conn.execute("SELECT 1 FROM chunks_fts LIMIT 1").fetchone() is not None
+                if not has_fts:
+                    self._rebuild_fts(conn)
         conn.commit()
 
     def is_indexed(self) -> bool:
@@ -150,7 +484,14 @@ class VectorStore:
                     )
                     conn.executemany(
                         "INSERT INTO chunks_fts (rowid, text, section) VALUES (?, ?, ?)",
-                        ((chunk.chunk_index, chunk.text, chunk.section) for chunk in chunks),
+                        (
+                            (
+                                chunk.chunk_index,
+                                _normalize_fts_text(chunk.text),
+                                _normalize_fts_text(chunk.section),
+                            )
+                            for chunk in chunks
+                        ),
                     )
                 if metadata:
                     conn.executemany(
@@ -350,6 +691,11 @@ class VectorStore:
             conn.execute("DELETE FROM metadata")
             self._create_vec_table(conn)
             self._create_fts_table(conn)
+            conn.execute(
+                "INSERT INTO index_meta (key, value) VALUES ('fts_version', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (FTS_VERSION,),
+            )
             conn.commit()
 
     def close(self) -> None:

@@ -12,7 +12,7 @@ from pathlib import Path
 
 import numpy as np
 
-from aura.chunker import Chunk, chunk_document
+from aura.chunker import CHUNKER_VERSION, Chunk, chunk_document
 from aura.config import EmbeddingConfig
 from aura.embedding import EmbeddingService
 from aura.paths import get_index_dir, normalize_path
@@ -89,6 +89,7 @@ class RAGService:
             "embedding_dimension": str(self._config.dimension),
             "chunk_size": str(self._config.chunk_size),
             "chunk_overlap": str(self._config.chunk_overlap),
+            "chunker_version": CHUNKER_VERSION,
         }
 
     def _db_path(self, book_path: str) -> Path:
