@@ -1,6 +1,6 @@
 [project]
 name = "aura"
-version = "0.2.0"
+version = "0.2.1"
 description = "A modern TUI PDF reader with AI assistant"
 readme = "README.md"
 license = "MIT"

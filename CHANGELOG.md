@@ -5,6 +5,27 @@ All notable changes to Aura are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-20
+
+### Added
+
+- MIT `LICENSE` file and PEP 639 `license` / `license-files` metadata in `pyproject.toml`.
+- Default Gemini embedding provider presets (`gemini/gemini-embedding-001`, 768 dimensions) in the configuration wizard and `config.example.toml`.
+- Persisted per-message RAG citations (`sources_json` in SQLite `messages`) and a collapsible `[Earlier conversation summarized]` banner after history compression.
+
+### Performance
+
+- Deferred `textual_image` terminal capability probing until first entering `ViewMode.IMAGE` via `_LazyPDFImage` and switched `pymupdf4llm` to on-demand lazy import, eliminating the ~2.0s text-mode cold-start stall.
+
+### Fixed
+
+- Guarded terminal graphics probing with `stdin.isatty() and stdout.isatty()` to prevent `termios.error` crashes under non-TTY or redirected `stdin`.
+- Upgraded PDF chunk extraction to structured `page.get_text("blocks", flags=TEXT_DEHYPHENATE)` with sentence-aware splitting and cross-page overlap.
+- Added overlapping CJK bigram + unigram FTS5 indexing, compound identifier preservation (`gpt-4o-mini`, `sqlite_vec.load`), English stop-word filtering, and automatic legacy `chunks_fts` schema upgrade.
+- Synchronized `ModelConfigScreen` provider, chat model, and `[embedding]` defaults when switching providers; preserved active `./aura.toml` write-back paths and `[ui]` / `/theme` persistence; added graceful startup toast fallback on malformed TOML configs.
+- Eliminated pre-compression multi-turn context drop by aligning `_build_messages` retention with `maybe_compress()`, preserved `Sources (N)` cards across background compression, and kept UI bubbles 1:1 synchronized with session history on `Esc` stream cancellation.
+- Re-armed continuous-scroll boundary checks across refresh races and hardened test debounce waits.
+
 ## [0.2.0] - 2026-12-20
 
 ### Added
@@ -71,5 +92,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Collapsible Table of Contents, full-text search, file browser, recent files, bookmarks, and per-book AI chat sessions powered by LiteLLM and local `sqlite-vec` RAG indexing.
 - Async PDF opening, thread-safe LRU rendering caches, standalone PyInstaller build script, and GitHub Actions CI/Release workflows.
 
+[0.2.1]: https://github.com/loveRyujin/Aura/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/loveRyujin/Aura/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/loveRyujin/Aura/releases/tag/v0.1.0

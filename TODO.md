@@ -1,6 +1,6 @@
 # Aura 开发路线与 TODO 清单
 
-> 当前状态：`v0.2.0`（Phase 1 – Phase 4、双页阅读布局、全栈性能优化审计及图像模式单页连续滚动已全部发布于 `v0.2.0`，323 项测试全部通过，Ruff / Mypy 0 报错）
+> 当前状态：`v0.2.1`（Phase 1 – Phase 4、双页阅读布局、全栈性能优化审计、图像模式单页连续滚动及 `v0.2.1` P0 核心稳定性/检索召回/首次上手修复已全部发布，360 项测试全部通过，Ruff / Mypy 0 报错）
 > 版本号原则：遵循语义化版本——Bug 修复、性能优化与小幅体验增强走修订号（如 `0.2.1`、`0.2.2`），较大功能里程碑或结构变更再升次版本号（如 `0.3.0`）。
 
 ---
@@ -54,7 +54,7 @@
 
 ---
 
-## `v0.2.1`：P0 优先修复（核心稳定性、检索召回与首次上手）
+## 已完成（v0.2.1：P0 优先修复——核心稳定性、检索召回与首次上手）
 
 - [x] **延迟 `textual_image` 终端探测与 `pymupdf4llm` 按需导入**：将终端图形协议探测推迟至首次进入 `ViewMode.IMAGE` 并校验 `stdin.isatty() and stdout.isatty()`，修复非交互 `stdin` 重定向导致的 `termios.error` 崩溃与文本模式冷启动 ~2.0s 超时卡顿，同时按需懒加载 `pymupdf4llm`（`aura/widgets/pdf_viewer.py`、`aura/widgets/tgp_image.py`、`aura/pdf_engine.py`）
 - [x] **修复真实 PDF 切块退化**：将 `PDFEngine` 切块文本提取从 `get_text("text")` 升级为 `page.get_text("blocks", flags=TEXT_DEHYPHENATE)`，按结构化文本块与句边界切分并保留跨页 overlap，解决段落合并失效退化为纯字符滑窗硬切与断词截断问题（`aura/chunker.py`）
