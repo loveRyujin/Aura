@@ -10,12 +10,13 @@ from unittest.mock import MagicMock, patch
 
 import pymupdf
 import pytest
+from textual.widgets import DataTable, Input, Static
 
 from aura.__main__ import main
 from aura.app import AuraApp
 from aura.config import AIConfig, AppConfig, EmbeddingConfig, UIConfig
 from aura.doctor import collect_doctor_report, format_doctor_report, mask_api_key, run_doctor
-from aura.widgets.help_screen import HelpScreen, format_binding_spec
+from aura.widgets.help_screen import HELP_CATEGORIES, HelpScreen, format_binding_spec
 from aura.widgets.pdf_viewer import PDFViewer
 
 
@@ -268,3 +269,252 @@ class TestDoctorAndHelpUnits:
 
         _m_filtered, plain_filtered = screen._build_help_markup("nonexistent_binding_xyz")
         assert "No keybindings matching 'nonexistent_binding_xyz'." in plain_filtered
+
+
+class TestHelpScreenTable:
+    """Tests for the DataTable-based `?` HelpScreen layout, navigation, filtering, and sizing."""
+
+    def test_help_screen_datatable_columns_zebra_overrides_and_navigation(
+        self,
+        isolated_aura_env: Path,
+    ) -> None:
+        total_entries = sum(len(entries) for _, entries in HELP_CATEGORIES)
+        cfg = AppConfig(
+            ai=AIConfig(provider="ollama"),
+            ui=UIConfig(keybindings={"next_page": "space", "show_help": "f1"}),
+        )
+
+        async def _run() -> None:
+            app = AuraApp(config=cfg)
+            async with app.run_test(size=(120, 36)) as pilot:
+                await pilot.pause()
+                app.action_show_help()
+                await pilot.pause()
+                assert isinstance(app.screen, HelpScreen)
+                help_screen = app.screen
+
+                table = help_screen.query_one("#help-table", DataTable)
+                empty = help_screen.query_one("#help-empty", Static)
+                assert table.display is True
+                assert empty.display is False
+                assert table.zebra_stripes is True
+                assert table.cursor_type == "row"
+                assert table.show_header is True
+                assert help_screen.focused is table
+
+                headers = [col.label.plain for col in table.ordered_columns]
+                assert headers == ["Category", "Key / Command", "Action"]
+                assert table.row_count == total_entries
+
+                categories_seen = {str(table.get_row_at(i)[0]) for i in range(table.row_count)}
+                assert categories_seen == {
+                    "Navigation",
+                    "View & Zoom",
+                    "Search",
+                    "Bookmarks",
+                    "AI & Commands",
+                }
+
+                # Custom keybinding override row shows `*` badge and `(custom)` marker
+                rows_plain = [
+                    tuple(str(cell) for cell in table.get_row_at(i))
+                    for i in range(table.row_count)
+                ]
+                assert any(
+                    cat == "Navigation"
+                    and key == "Space *"
+                    and act.endswith("(custom)")
+                    for cat, key, act in rows_plain
+                )
+                assert "Space *" in help_screen.rendered_text
+                assert "(custom)" in help_screen.rendered_text
+                assert "Document & Navigation" in help_screen.rendered_text
+
+                # Keyboard row navigation: j / down / k / up / Ctrl+D / Ctrl+U / PgDn / PgUp / G / g / End / Home
+                assert table.cursor_row == 0
+                await pilot.press("j")
+                await pilot.pause()
+                assert table.cursor_row == 1
+                await pilot.press("down")
+                await pilot.pause()
+                assert table.cursor_row == 2
+                await pilot.press("k")
+                await pilot.pause()
+                assert table.cursor_row == 1
+                await pilot.press("up")
+                await pilot.pause()
+                assert table.cursor_row == 0
+
+                await pilot.press("ctrl+d")
+                await pilot.pause()
+                half_row = table.cursor_row
+                assert half_row >= 3
+
+                await pilot.press("ctrl+u")
+                await pilot.pause()
+                assert table.cursor_row == 0
+
+                await pilot.press("space")
+                await pilot.pause()
+                assert table.cursor_row > 0
+                await pilot.press("pageup")
+                await pilot.pause()
+                assert table.cursor_row == 0
+
+                await pilot.press("G")
+                await pilot.pause()
+                assert table.cursor_row == total_entries - 1
+
+                await pilot.press("g")
+                await pilot.pause()
+                assert table.cursor_row == 0
+
+                await pilot.press("end")
+                await pilot.pause()
+                assert table.cursor_row == total_entries - 1
+
+                await pilot.press("home")
+                await pilot.pause()
+                assert table.cursor_row == 0
+
+                # Closing via q
+                await pilot.press("q")
+                await pilot.pause()
+                assert not isinstance(app.screen, HelpScreen)
+
+        asyncio.run(_run())
+
+    def test_help_screen_live_filter_empty_state_and_input_focus_flow(
+        self,
+        isolated_aura_env: Path,
+    ) -> None:
+        total_entries = sum(len(entries) for _, entries in HELP_CATEGORIES)
+        cfg = AppConfig(
+            ai=AIConfig(provider="ollama"),
+            ui=UIConfig(keybindings={"next_page": "space"}),
+        )
+
+        async def _run() -> None:
+            app = AuraApp(config=cfg)
+            async with app.run_test(size=(120, 36)) as pilot:
+                await pilot.pause()
+                await pilot.press("question_mark")
+                await pilot.pause()
+                assert isinstance(app.screen, HelpScreen)
+                help_screen = app.screen
+                table = help_screen.query_one("#help-table", DataTable)
+                empty = help_screen.query_one("#help-empty", Static)
+                filter_input = help_screen.query_one("#help-filter", Input)
+
+                # `/` focuses `#help-filter`; typing `q` or `?` filters instead of closing
+                await pilot.press("slash")
+                await pilot.pause()
+                assert help_screen.focused is filter_input
+
+                await pilot.press("q")
+                await pilot.pause()
+                assert isinstance(app.screen, HelpScreen)
+                assert filter_input.value == "q"
+                assert 0 < table.row_count < total_entries
+
+                await pilot.press("backspace", "question_mark")
+                await pilot.pause()
+                assert isinstance(app.screen, HelpScreen)
+                assert filter_input.value == "?"
+                assert table.row_count >= 1
+
+                # Full category keywords still match 100% despite concise Category labels
+                for query, expected_cat in (
+                    ("Document & Navigation", "Navigation"),
+                    ("Spread", "View & Zoom"),
+                    ("Recolor", "View & Zoom"),
+                    ("Yank", "Bookmarks"),
+                    ("Slash", "AI & Commands"),
+                ):
+                    filter_input.value = query
+                    await pilot.pause()
+                    assert table.display is True
+                    assert empty.display is False
+                    assert table.row_count >= 1
+                    cats = {str(table.get_row_at(i)[0]) for i in range(table.row_count)}
+                    assert expected_cat in cats
+
+                # Filtering by `custom` isolates customized bindings
+                filter_input.value = "custom"
+                await pilot.pause()
+                assert table.row_count == 1
+                assert str(table.get_row_at(0)[1]) == "Space *"
+
+                # Zero-match query (with unclosed bracket) shows `#help-empty` safely
+                filter_input.value = "no_such_key_[unclosed"
+                await pilot.pause()
+                assert table.display is False
+                assert table.row_count == 0
+                assert empty.display is True
+                assert (
+                    help_screen.rendered_text
+                    == "No keybindings matching 'no_such_key_[unclosed'."
+                )
+
+                # Clearing filter restores full table
+                filter_input.value = ""
+                await pilot.pause()
+                assert table.display is True
+                assert empty.display is False
+                assert table.row_count == total_entries
+
+                # `Down` and `Enter` in `#help-filter` return focus to `#help-table`
+                await pilot.press("down")
+                await pilot.pause()
+                assert help_screen.focused is table
+
+                await pilot.press("slash")
+                await pilot.pause()
+                assert help_screen.focused is filter_input
+                await pilot.press("enter")
+                await pilot.pause()
+                assert help_screen.focused is table
+
+                await pilot.press("question_mark")
+                await pilot.pause()
+                assert not isinstance(app.screen, HelpScreen)
+
+        asyncio.run(_run())
+
+    def test_help_screen_responsive_layout_at_80x24_and_120x36(
+        self,
+        isolated_aura_env: Path,
+    ) -> None:
+        cfg = AppConfig(ai=AIConfig(provider="ollama"))
+
+        async def _run() -> None:
+            app = AuraApp(config=cfg)
+            async with app.run_test(size=(80, 24)) as pilot:
+                await pilot.pause()
+                await pilot.press("question_mark")
+                await pilot.pause()
+                assert isinstance(app.screen, HelpScreen)
+                table = app.screen.query_one("#help-table", DataTable)
+
+                # 80x24: sticky header visible, zero horizontal overflow, long actions wrap cleanly
+                header_line = table.render_line(0).text
+                assert "Category" in header_line
+                assert "Key / Command" in header_line
+                assert "Action" in header_line
+                assert table.show_horizontal_scrollbar is False
+                assert table.max_scroll_x == 0
+                assert table.virtual_size.width == table.scrollable_content_region.width
+                act_width_80 = table.ordered_columns[2].width
+                assert max(row.height for row in table.rows.values()) >= 2
+
+                # Resize dynamically to 120x36: Action column expands to fill width, single-line rows
+                await pilot.resize_terminal(120, 36)
+                await pilot.pause()
+                act_width_120 = table.ordered_columns[2].width
+                assert act_width_120 > act_width_80
+                assert table.show_horizontal_scrollbar is False
+                assert table.max_scroll_x == 0
+                assert table.virtual_size.width == table.scrollable_content_region.width
+                assert all(row.height == 1 for row in table.rows.values())
+
+        asyncio.run(_run())
