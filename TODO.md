@@ -1,7 +1,7 @@
 # Aura 开发路线与 TODO 清单
 
-> 当前状态：`v0.1.0 Alpha`（Phase 1 – Phase 4 及图像模式单页连续滚动优化已全部完成并合并至 `main`，Ruff / Mypy 0 报错）
-> 版本号原则：遵循语义化版本——Bug 修复、性能优化与小幅体验增强走修订号（如 `0.1.1`、`0.1.2`），较大功能里程碑或结构变更再升次版本号（如 `0.2.0`）。
+> 当前状态：`v0.2.0`（Phase 1 – Phase 4、双页阅读布局、全栈性能优化审计及图像模式单页连续滚动已全部发布于 `v0.2.0`，323 项测试全部通过，Ruff / Mypy 0 报错）
+> 版本号原则：遵循语义化版本——Bug 修复、性能优化与小幅体验增强走修订号（如 `0.2.1`、`0.2.2`），较大功能里程碑或结构变更再升次版本号（如 `0.3.0`）。
 
 ---
 
@@ -54,7 +54,7 @@
 
 ---
 
-## `v0.1.1`：P0 优先修复（核心稳定性、检索召回与首次上手）
+## `v0.2.1`：P0 优先修复（核心稳定性、检索召回与首次上手）
 
 - [ ] **延迟 `textual_image` 终端探测与 `pymupdf4llm` 按需导入**：将终端图形协议探测推迟至首次进入 `ViewMode.IMAGE` 并校验 `stdin.isatty() and stdout.isatty()`，修复非交互 `stdin` 重定向导致的 `termios.error` 崩溃与文本模式冷启动 ~2.0s 超时卡顿，同时按需懒加载 `pymupdf4llm`（`aura/widgets/pdf_viewer.py`、`aura/widgets/tgp_image.py`、`aura/pdf_engine.py`）
 - [ ] **修复真实 PDF 切块退化**：将 `PDFEngine` 切块文本提取从 `get_text("text")` 升级为 `page.get_text("blocks", flags=TEXT_DEHYPHENATE)`，按结构化文本块与句边界切分并保留跨页 overlap，解决段落合并失效退化为纯字符滑窗硬切与断词截断问题（`aura/chunker.py`）
@@ -65,7 +65,7 @@
 
 ---
 
-## `v0.1.2`：P1 体验打磨（阅读、搜索与侧边栏高频快赢）
+## `v0.2.2`：P1 体验打磨（阅读、搜索与侧边栏高频快赢）
 
 - [ ] **建索引期间解除非全书模式输入锁定与 Embedding 重试兼容**：索引构建期间放开 `Page` / `Chapter` 作用域及 `/summary`、`/vision`、`/translate` 输入；为 Embedding 429 限流补充指数退避等待，并对不支持 `dimensions` 参数的第三方 OpenAI 兼容接口自动降级（`aura/widgets/ai_sidebar.py`、`aura/rag.py`、`aura/embedding.py`）
 - [ ] **目录树跳级修复、加密 PDF 句柄防泄漏与缩窄钳制**：`TOCPanel` 将 `node_stack` 改为记录 `(level, node)` 修复 `1 -> 3` 跳级节点丢失并过滤 `page <= 0` 无效页码；加密 PDF 抛错时关闭 `_doc` 并给出友好提示；终端缩窄时同步钳制 `TOCPanel` 宽度（`aura/widgets/toc_panel.py`、`aura/pdf_engine.py`）
@@ -79,7 +79,7 @@
 
 ---
 
-## `v0.2.0`（Phase 5：核心产品力跃迁）
+## `v0.3.0`（Phase 5：核心产品力跃迁）
 
 ### 阅读与多格式引擎
 
@@ -101,7 +101,7 @@
 
 ---
 
-## `v0.3.0+`（Phase 6：架构演进、测试与分发瘦身）
+## `v0.4.0+`（Phase 6：架构演进、测试与分发瘦身）
 
 - [ ] **移除外部 `poppler-utils`（`pdf2image`）二进制依赖**：统一采用内置 PyMuPDF（`>=2.2`）内存渲染路径，省去每页 `pdftocairo` 子进程启动与临时 PNG 磁盘读写开销，移除 Homebrew `depends_on "poppler"` 降低跨平台安装门槛（`aura/pdf_engine.py`、`pyproject.toml`、`packaging/homebrew/aura.rb`）
 - [ ] **SQLite `schema_version` 迁移机制与 WAL / 后台异步持久化**：为 `aura.db` 建立版本化 Schema 迁移器支撑 Phase 5 表演进，为 `VectorStore` 开启 `WAL`、`busy_timeout` 与清缓存后失效句柄自动重连，并将 `SessionManager` 改为非阻塞增量异步落盘（`aura/storage.py`、`aura/vector_store.py`）
