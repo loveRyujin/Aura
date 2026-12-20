@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import inspect
 import sys
 import threading
@@ -38,6 +39,16 @@ from aura.bookmarks import Bookmark, BookmarkManager
 from aura.command_palette import AuraCommandProvider
 from aura.config import AppConfig
 from aura.exporter import default_export_path, export_book_notes
+from aura.i18n import (
+    SUPPORTED_LANGUAGES,
+    get_language,
+    has_translation,
+    language_label,
+    parse_language,
+    set_language,
+    t,
+    t_pair,
+)
 from aura.markup import escape_markup as _escape_markup
 from aura.paths import normalize_path
 from aura.pdf_engine import PDFEngine, TOCEntry, is_supported_document
@@ -199,6 +210,7 @@ class AuraApp(App):
         Binding("y", "yank_selection", "Copy", show=False, id="yank_selection"),
         Binding("E", "export_notes", "Export", id="export_notes"),
         Binding("question_mark", "show_help", "Help", id="show_help"),
+        Binding("f2", "toggle_language", "Lang", show=False, id="toggle_language"),
         Binding("right,l", "next_page", "Next", id="next_page"),
         Binding("left,h,b", "prev_page", "Prev", id="prev_page"),
         Binding("n", "next_match_or_page", "Next", show=False, id="next_match_or_page"),
@@ -238,6 +250,10 @@ class AuraApp(App):
             not AppConfig.has_config_file() or self.config.load_error is not None
         ):
             self.config.apply_env_provider_fallback()
+        active_lang = set_language(self.config.ui.language)
+        self.config.ui.language = active_lang
+        self.title = t("app.title")
+        self._sync_binding_descriptions()
         self._setup_wizard_shown = False
         self._ai_service = AIService(self.config.ai)
         self._db = AuraDatabase()
@@ -315,7 +331,7 @@ class AuraApp(App):
                 self.theme = target_theme
         except Exception as exc:
             self.notify(
-                f"Invalid theme configuration: {_escape_markup(str(exc))}",
+                t("app.invalid_theme_config", error=_escape_markup(str(exc))),
                 severity="warning",
             )
 
@@ -351,20 +367,31 @@ class AuraApp(App):
         ScrollBar.renderer = _CleanScrollBarRender
         if not self.is_headless and self._driver is not None:
             set_tgp_sync_mode(True)
+        active_lang = set_language(self.config.ui.language)
+        self.config.ui.language = active_lang
+        self.title = t("app.title")
         self._apply_ui_config()
+        self._sync_binding_descriptions()
+        self.refresh_bindings()
         if self.config.load_error:
             self.notify(
                 _escape_markup(self.config.load_error),
-                title="Configuration Error",
+                title=t("app.config_error_title"),
                 severity="warning",
             )
         viewer = self.query_one(PDFViewer)
         viewer.configure_defaults(self.config.ui)
         self._apply_viewer_image_recolor(viewer)
-        self.query_one(TOCPanel).add_class("hidden")
+        toc_panel = self.query_one(TOCPanel)
+        toc_panel.add_class("hidden")
         sidebar = self.query_one(AISidebar)
         sidebar.add_class("hidden")
         sidebar.update_model_label(self.config.ai.resolved_model)
+        if active_lang != "en":
+            for widget in (viewer, toc_panel, sidebar):
+                refresh_fn = getattr(widget, "refresh_language", None)
+                if callable(refresh_fn):
+                    refresh_fn()
         self.query_one("#pdf-scroll").focus()
 
         if self.file_path and self.file_path.exists():
@@ -376,7 +403,7 @@ class AuraApp(App):
                 self.file_path = resumed
                 self._open_pdf(resumed, initial_page=override_page)
             else:
-                self.notify("No recent documents found to resume.", severity="warning")
+                self.notify(t("app.no_recent_documents"), severity="warning")
 
     def _consume_initial_page(self) -> int | None:
         page = self._initial_page
@@ -454,8 +481,9 @@ class AuraApp(App):
         self._open_seq += 1
         seq = self._open_seq
         normalized = _normalize_path(path)
-        self.sub_title = f"Opening {normalized.name}..."
-        self.query_one(PDFViewer).show_loading(f"Opening {normalized.name}...")
+        opening_msg = t("app.opening_file", name=normalized.name)
+        self.sub_title = opening_msg
+        self.query_one(PDFViewer).show_loading(opening_msg)
         self._open_worker = self.run_worker(
             partial(self._open_pdf_async, normalized, seq, initial_page),
             exclusive=True,
@@ -527,13 +555,12 @@ class AuraApp(App):
                     self.sub_title = ""
                 if _is_encrypted_pdf_error(exc):
                     self.notify(
-                        f"Cannot open password-protected PDF '{_escape_markup(normalized.name)}'. "
-                        "Remove the password first.",
-                        title="Encrypted Document",
+                        t("app.encrypted_pdf_msg", name=_escape_markup(normalized.name)),
+                        title=t("app.encrypted_pdf_title"),
                         severity="warning",
                     )
                 else:
-                    self.notify(f"Failed to open PDF: {exc}", severity="error")
+                    self.notify(t("app.open_pdf_failed", error=exc), severity="error")
             return
 
         if seq != self._open_seq or not self.is_running:
@@ -576,10 +603,14 @@ class AuraApp(App):
 
         if rag_status.ready:
             self._rag_indexing = False
-            chunk_text = f" ({rag_status.chunk_count} chunks)" if rag_status.chunk_count else ""
-            sidebar.update_rag_status(f"{_INDEX_READY_MSG}{chunk_text}", ready=True)
+            ready_msg = (
+                t("ai.rag.ready_chunks", count=rag_status.chunk_count)
+                if rag_status.chunk_count
+                else t("ai.rag.ready")
+            )
+            sidebar.update_rag_status(ready_msg, ready=True)
         else:
-            start_msg = _INDEX_STALE_MSG if rag_status.stale else _INDEX_BUILDING_MSG
+            start_msg = t("ai.rag.stale") if rag_status.stale else t("ai.rag.building")
             self._start_rag_worker(engine, book_path, start_msg)
 
     def _update_ai_location(self) -> None:
@@ -652,7 +683,7 @@ class AuraApp(App):
     def _format_header_subtitle(self, filename: str, page_part: str) -> str:
         if self.size.width <= 0:
             return f"{filename}  {page_part}"
-        overhead = cell_len(self.TITLE) + 21
+        overhead = cell_len(self.title) + 21
         max_sub = max(12, self.size.width - overhead)
         max_name = max_sub - cell_len(page_part) - 2
         if max_name >= 6:
@@ -744,7 +775,7 @@ class AuraApp(App):
         def _on_progress(done: int, total: int) -> None:
             if self._active_book_path == book_path:
                 sidebar.update_rag_status(
-                    f"Building index: {done}/{total}",
+                    t("ai.rag.building_progress", done=done, total=total),
                     ready=False,
                     allow_questions=True,
                 )
@@ -766,11 +797,11 @@ class AuraApp(App):
                 self._rag_failed = False
                 if status.ready and chunk_count > 0:
                     sidebar.update_rag_status(
-                        f"{_INDEX_READY_MSG} ({chunk_count} chunks)", ready=True
+                        t("ai.rag.ready_chunks", count=chunk_count), ready=True
                     )
                 else:
                     sidebar.update_rag_status(
-                        "No extractable text (current-page mode)",
+                        t("ai.rag.no_text"),
                         ready=False,
                         allow_questions=True,
                     )
@@ -784,7 +815,7 @@ class AuraApp(App):
             if self._active_book_path == book_path:
                 self._rag_failed = True
                 sidebar.update_rag_status(
-                    f"Index failed (current-page mode): {exc!s:.40}",
+                    t("ai.rag.failed", error=f"{exc!s:.40}"),
                     ready=False,
                     allow_questions=True,
                 )
@@ -878,7 +909,7 @@ class AuraApp(App):
                     page_context, page_context_label = await _fetch_visible_page_context()
                 elif self._rag_indexing:
                     self.notify(
-                        "Index still building — answering from current page context",
+                        t("app.index_building_fallback"),
                         severity="information",
                     )
                     page_context, page_context_label = await _fetch_visible_page_context()
@@ -992,7 +1023,7 @@ class AuraApp(App):
             viewer.go_to_page(event.page, record_history=True)
         else:
             self.notify(
-                f"Cited page p.{event.page + 1} is out of range.",
+                t("app.cited_page_out_of_range", page=event.page + 1),
                 severity="warning",
             )
 
@@ -1013,11 +1044,11 @@ class AuraApp(App):
         name = event.theme_name.strip()
         themes = sorted(self.available_themes.keys())
         if not name or name == "list":
-            self.notify(f"Themes: {', '.join(themes)}", severity="information")
+            self.notify(t("app.themes_list", themes=", ".join(themes)), severity="information")
             return
         if name not in self.available_themes:
             self.notify(
-                f"Unknown theme '{_escape_markup(name)}'. Use /theme list.",
+                t("app.unknown_theme", name=_escape_markup(name)),
                 severity="warning",
             )
             return
@@ -1033,11 +1064,136 @@ class AuraApp(App):
                 self.config.save()
             except OSError as exc:
                 self.notify(
-                    f"Switched theme to {name} (failed to save config: {_escape_markup(str(exc))}).",
+                    t(
+                        "app.theme_switched_save_failed",
+                        name=name,
+                        error=_escape_markup(str(exc)),
+                    ),
                     severity="warning",
                 )
                 return
-        self.notify(f"Switched theme to {name}.", severity="information")
+        self.notify(t("app.theme_switched", name=name), severity="information")
+
+    def _sync_binding_descriptions(self) -> None:
+        owners: list[Any] = [self]
+        if self.is_running:
+            for widget_cls in (PDFViewer, TOCPanel, AISidebar):
+                with suppress(NoMatches):
+                    owners.append(self.query_one(widget_cls))
+            owners.extend(self.screen_stack)
+        for owner in owners:
+            bindings_obj = getattr(owner, "_bindings", None)
+            key_map = getattr(bindings_obj, "key_to_bindings", None)
+            if not isinstance(key_map, dict):
+                continue
+            for key, blist in list(key_map.items()):
+                key_map[key] = [
+                    dataclasses.replace(b, description=t(f"binding.{b.id}"))
+                    if isinstance(b, Binding) and b.id and has_translation(f"binding.{b.id}")
+                    else b
+                    for b in blist
+                ]
+
+    def set_ui_language(
+        self,
+        lang: str,
+        *,
+        persist: bool = True,
+        notify_user: bool = True,
+    ) -> str:
+        """Apply *lang* across active bindings and mounted panels, optionally persisting to TOML."""
+        target = set_language(lang)
+        self.config.ui.language = target
+        self.title = t("app.title")
+        self._sync_binding_descriptions()
+
+        if self.is_running:
+            self.refresh_bindings()
+            with suppress(Exception):
+                self.screen.refresh_bindings()
+            for widget_cls in (PDFViewer, TOCPanel, AISidebar):
+                with suppress(NoMatches):
+                    widget = self.query_one(widget_cls)
+                    refresh_fn = getattr(widget, "refresh_language", None)
+                    if callable(refresh_fn):
+                        refresh_fn()
+            if self.screen_stack:
+                screen_refresh = getattr(self.screen, "refresh_language", None)
+                if callable(screen_refresh):
+                    screen_refresh()
+            with suppress(NoMatches):
+                self._refresh_header_title()
+                self._update_sidebar_context()
+
+        save_error: OSError | None = None
+        should_persist = (
+            persist
+            and not self.config.load_error
+            and (not self._explicit_config or self.config.source_path is not None)
+        )
+        if should_persist:
+            try:
+                self.config.save()
+            except OSError as exc:
+                save_error = exc
+
+        if notify_user:
+            label = language_label(target)
+            if save_error is not None:
+                self.notify(
+                    t(
+                        "app.language_switched_save_failed",
+                        label=label,
+                        error=_escape_markup(str(save_error)),
+                    ),
+                    severity="warning",
+                )
+            else:
+                self.notify(
+                    t("app.language_switched", label=label),
+                    severity="information",
+                )
+        return target
+
+    def action_toggle_language(self) -> None:
+        next_lang = "zh" if get_language() == "en" else "en"
+        self.set_ui_language(next_lang)
+
+    def on_aisidebar_language_switch_requested(self, event: Any) -> None:
+        raw_arg = getattr(event, "language_arg", None)
+        if raw_arg is None:
+            raw_arg = getattr(event, "language", "")
+        arg = str(raw_arg).strip()
+        if not arg:
+            self.action_toggle_language()
+            return
+        if arg.lower() == "list":
+            langs_str = ", ".join(
+                f"{code} ({language_label(code)})" for code in SUPPORTED_LANGUAGES
+            )
+            cur = get_language()
+            self.notify(
+                t_pair(
+                    "Languages: {langs} (current: {current})",
+                    "可用语言: {langs}（当前: {current}）",
+                    langs=langs_str,
+                    current=f"{cur} ({language_label(cur)})",
+                ),
+                severity="information",
+            )
+            return
+        parsed = parse_language(arg)
+        if parsed is not None:
+            self.set_ui_language(parsed)
+            return
+        self.notify(
+            t_pair(
+                "Unknown language '{name}'. Use /lang zh or /lang en (supported: en, zh).",
+                "未知语言「{name}」。请使用 /lang zh 或 /lang en（支持: en, zh）。",
+                name=_escape_markup(arg),
+            ),
+            severity="warning",
+        )
 
     def on_aisidebar_message_pin_toggled(self, event: AISidebar.MessagePinToggled) -> None:
         session = self._session_mgr.active_session
@@ -1049,8 +1205,10 @@ class AuraApp(App):
             sidebar.rebuild_chat(session)
             return
         sidebar.set_message_pinned(event.message_index, pinned)
-        label = "Pinned" if pinned else "Unpinned"
-        self.notify(f"{label} Q&A for Markdown export.", severity="information")
+        self.notify(
+            t("app.qa_pinned") if pinned else t("app.qa_unpinned"),
+            severity="information",
+        )
 
     def _on_model_configured(self, result: ModelConfigResult | None) -> None:
         if not result:
@@ -1105,15 +1263,19 @@ class AuraApp(App):
             try:
                 saved_path = self.config.save()
             except OSError as exc:
-                self.notify(f"Failed to save config: {exc}", severity="error")
+                self.notify(t("app.save_config_failed", error=exc), severity="error")
                 return
             self.notify(
-                f"Model switched to {self.config.ai.resolved_model} (saved to {saved_path.name}).",
+                t(
+                    "app.model_switched_saved",
+                    model=self.config.ai.resolved_model,
+                    filename=saved_path.name,
+                ),
                 severity="information",
             )
         else:
             self.notify(
-                f"Model switched to {self.config.ai.resolved_model}.",
+                t("app.model_switched", model=self.config.ai.resolved_model),
                 severity="information",
             )
 
@@ -1161,7 +1323,7 @@ class AuraApp(App):
         if self._rag_worker and self._rag_worker.is_running:
             return
         self._rag_failed = False
-        self._start_rag_worker(engine, book_path, _INDEX_BUILDING_MSG)
+        self._start_rag_worker(engine, book_path, t("ai.rag.building"))
 
     # ── Cancel ───────────────────────────────────────────────────
 
@@ -1196,7 +1358,7 @@ class AuraApp(App):
     ) -> None:
         session = self._session_mgr.active_session
         if not session:
-            self.notify("No active session to rename.", severity="warning")
+            self.notify(t("app.no_session_to_rename"), severity="warning")
             return
         self.push_screen(
             RenameSessionScreen(display_session_title(session.title, session.book_path)),
@@ -1218,7 +1380,7 @@ class AuraApp(App):
         self.query_one(AISidebar).update_session_bar(renamed)
         self._refresh_session_list()
         self.notify(
-            f"Renamed session to '{_escape_markup(renamed.title)}'.",
+            t("app.session_renamed", title=_escape_markup(renamed.title)),
             severity="information",
         )
 
@@ -1227,7 +1389,7 @@ class AuraApp(App):
     ) -> None:
         session = self._session_mgr.active_session
         if not session:
-            self.notify("No active session to delete.", severity="warning")
+            self.notify(t("app.no_session_to_delete"), severity="warning")
             return
         self.push_screen(
             ConfirmDeleteScreen(display_session_title(session.title, session.book_path)),
@@ -1267,7 +1429,7 @@ class AuraApp(App):
 
         self._activate_session(fallback, session_summaries=prefetched)
         self.notify(
-            f"Deleted session '{_escape_markup(deleted_title)}'.",
+            t("app.session_deleted", title=_escape_markup(deleted_title)),
             severity="information",
         )
 
@@ -1344,7 +1506,7 @@ class AuraApp(App):
     def action_search(self) -> None:
         viewer = self.query_one(PDFViewer)
         if not viewer.engine:
-            self.notify("No document loaded.", severity="warning")
+            self.notify(t("app.no_document_loaded"), severity="warning")
             return
         dialog = SearchDialog(
             initial_query=self._search_query,
@@ -1645,7 +1807,7 @@ class AuraApp(App):
     def action_toggle_bookmark(self) -> None:
         viewer = self.query_one(PDFViewer)
         if not viewer.engine:
-            self.notify("No PDF loaded.", severity="warning")
+            self.notify(t("app.no_pdf_loaded"), severity="warning")
             return
 
         page = viewer.current_page
@@ -1657,9 +1819,9 @@ class AuraApp(App):
         )
         self._update_bookmark_indicator()
         if added:
-            self.notify(f"Bookmarked p.{page + 1}.", severity="information")
+            self.notify(t("app.bookmark_added", page=page + 1), severity="information")
         else:
-            self.notify(f"Removed bookmark from p.{page + 1}.", severity="information")
+            self.notify(t("app.bookmark_removed", page=page + 1), severity="information")
 
     def _selected_screen_text(self, viewer: PDFViewer | None = None) -> str:
         selected = (self.screen.get_selected_text() or "").strip()
@@ -1688,10 +1850,10 @@ class AuraApp(App):
         viewer = self.query_one(PDFViewer)
         selected = self._selected_screen_text(viewer)
         if not selected:
-            self.notify("No text selected", severity="warning")
+            self.notify(t("app.no_text_selected"), severity="warning")
             return
         self.copy_to_clipboard(selected)
-        self.notify("Copied selection to clipboard.", severity="information")
+        self.notify(t("app.copied_selection"), severity="information")
 
     def action_cycle_image_recolor(self) -> None:
         if self._reader_action_blocked():
@@ -1706,7 +1868,9 @@ class AuraApp(App):
             idx = order.index(cur) if cur in order else 0
             new_mode = order[(idx + 1) % len(order)]
         self.config.ui.image_recolor = new_mode
-        self.notify(f"Image recolor: {new_mode}", severity="information")
+        mode_key = f"viewer.recolor.{new_mode}"
+        mode_label = t(mode_key) if has_translation(mode_key) else new_mode
+        self.notify(t("app.image_recolor", mode=mode_label), severity="information")
 
     def action_show_help(self) -> None:
         if isinstance(self.screen, HelpScreen):
@@ -1731,7 +1895,7 @@ class AuraApp(App):
     def jump_to_document_page(self, page: int) -> None:
         viewer = self.query_one(PDFViewer)
         if not viewer.engine:
-            self.notify("No document loaded.", severity="warning")
+            self.notify(t("app.no_document_loaded"), severity="warning")
             return
         if 0 <= page < viewer.engine.page_count:
             viewer.go_to_page(page, record_history=True)
@@ -1739,10 +1903,10 @@ class AuraApp(App):
     def run_quick_slash_command(self, raw_command: str) -> None:
         viewer = self.query_one(PDFViewer)
         if not viewer.engine:
-            self.notify("No document loaded.", severity="warning")
+            self.notify(t("app.no_document_loaded"), severity="warning")
             return
         if self._ai_worker and self._ai_worker.is_running:
-            self.notify("AI response already in progress.", severity="warning")
+            self.notify(t("app.ai_in_progress"), severity="warning")
             return
         sidebar = self.query_one(AISidebar)
         if sidebar.has_class("hidden"):
@@ -1756,7 +1920,7 @@ class AuraApp(App):
     def action_edit_bookmark(self) -> None:
         viewer = self.query_one(PDFViewer)
         if not viewer.engine:
-            self.notify("No document loaded.", severity="warning")
+            self.notify(t("app.no_document_loaded"), severity="warning")
             return
 
         book_path = str(viewer.engine.path)
@@ -1787,7 +1951,7 @@ class AuraApp(App):
     def action_show_bookmarks(self) -> None:
         viewer = self.query_one(PDFViewer)
         if not viewer.engine:
-            self.notify("No PDF loaded.", severity="warning")
+            self.notify(t("app.no_pdf_loaded"), severity="warning")
             return
         bookmarks = self._bookmarks.list_bookmarks(str(viewer.engine.path))
         self.push_screen(
@@ -1798,7 +1962,7 @@ class AuraApp(App):
     def action_export_notes(self) -> None:
         viewer = self.query_one(PDFViewer)
         if not viewer.engine:
-            self.notify("No document loaded.", severity="warning")
+            self.notify(t("app.no_document_loaded"), severity="warning")
             return
         book_path = str(viewer.engine.path)
         bookmarks = self._bookmarks.list_bookmarks(book_path)
@@ -1846,10 +2010,10 @@ class AuraApp(App):
                 only_pinned_qa=result.only_pinned_qa,
             )
         except OSError as exc:
-            self.notify(f"Export failed: {exc}", severity="error")
+            self.notify(t("app.export_failed", error=exc), severity="error")
             return
         self.notify(
-            f"Exported notes to {_escape_markup(str(written))}.",
+            t("app.export_succeeded", path=_escape_markup(str(written))),
             severity="information",
         )
 
@@ -1868,7 +2032,7 @@ class AuraApp(App):
                 if removed:
                     self._update_bookmark_indicator()
                     self.notify(
-                        f"Removed bookmark from p.{result.page + 1}.",
+                        t("app.bookmark_removed", page=result.page + 1),
                         severity="information",
                     )
             elif result.action == "edit":
@@ -1912,7 +2076,7 @@ class AuraApp(App):
         )
         self._update_bookmark_indicator()
         self.notify(
-            f"Saved note for p.{page + 1}.",
+            t("app.bookmark_note_saved", page=page + 1),
             severity="information",
         )
 
@@ -1969,8 +2133,7 @@ class AuraApp(App):
         viewer.toggle_layout()
         if viewer.page_layout == PageLayout.SPREAD and viewer.effective_layout == PageLayout.SINGLE:
             self.notify(
-                f"Spread layout enabled (requires ≥{viewer.effective_spread_min_width} columns; "
-                "using single page until widened).",
+                t("app.spread_narrow_fallback", min_width=viewer.effective_spread_min_width),
                 severity="information",
             )
 
@@ -1978,12 +2141,12 @@ class AuraApp(App):
         if self._reader_action_blocked():
             return
         if not self.query_one(PDFViewer).toggle_cover_page():
-            self.notify("Enable spread layout (d) first.", severity="information")
+            self.notify(t("app.enable_spread_first"), severity="information")
 
     def action_toggle_scroll(self) -> None:
         if not self.query_one(PDFViewer).toggle_scroll_mode():
             self.notify(
-                "Continuous scroll is only available in single-page layout (press d for single page).",
+                t("app.continuous_requires_single"),
                 severity="information",
             )
 

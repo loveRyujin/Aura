@@ -85,6 +85,7 @@ top_k = 5
 # Any built-in Textual theme (e.g. "textual-dark", "nord", "dracula", "tokyo-night", "gruvbox")
 # or "custom" when overriding colors below.
 theme = "textual-dark"
+language = "en"                # "en" | "zh"
 
 # Reader layout & image rendering defaults
 default_layout = "single"      # "single" | "spread"

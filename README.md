@@ -22,6 +22,7 @@ A modern terminal-based PDF reader built with [Textual](https://textual.textuali
 - **Bookmarks, Notes & Markdown Export** - Annotate pages with notes & excerpts (`M`), star AI Q&A (`Ctrl+B`), and export Obsidian / Logseq compatible Markdown (`E`)
 - **Unified Storage & XDG Layout** - Local SQLite database (`aura.db`) for bookmarks, sessions, and recents with automatic legacy JSON migration and clean XDG config/data/cache separation (`--paths`, `--clear-cache`)
 - **Custom Themes & Keybindings** - Switch built-in themes with `/theme`, define custom `[ui.colors]` palettes, and remap actions in `[ui.keybindings]`
+- **Bilingual UI (English / 简体中文)** - Instant live language switching without restart via `F2`, `/lang [zh|en]`, or `Ctrl+P`, plus `--lang zh|en` CLI override and `[ui] language = "zh"` config persistence
 - **Type-Checked & Ready to Distribute** - Verified with `ruff` and `mypy`, packaged via PyInstaller, Python wheel/sdist (PyPI Trusted Publishing), and Homebrew formula
 
 ## Requirements
@@ -69,6 +70,10 @@ uv run python -m aura path/to/file.pdf
 # Launch without file (use 'o' to open file browser)
 uv run aura
 
+# Launch with Simplified Chinese or English UI (overrides aura.toml)
+uv run aura --lang zh path/to/file.pdf
+uv run aura --lang en path/to/file.pdf
+
 # Run environment, terminal graphics, SQLite/sqlite-vec, PDF/Poppler & AI diagnostics
 uv run aura --doctor
 
@@ -108,6 +113,7 @@ uv build
 | `t`              | Toggle TOC panel (filterable & tracks chapter)|
 | `a`              | Toggle AI sidebar                             |
 | `Ctrl+P`         | Open Command Palette (actions, chapters, bookmarks, AI) |
+| `F2`             | Toggle UI language (English / 简体中文)       |
 | `?`              | Open filterable keybindings & commands help   |
 | `y`              | Copy selected text to clipboard               |
 | `m`              | Toggle bookmark for current page              |
@@ -207,6 +213,7 @@ Aura uses [LiteLLM](https://docs.litellm.ai/) under the hood, supporting 100+ LL
 - `/vision [question]` — Analyze the rendered image of the current page (formulas, diagrams, scans)
 - `/model` — Switch AI provider / model at runtime
 - `/theme [name|list]` — Switch UI theme at runtime (e.g. `/theme nord`)
+- `/lang [zh|en|list]` — Switch or toggle UI language at runtime (English / 简体中文)
 
 ## RAG Indexing
 
@@ -221,7 +228,7 @@ Aura follows standard XDG directories (via `platformdirs`):
 - **Persistent Data**: `$XDG_DATA_HOME/aura/aura.db` (unified SQLite storage for bookmarks, notes, sessions, and recent files, automatically migrating legacy JSON files once on startup)
 - **Clearable Cache**: `$XDG_CACHE_HOME/aura/indexes/` (hybrid FTS5 + vector retrieval indexes; clear anytime with `aura --clear-cache`)
 
-Customize themes and bindings in `aura.toml` under `[ui]`, `[ui.colors]`, and `[ui.keybindings]` (see [config.example.toml](config.example.toml)).
+Customize UI language (`[ui] language = "zh"` or `"en"`), themes, and bindings in `aura.toml` under `[ui]`, `[ui.colors]`, and `[ui.keybindings]` (see [config.example.toml](config.example.toml)).
 
 In the bookmark list (`B`), `Enter` jumps to the selected bookmark, `e` edits its title/note/excerpt, `d` removes it, and `x` opens the Markdown export dialog.
 

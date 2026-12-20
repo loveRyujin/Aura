@@ -15,6 +15,7 @@ from textual.containers import Vertical
 from textual.screen import ModalScreen
 from textual.widgets import DataTable, Input, Label, Static
 
+from aura.i18n import get_catalog, t
 from aura.markup import escape_markup as _escape_markup
 
 _CATEGORY_COL_WIDTH = 13
@@ -33,6 +34,7 @@ class HelpEntry:
     default_keys: str
     description: str
     action_id: str | None = None
+    i18n_key: str | None = None
 
 
 @dataclass(frozen=True)
@@ -98,92 +100,305 @@ HELP_CATEGORIES: tuple[tuple[str, tuple[HelpEntry, ...]], ...] = (
     (
         "Document & Navigation",
         (
-            HelpEntry("o", "Open document (PDF / EPUB / MOBI / XPS / CBZ)", "open_file"),
-            HelpEntry("t", "Toggle Table of Contents panel", "toggle_toc"),
-            HelpEntry("→ / l", "Next page (or spread)", "next_page"),
-            HelpEntry("← / h / b", "Previous page (or spread)", "prev_page"),
-            HelpEntry("j / ↓", "Scroll down", "scroll_down"),
-            HelpEntry("k / ↑", "Scroll up", "scroll_up"),
-            HelpEntry("Ctrl+D / Ctrl+U", "Half-page scroll down / up", "half_page_down"),
-            HelpEntry("PgDn / PgUp", "Full-page scroll down / up", "page_down"),
-            HelpEntry("g / gg", "Go to page dialog / jump to first page", "g_prefix"),
-            HelpEntry("G", "Jump to last page", "last_page"),
-            HelpEntry("Ctrl+P", "Open Command Palette (actions, chapters, bookmarks, AI)"),
-            HelpEntry("?", "Show this keybindings help overlay", "show_help"),
-            HelpEntry("q", "Quit Aura", "quit"),
+            HelpEntry(
+                "o",
+                "Open document (PDF / EPUB / MOBI / XPS / CBZ)",
+                "open_file",
+                "help.entry.open_file",
+            ),
+            HelpEntry(
+                "t",
+                "Toggle Table of Contents panel",
+                "toggle_toc",
+                "help.entry.toggle_toc",
+            ),
+            HelpEntry("→ / l", "Next page (or spread)", "next_page", "help.entry.next_page"),
+            HelpEntry(
+                "← / h / b",
+                "Previous page (or spread)",
+                "prev_page",
+                "help.entry.prev_page",
+            ),
+            HelpEntry("j / ↓", "Scroll down", "scroll_down", "help.entry.scroll_down"),
+            HelpEntry("k / ↑", "Scroll up", "scroll_up", "help.entry.scroll_up"),
+            HelpEntry(
+                "Ctrl+D / Ctrl+U",
+                "Half-page scroll down / up",
+                "half_page_down",
+                "help.entry.half_page",
+            ),
+            HelpEntry(
+                "PgDn / PgUp",
+                "Full-page scroll down / up",
+                "page_down",
+                "help.entry.full_page",
+            ),
+            HelpEntry(
+                "g / gg",
+                "Go to page dialog / jump to first page",
+                "g_prefix",
+                "help.entry.g_prefix",
+            ),
+            HelpEntry("G", "Jump to last page", "last_page", "help.entry.last_page"),
+            HelpEntry(
+                "Ctrl+P",
+                "Open Command Palette (actions, chapters, bookmarks, AI)",
+                i18n_key="help.entry.command_palette",
+            ),
+            HelpEntry(
+                "F2",
+                "Toggle UI language (English / 简体中文)",
+                "toggle_language",
+                "help.entry.toggle_language",
+            ),
+            HelpEntry(
+                "?",
+                "Show this keybindings help overlay",
+                "show_help",
+                "help.entry.show_help",
+            ),
+            HelpEntry("q", "Quit Aura", "quit", "help.entry.quit"),
         ),
     ),
     (
         "View / Spread / Image Zoom & Recolor",
         (
-            HelpEntry("v", "Toggle view mode (Markdown text / rendered image)", "toggle_view"),
-            HelpEntry("d", "Toggle single-page / two-page spread layout", "toggle_layout"),
-            HelpEntry("D", "Toggle solo cover page in spread layout", "toggle_cover_page"),
-            HelpEntry("c", "Toggle paginated / continuous scroll mode", "toggle_scroll"),
-            HelpEntry("+ / =", "Zoom in (image) or widen column (text)", "zoom_in"),
-            HelpEntry("-", "Zoom out (image) or narrow column (text)", "zoom_out"),
-            HelpEntry("0", "Reset zoom / text width to default", "zoom_reset"),
+            HelpEntry(
+                "v",
+                "Toggle view mode (Markdown text / rendered image)",
+                "toggle_view",
+                "help.entry.toggle_view",
+            ),
+            HelpEntry(
+                "d",
+                "Toggle single-page / two-page spread layout",
+                "toggle_layout",
+                "help.entry.toggle_layout",
+            ),
+            HelpEntry(
+                "D",
+                "Toggle solo cover page in spread layout",
+                "toggle_cover_page",
+                "help.entry.toggle_cover_page",
+            ),
+            HelpEntry(
+                "c",
+                "Toggle paginated / continuous scroll mode",
+                "toggle_scroll",
+                "help.entry.toggle_scroll",
+            ),
+            HelpEntry(
+                "+ / =",
+                "Zoom in (image) or widen column (text)",
+                "zoom_in",
+                "help.entry.zoom_in",
+            ),
+            HelpEntry(
+                "-",
+                "Zoom out (image) or narrow column (text)",
+                "zoom_out",
+                "help.entry.zoom_out",
+            ),
+            HelpEntry(
+                "0",
+                "Reset zoom / text width to default",
+                "zoom_reset",
+                "help.entry.zoom_reset",
+            ),
             HelpEntry(
                 "f",
                 "Cycle fit mode (Fit-Page / Fit-Width / Fit-Height) or text width",
                 "toggle_fit_mode",
+                "help.entry.toggle_fit_mode",
             ),
-            HelpEntry("H / Shift+←", "Pan zoomed page left", "pan_left"),
-            HelpEntry("L / Shift+→", "Pan zoomed page right", "pan_right"),
+            HelpEntry("H / Shift+←", "Pan zoomed page left", "pan_left", "help.entry.pan_left"),
+            HelpEntry("L / Shift+→", "Pan zoomed page right", "pan_right", "help.entry.pan_right"),
             HelpEntry(
                 "i",
                 "Cycle image recolor filter (none / dark / sepia)",
                 "cycle_image_recolor",
+                "help.entry.cycle_image_recolor",
             ),
         ),
     ),
     (
         "Search & Jump History",
         (
-            HelpEntry("/", "Search in document (live, case-sensitive & regex)", "search"),
-            HelpEntry("n", "Next search match (or next page when idle)", "next_match_or_page"),
-            HelpEntry("N", "Previous search match", "prev_match"),
-            HelpEntry("Esc", "Clear active search highlights", "clear_search"),
-            HelpEntry("Ctrl+O", "Jump back in navigation history", "jump_back"),
-            HelpEntry("Ctrl+I", "Jump forward in navigation history", "jump_forward"),
+            HelpEntry(
+                "/",
+                "Search in document (live, case-sensitive & regex)",
+                "search",
+                "help.entry.search",
+            ),
+            HelpEntry(
+                "n",
+                "Next search match (or next page when idle)",
+                "next_match_or_page",
+                "help.entry.next_match_or_page",
+            ),
+            HelpEntry("N", "Previous search match", "prev_match", "help.entry.prev_match"),
+            HelpEntry(
+                "Esc",
+                "Clear active search highlights",
+                "clear_search",
+                "help.entry.clear_search",
+            ),
+            HelpEntry(
+                "Ctrl+O",
+                "Jump back in navigation history",
+                "jump_back",
+                "help.entry.jump_back",
+            ),
+            HelpEntry(
+                "Ctrl+I",
+                "Jump forward in navigation history",
+                "jump_forward",
+                "help.entry.jump_forward",
+            ),
         ),
     ),
     (
         "Bookmarks / Notes / Yank & Export",
         (
-            HelpEntry("m", "Toggle bookmark on current page", "toggle_bookmark"),
+            HelpEntry(
+                "m",
+                "Toggle bookmark on current page",
+                "toggle_bookmark",
+                "help.entry.toggle_bookmark",
+            ),
             HelpEntry(
                 "M",
                 "Edit bookmark title, reading note & excerpt / paragraph picker",
                 "edit_bookmark",
+                "help.entry.edit_bookmark",
             ),
-            HelpEntry("B", "Show bookmarks list (e edit, d delete, x export)", "show_bookmarks"),
-            HelpEntry("y", "Copy selected text to clipboard", "yank_selection"),
-            HelpEntry("E", "Export bookmarks, notes & pinned Q&A to Markdown", "export_notes"),
+            HelpEntry(
+                "B",
+                "Show bookmarks list (e edit, d delete, x export)",
+                "show_bookmarks",
+                "help.entry.show_bookmarks",
+            ),
+            HelpEntry(
+                "y",
+                "Copy selected text to clipboard",
+                "yank_selection",
+                "help.entry.yank_selection",
+            ),
+            HelpEntry(
+                "E",
+                "Export bookmarks, notes & pinned Q&A to Markdown",
+                "export_notes",
+                "help.entry.export_notes",
+            ),
         ),
     ),
     (
         "AI Assistant & Slash Commands",
         (
-            HelpEntry("a", "Toggle AI assistant sidebar", "toggle_ai"),
-            HelpEntry("Ctrl+N", "Start new chat session", "ai_new_session"),
-            HelpEntry("Ctrl+R", "Rename active chat session", "ai_rename_session"),
-            HelpEntry("Ctrl+D", "Delete active chat session (when AI focused)", "ai_delete_session"),
-            HelpEntry("Ctrl+S", "Cycle AI context scope (Book / Chapter / Page)", "ai_cycle_scope"),
-            HelpEntry("Ctrl+T", "Switch AI provider / model", "ai_switch_model"),
-            HelpEntry("Ctrl+G", "Jump to cited page from latest AI reply", "ai_jump_citation"),
-            HelpEntry("Ctrl+B", "Pin / unpin latest AI answer for Markdown export", "ai_pin_message"),
-            HelpEntry("Ctrl+L", "Clear active chat messages", "ai_clear_chat"),
-            HelpEntry("Shift+Enter / Ctrl+J", "Insert newline in AI chat input"),
-            HelpEntry("↑ / ↓ / Tab", "Prompt history & slash-command completion in AI input"),
-            HelpEntry("/summary [notes]", "Summarize current page or chapter"),
-            HelpEntry("/keypoints [notes]", "Extract key takeaways as bullet points"),
-            HelpEntry("/translate [lang]", "Translate content (default: Chinese <-> English)"),
-            HelpEntry("/explain <concept>", "Explain a concept in document context"),
-            HelpEntry("/quiz [notes]", "Generate quiz questions with answers"),
-            HelpEntry("/vision [question]", "Analyze rendered page image (diagrams, formulas, scans)"),
-            HelpEntry("/model", "Open AI provider / model configuration"),
-            HelpEntry("/theme [name|list]", "Switch or list UI color themes"),
+            HelpEntry("a", "Toggle AI assistant sidebar", "toggle_ai", "help.entry.toggle_ai"),
+            HelpEntry(
+                "Ctrl+N",
+                "Start new chat session",
+                "ai_new_session",
+                "help.entry.ai_new_session",
+            ),
+            HelpEntry(
+                "Ctrl+R",
+                "Rename active chat session",
+                "ai_rename_session",
+                "help.entry.ai_rename_session",
+            ),
+            HelpEntry(
+                "Ctrl+D",
+                "Delete active chat session (when AI focused)",
+                "ai_delete_session",
+                "help.entry.ai_delete_session",
+            ),
+            HelpEntry(
+                "Ctrl+S",
+                "Cycle AI context scope (Book / Chapter / Page)",
+                "ai_cycle_scope",
+                "help.entry.ai_cycle_scope",
+            ),
+            HelpEntry(
+                "Ctrl+T",
+                "Switch AI provider / model",
+                "ai_switch_model",
+                "help.entry.ai_switch_model",
+            ),
+            HelpEntry(
+                "Ctrl+G",
+                "Jump to cited page from latest AI reply",
+                "ai_jump_citation",
+                "help.entry.ai_jump_citation",
+            ),
+            HelpEntry(
+                "Ctrl+B",
+                "Pin / unpin latest AI answer for Markdown export",
+                "ai_pin_message",
+                "help.entry.ai_pin_message",
+            ),
+            HelpEntry(
+                "Ctrl+L",
+                "Clear active chat messages",
+                "ai_clear_chat",
+                "help.entry.ai_clear_chat",
+            ),
+            HelpEntry(
+                "Shift+Enter / Ctrl+J",
+                "Insert newline in AI chat input",
+                i18n_key="help.entry.ai_newline",
+            ),
+            HelpEntry(
+                "↑ / ↓ / Tab",
+                "Prompt history & slash-command completion in AI input",
+                i18n_key="help.entry.ai_history_tab",
+            ),
+            HelpEntry(
+                "/summary [notes]",
+                "Summarize current page or chapter",
+                i18n_key="help.entry.slash_summary",
+            ),
+            HelpEntry(
+                "/keypoints [notes]",
+                "Extract key takeaways as bullet points",
+                i18n_key="help.entry.slash_keypoints",
+            ),
+            HelpEntry(
+                "/translate [lang]",
+                "Translate content (default: Chinese <-> English)",
+                i18n_key="help.entry.slash_translate",
+            ),
+            HelpEntry(
+                "/explain <concept>",
+                "Explain a concept in document context",
+                i18n_key="help.entry.slash_explain",
+            ),
+            HelpEntry(
+                "/quiz [notes]",
+                "Generate quiz questions with answers",
+                i18n_key="help.entry.slash_quiz",
+            ),
+            HelpEntry(
+                "/vision [question]",
+                "Analyze rendered page image (diagrams, formulas, scans)",
+                i18n_key="help.entry.slash_vision",
+            ),
+            HelpEntry(
+                "/model",
+                "Open AI provider / model configuration",
+                i18n_key="help.entry.slash_model",
+            ),
+            HelpEntry(
+                "/theme [name|list]",
+                "Switch or list UI color themes",
+                i18n_key="help.entry.slash_theme",
+            ),
+            HelpEntry(
+                "/lang [zh|en]",
+                "Switch UI language (English / 简体中文)",
+                i18n_key="help.entry.slash_lang",
+            ),
         ),
     ),
 )
@@ -194,6 +409,14 @@ _CATEGORY_SHORT_LABELS: dict[str, str] = {
     "Search & Jump History": "Search",
     "Bookmarks / Notes / Yank & Export": "Bookmarks",
     "AI Assistant & Slash Commands": "AI & Commands",
+}
+
+_CATEGORY_I18N_KEYS: dict[str, tuple[str, str]] = {
+    "Document & Navigation": ("help.cat.nav.full", "help.cat.nav.short"),
+    "View / Spread / Image Zoom & Recolor": ("help.cat.view.full", "help.cat.view.short"),
+    "Search & Jump History": ("help.cat.search.full", "help.cat.search.short"),
+    "Bookmarks / Notes / Yank & Export": ("help.cat.bookmarks.full", "help.cat.bookmarks.short"),
+    "AI Assistant & Slash Commands": ("help.cat.ai.full", "help.cat.ai.short"),
 }
 
 
@@ -311,9 +534,9 @@ class HelpScreen(ModalScreen[None]):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="help-container"):
-            yield Label("Aura Keybindings & Commands", id="help-title")
+            yield Label(t("help.title"), id="help-title")
             yield Input(
-                placeholder="Press / to filter bindings, commands, or categories...",
+                placeholder=t("help.filter_placeholder"),
                 id="help-filter",
             )
             yield _HelpDataTable(
@@ -324,9 +547,18 @@ class HelpScreen(ModalScreen[None]):
             )
             yield Static("", id="help-empty")
             yield Label(
-                "j/k ↑/↓: Move • Ctrl+D/U: Page • /: Filter • ?/q/Esc: Close",
+                t("help.footer_hint"),
                 id="help-footer-hint",
             )
+
+    def refresh_language(self) -> None:
+        """Re-render static labels, table columns, and rows for the active UI language."""
+        if not self.is_mounted:
+            return
+        self.query_one("#help-title", Label).update(t("help.title"))
+        self.query_one("#help-filter", Input).placeholder = t("help.filter_placeholder")
+        self.query_one("#help-footer-hint", Label).update(t("help.footer_hint"))
+        self._refresh_content(reset_cursor=False)
 
     def on_mount(self) -> None:
         self._refresh_content(reset_cursor=True)
@@ -347,68 +579,110 @@ class HelpScreen(ModalScreen[None]):
                 return format_binding_spec(raw), True
         return entry.default_keys, False
 
-    def _collect_filtered_rows(self, query: str) -> list[_ResolvedHelpRow]:
-        needle = query.strip().lower()
-        overrides = self._effective_overrides()
+    def _collect_rows_for_needle(
+        self,
+        needle: str,
+        overrides: Mapping[str, str],
+        catalog: Mapping[str, tuple[str, str]],
+    ) -> list[_ResolvedHelpRow]:
         rows: list[_ResolvedHelpRow] = []
-
         for category_name, entries in HELP_CATEGORIES:
-            short_cat = _CATEGORY_SHORT_LABELS.get(category_name, category_name)
-            cat_matches_all = bool(
-                needle and (needle in category_name.lower() or needle in short_cat.lower())
-            )
-            cat_rows: list[tuple[str, bool, HelpEntry]] = []
+            short_en = _CATEGORY_SHORT_LABELS.get(category_name, category_name)
+            cat_keys = _CATEGORY_I18N_KEYS.get(category_name)
+            if cat_keys is not None:
+                full_key, short_key = cat_keys
+                cat_full_display = t(full_key)
+                cat_short_display = t(short_key)
+                cat_full_en, cat_full_zh = catalog.get(full_key, (category_name, category_name))
+                cat_short_en, cat_short_zh = catalog.get(short_key, (short_en, short_en))
+            else:
+                cat_full_display = category_name
+                cat_short_display = short_en
+                cat_full_en = cat_full_zh = category_name
+                cat_short_en = cat_short_zh = short_en
+
+            cat_haystack = " ".join(
+                (cat_full_en, cat_full_zh, cat_short_en, cat_short_zh)
+            ).lower()
+            cat_matches_all = bool(needle and needle in cat_haystack)
+
+            cat_rows: list[tuple[str, bool, str]] = []
             for entry in entries:
                 keys_label, is_custom = self._resolve_entry_keys(entry, overrides)
+                desc_display = t(entry.i18n_key) if entry.i18n_key else entry.description
+                if entry.i18n_key and entry.i18n_key in catalog:
+                    en_desc, zh_desc = catalog[entry.i18n_key]
+                else:
+                    en_desc = zh_desc = entry.description
+
                 if not needle or cat_matches_all:
-                    cat_rows.append((keys_label, is_custom, entry))
+                    cat_rows.append((keys_label, is_custom, desc_display))
                     continue
+
                 haystack = " ".join(
                     filter(
                         None,
                         (
                             keys_label.lower(),
                             entry.default_keys.lower(),
-                            entry.description.lower(),
+                            en_desc.lower(),
+                            zh_desc.lower(),
                             (entry.action_id or "").lower(),
-                            "custom" if is_custom else "",
+                            "custom 自定义" if is_custom else "",
                         ),
                     )
                 )
                 if needle in haystack:
-                    cat_rows.append((keys_label, is_custom, entry))
+                    cat_rows.append((keys_label, is_custom, desc_display))
 
-            for idx, (keys_label, is_custom, entry) in enumerate(cat_rows):
+            for idx, (keys_label, is_custom, desc_display) in enumerate(cat_rows):
                 rows.append(
                     _ResolvedHelpRow(
-                        category_full=category_name,
-                        category_short=short_cat,
+                        category_full=cat_full_display,
+                        category_short=cat_short_display,
                         keys_label=keys_label,
-                        description=entry.description,
+                        description=desc_display,
                         is_custom=is_custom,
                         is_category_first=(idx == 0),
                     )
                 )
         return rows
 
+    def _collect_filtered_rows(self, query: str) -> list[_ResolvedHelpRow]:
+        needle = query.strip().lower()
+        overrides = self._effective_overrides()
+        catalog = get_catalog()
+        rows = self._collect_rows_for_needle(needle, overrides, catalog)
+        if not rows and needle.startswith("/") and needle[1:].strip():
+            rows = self._collect_rows_for_needle(needle[1:].strip(), overrides, catalog)
+        return rows
+
     @staticmethod
     def _build_plain_snapshot(rows: list[_ResolvedHelpRow], query: str) -> str:
         if not rows:
-            return f"No keybindings matching '{query.strip()}'."
+            return t("help.empty_filter", query=query.strip())
+
+        col_cat = t("help.col.category")
+        col_keys = t("help.col.keys")
+        col_act = t("help.col.action")
+        custom_suffix = t("help.custom_suffix")
 
         key_width = max(
             _MIN_KEY_COL_WIDTH,
+            len(col_keys),
             max(len(r.keys_label) + (2 if r.is_custom else 0) for r in rows),
         )
         lines: list[str] = [
-            f"{'Category'.ljust(_CATEGORY_COL_WIDTH)} | {'Key / Command'.ljust(key_width)} | Action",
+            f"{col_cat.ljust(_CATEGORY_COL_WIDTH)} | {col_keys.ljust(key_width)} | {col_act}",
             f"{'-' * _CATEGORY_COL_WIDTH}-+-{'-' * key_width}-+-------",
         ]
         for row in rows:
             if row.is_category_first:
                 lines.append(f"[{row.category_full}]")
             key_display = f"{row.keys_label} *" if row.is_custom else row.keys_label
-            action_display = f"{row.description} (custom)" if row.is_custom else row.description
+            action_display = (
+                f"{row.description} {custom_suffix}" if row.is_custom else row.description
+            )
             lines.append(
                 f"{row.category_short.ljust(_CATEGORY_COL_WIDTH)} | "
                 f"{key_display.ljust(key_width)} | "
@@ -483,11 +757,12 @@ class HelpScreen(ModalScreen[None]):
         self._action_col_width = act_w
 
         table.clear(columns=True)
-        table.add_column("Category", width=_CATEGORY_COL_WIDTH, key="category")
-        table.add_column("Key / Command", width=key_w, key="keys")
-        table.add_column("Action", width=act_w, key="action")
+        table.add_column(t("help.col.category"), width=_CATEGORY_COL_WIDTH, key="category")
+        table.add_column(t("help.col.keys"), width=key_w, key="keys")
+        table.add_column(t("help.col.action"), width=act_w, key="action")
 
         cat_first_st, cat_repeat_st, key_st, badge_st, custom_note_st = self._theme_styles()
+        custom_suffix = t("help.custom_suffix")
 
         for row in rows:
             cat_cell = Text(
@@ -500,7 +775,7 @@ class HelpScreen(ModalScreen[None]):
 
             act_cell = Text(row.description)
             if row.is_custom:
-                act_cell.append(" (custom)", style=custom_note_st)
+                act_cell.append(f" {custom_suffix}", style=custom_note_st)
 
             table.add_row(cat_cell, key_cell, act_cell, height=None)
 
