@@ -625,24 +625,18 @@ class TestAuraAppIntegration:
                         assert viewer._zoom_scale == scale
                         scale = round(scale + 0.05, 2)
 
-                    # '+' at 95% snaps through FIT-W, then steps up to 200% upper bound
-                    await pilot.press("plus")
-                    await pilot.pause()
+                    # '+' at 95% snaps to FIT-W and stays bounded at 100% viewport width
+                    scroll = viewer.query_one("#pdf-scroll")
+                    for _ in range(5):
+                        await pilot.press("plus")
+                    await pilot.pause(0.12)
                     assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
                     assert indicator.zoom_label == "FIT-W"
+                    assert scroll.max_scroll_x == 0
+                    avail = viewer._stable_image_cols(scroll.size.width, scroll)
+                    assert viewer.query_one("#pdf-image").region.width <= avail
 
-                    await pilot.press("plus")
-                    await pilot.pause()
-                    assert viewer._zoom_mode == ZoomMode.CUSTOM
-                    assert viewer._zoom_scale == 1.05
-                    assert indicator.zoom_label == "105%"
-
-                    # '-' from 105% snaps back to FIT-W, then steps smoothly to 95%
-                    await pilot.press("minus")
-                    await pilot.pause()
-                    assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
-                    assert indicator.zoom_label == "FIT-W"
-
+                    # '-' from FIT-W steps smoothly to 95%
                     await pilot.press("minus")
                     await pilot.pause()
                     assert viewer._zoom_mode == ZoomMode.CUSTOM
@@ -1505,17 +1499,18 @@ class TestAuraAppIntegration:
                     await pilot.pause()
                     assert indicator.text_width_label == "80%"
 
-                    # IMAGE mode respects configured FIT-W, zooms > 100% on '+', and steps on '-' / '0'
+                    # IMAGE mode respects configured FIT-W, stays bounded on '+', and steps on '-' / '0'
                     await pilot.press("v")
                     await app.workers.wait_for_complete()
                     await pilot.pause()
+                    scroll = viewer.query_one("#pdf-scroll")
                     assert indicator.zoom_label == "FIT-W"
-                    await pilot.press("plus")
-                    await pilot.pause()
-                    assert indicator.zoom_label == "105%"
-                    await pilot.press("minus")
-                    await pilot.pause()
+                    assert scroll.max_scroll_x == 0
+                    for _ in range(5):
+                        await pilot.press("plus")
+                    await pilot.pause(0.12)
                     assert indicator.zoom_label == "FIT-W"
+                    assert scroll.max_scroll_x == 0
                     await pilot.press("minus")
                     await pilot.pause()
                     assert indicator.zoom_label == "95%"
@@ -2216,7 +2211,15 @@ class TestAuraAppIntegration:
     ):
         from textual.events import MouseScrollDown, MouseScrollUp
 
-        pdf_path = _create_sample_pdf(isolated_aura_env / "img_page_scroll.pdf", pages=4)
+        pdf_path = isolated_aura_env / "img_page_scroll.pdf"
+        doc = pymupdf.open()
+        for i in range(3):
+            p = doc.new_page(width=595, height=842)
+            p.insert_text((72, 72), f"Single image scroll page {i + 1}")
+        p_pano = doc.new_page(width=1400, height=360)
+        p_pano.insert_text((72, 72), "Ultra-wide panorama page 4")
+        doc.save(str(pdf_path))
+        doc.close()
         config = AppConfig(
             ai=AIConfig(provider="openai", model="gpt-4o-mini", api_key="sk"),
             embedding=EmbeddingConfig(dimension=3),
@@ -2331,32 +2334,20 @@ class TestAuraAppIntegration:
                         await pilot.pause()
                         assert scroll.scroll_y < wheel_y
 
-                        # Zoom > 100% ('+' / '='): pan horizontally via L / Shift+Right / H / Shift+Left
+                        # Repeated '+' at FIT-W stays capped cleanly at viewport width (never exceeds screen)
+                        avail = viewer._stable_image_cols(scroll.size.width, scroll)
                         for _ in range(8):
                             await pilot.press("plus")
                         await pilot.pause(0.12)
-                        assert indicator.zoom_label == "140%"
-                        assert scroll.max_scroll_x > 20
-                        assert scroll.max_scroll_y > 30
+                        assert indicator.zoom_label == "FIT-W"
+                        assert scroll.max_scroll_x == 0
+                        assert viewer.query_one("#pdf-image").region.width <= avail
+                        assert scroll.max_scroll_y > 20
 
-                        await pilot.press("L")
-                        await pilot.pause()
-                        assert scroll.scroll_x == 8
-                        await pilot.press("shift+right")
-                        await pilot.pause()
-                        assert scroll.scroll_x == 16
-                        await pilot.press("shift+left")
-                        await pilot.pause()
-                        assert scroll.scroll_x == 8
-                        await pilot.press("H")
-                        await pilot.pause()
-                        assert scroll.scroll_x == 0
-
-                        # Scroll & pan mid-page, then verify Right/Left arrows STILL turn pages and reset scroll!
-                        await pilot.press("L")
+                        # Scroll mid-page, then verify Right/Left arrows STILL turn pages and reset scroll!
                         await pilot.press("ctrl+d")
                         await pilot.pause()
-                        assert scroll.scroll_x > 0 and scroll.scroll_y > 0
+                        assert scroll.scroll_y > 0
                         assert viewer.current_page == 0
 
                         await pilot.press("right")
@@ -2366,10 +2357,9 @@ class TestAuraAppIntegration:
                         assert viewer.current_page == 1
                         assert scroll.scroll_x == 0 and scroll.scroll_y == 0
 
-                        await pilot.press("L")
                         await pilot.press("j")
                         await pilot.pause()
-                        assert scroll.scroll_x > 0 and scroll.scroll_y > 0
+                        assert scroll.scroll_y > 0
 
                         await pilot.press("left")
                         await pilot.pause(0.1)
@@ -2402,6 +2392,28 @@ class TestAuraAppIntegration:
                         await pilot.pause()
                         assert viewer.current_page == 2
                         assert scroll.scroll_x == 0 and scroll.scroll_y == 0
+
+                        # Panorama in programmatic FIT-H still pans via L / Shift+Right / H / Shift+Left
+                        viewer.go_to_page(3)
+                        await pilot.pause(0.1)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        viewer._zoom_mode = ZoomMode.FIT_HEIGHT
+                        viewer._apply_zoom_change(immediate=True)
+                        await pilot.pause()
+                        assert scroll.max_scroll_x > 20
+                        await pilot.press("L")
+                        await pilot.pause()
+                        assert scroll.scroll_x == 8
+                        await pilot.press("shift+right")
+                        await pilot.pause()
+                        assert scroll.scroll_x == 16
+                        await pilot.press("shift+left")
+                        await pilot.pause()
+                        assert scroll.scroll_x == 8
+                        await pilot.press("H")
+                        await pilot.pause()
+                        assert scroll.scroll_x == 0
 
         asyncio.run(_run())
 
@@ -2492,23 +2504,36 @@ class TestAuraAppIntegration:
                             sidebar.query_one("#status-line", Label).content
                         )
 
-                        # 3. Zoom ('f', '+', '-', '0') and pan ('L', 'H') in IMAGE + CONTINUOUS
+                        # 3. Zoom ('f', '+', '-', '0') in IMAGE + CONTINUOUS caps at FIT-W (screen width)
                         await pilot.press("f")
                         await pilot.pause(0.12)
+                        avail = viewer._stable_image_cols(scroll.size.width, scroll)
                         assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
+                        assert indicator.zoom_label == "FIT-W"
                         assert viewer.current_page == mid_page
+                        assert scroll.max_scroll_x == 0
+                        assert viewer.query_one(f"#page-{mid_page}").region.width == avail
 
                         for _ in range(6):
                             await pilot.press("plus")
                         await pilot.pause(0.12)
-                        assert indicator.zoom_label == "130%"
-                        assert scroll.max_scroll_x > 10
-                        await pilot.press("L")
-                        await pilot.pause()
-                        assert scroll.scroll_x == 8
-                        await pilot.press("H")
-                        await pilot.pause()
-                        assert scroll.scroll_x == 0
+                        assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
+                        assert indicator.zoom_label == "FIT-W"
+                        assert scroll.max_scroll_x == 0
+                        assert viewer.query_one(f"#page-{mid_page}").region.width <= avail
+
+                        await pilot.press("minus")
+                        await pilot.pause(0.12)
+                        assert viewer._zoom_mode == ZoomMode.CUSTOM
+                        assert indicator.zoom_label == "95%"
+                        assert scroll.max_scroll_x == 0
+                        assert viewer.query_one(f"#page-{mid_page}").region.width <= avail
+
+                        await pilot.press("plus")
+                        await pilot.pause(0.12)
+                        assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
+                        assert indicator.zoom_label == "FIT-W"
+                        assert scroll.max_scroll_x == 0
 
                         await pilot.press("0")
                         await pilot.pause(0.12)
@@ -2641,7 +2666,7 @@ class TestAuraAppIntegration:
                         )
                         _assert_all_continuous_pages_centered()
 
-                        # 2. Zoom FIT-W ('f'), step down to CUSTOM 70% ('-'), zoom > 100% (140%), reset ('0')
+                        # 2. Zoom FIT-W ('f'), step down to CUSTOM 70% ('-'), repeated '+' caps at FIT-W, reset ('0')
                         await pilot.press("f")
                         await pilot.pause(0.12)
                         assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
@@ -2658,16 +2683,15 @@ class TestAuraAppIntegration:
                         for _ in range(14):
                             await pilot.press("plus")
                         await pilot.pause(0.12)
-                        assert viewer._zoom_mode == ZoomMode.CUSTOM
-                        assert round(viewer._zoom_scale, 2) == 1.40
-                        assert scroll.max_scroll_x > 0
-                        scroll.scroll_to(x=scroll.max_scroll_x, animate=False, immediate=True)
-                        await pilot.pause()
+                        assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
+                        assert viewer.query_one(PageIndicator).zoom_label == "FIT-W"
+                        assert scroll.max_scroll_x == 0
                         avail_now = viewer._stable_image_cols(scroll.size.width, scroll)
-                        assert (
-                            viewer.query_one("#page-0").region.right
-                            == scroll.region.x + avail_now
-                        )
+                        for p in sorted(viewer._loaded_pages):
+                            img_p = viewer.query_one(f"#page-{p}")
+                            assert img_p.region.width == avail_now
+                            assert img_p.region.x == scroll.region.x
+                        _assert_all_continuous_pages_centered()
 
                         await pilot.press("0")
                         await pilot.pause(0.12)

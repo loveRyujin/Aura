@@ -936,7 +936,15 @@ class TestOptimizedProtocolSinglePageScroll:
         asyncio.run(_run())
 
     def test_tgp_single_page_scroll_and_pan_emit_zero_escape_writes(self, tmp_path: Path) -> None:
-        pdf_file = _create_portrait_pdf(tmp_path / "tgp_scroll.pdf", pages=2)
+        pdf_file = tmp_path / "tgp_scroll.pdf"
+        doc = pymupdf.open()
+        p0 = doc.new_page(width=600, height=850)
+        p0.insert_text((72, 72), "Portrait page 1")
+        p1 = doc.new_page(width=1400, height=360)
+        p1.insert_text((72, 72), "Wide panorama page 2")
+        doc.save(str(pdf_file))
+        doc.close()
+
         FastTGP = make_optimized_image_class(TGPImage)
         batches: list[list[str]] = []
 
@@ -951,6 +959,7 @@ class TestOptimizedProtocolSinglePageScroll:
             with (
                 patch.object(pdf_viewer_mod, "TIImage", FastTGP),
                 patch.object(tgp_image_mod, "_write_tgp_sequences", side_effect=_capture),
+                patch.object(PDFViewer, "_cell_aspect_ratio", return_value=2.0),
             ):
                 app = _SingleViewerApp()
                 async with app.run_test(size=(100, 28)) as pilot:
@@ -964,22 +973,37 @@ class TestOptimizedProtocolSinglePageScroll:
                             await app.workers.wait_for_complete()
                             await pilot.pause()
 
-                            # Zoom to 140% (> viewport width & height) -> 1 placement update, 0 uploads
-                            viewer._zoom_mode = ZoomMode.CUSTOM
-                            viewer._zoom_scale = 1.4
+                            # FIT-W on portrait overflows vertically (never horizontally) -> 0 uploads on scroll
+                            viewer._zoom_mode = ZoomMode.FIT_WIDTH
                             viewer._apply_zoom_change(immediate=True)
                             await pilot.pause()
 
                             scroll = viewer.query_one("#pdf-scroll")
                             assert scroll.max_scroll_y > 0
-                            assert scroll.max_scroll_x > 0
+                            assert scroll.max_scroll_x == 0
 
-                            # Intra-page vertical scroll + horizontal pan emit 0 TGP writes
                             batches.clear()
                             viewer.scroll_lines(3)
                             viewer.scroll_half_page(1)
-                            viewer.scroll_horizontal(8)
                             viewer.scroll_lines(-3)
+                            await pilot.pause()
+                            assert scroll.scroll_y > 0
+                            assert batches == []
+
+                            # FIT-H on panorama in continuous mode overflows 2D -> scroll + pan emit 0 TGP writes
+                            assert viewer.toggle_scroll_mode() is True
+                            await app.workers.wait_for_complete()
+                            await pilot.pause()
+                            viewer._zoom_mode = ZoomMode.FIT_HEIGHT
+                            viewer._apply_zoom_change(immediate=True)
+                            await pilot.pause()
+                            assert scroll.max_scroll_y > 0
+                            assert scroll.max_scroll_x > 0
+
+                            batches.clear()
+                            viewer.scroll_lines(4)
+                            viewer.scroll_horizontal(8)
+                            viewer.scroll_lines(-2)
                             viewer.scroll_horizontal(-8)
                             await pilot.pause()
                             assert scroll.scroll_y > 0

@@ -683,15 +683,16 @@ class TestPhase1ReadableWidthAndImageFit:
                             assert indicator.zoom_label == "FIT-W"
                             assert spy_render.call_count == 0
 
-                        # Repeated '+' beyond FIT-W zooms up to _MAX_ZOOM (200%) and stays bounded
-                        for _ in range(30):
+                        # Repeated '+' beyond FIT-W stays bounded cleanly at FIT-W (max screen width, never overflows)
+                        avail_cols = viewer._stable_image_cols(scroll.size.width, scroll)
+                        for _ in range(15):
                             viewer.zoom_in()
                         await _wait_for_zoom_flush(pilot, viewer)
-                        assert viewer._zoom_mode == ZoomMode.CUSTOM
-                        assert viewer._zoom_scale == viewer._max_effective_zoom_scale()
-                        assert indicator.zoom_label == "200%"
-                        assert scroll.styles.align_horizontal == "left"
-                        assert scroll.max_scroll_x > 0
+                        assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
+                        assert indicator.zoom_label == "FIT-W"
+                        assert scroll.styles.align_horizontal == "center"
+                        assert img.region.width <= avail_cols
+                        assert scroll.max_scroll_x == 0
                         assert scroll.max_scroll_y > 0
 
                         # TGP 290-cell safety clamp protects oversized viewports vertically & horizontally
@@ -712,7 +713,7 @@ class TestPhase1ReadableWidthAndImageFit:
                         await _wait_for_zoom_flush(pilot, viewer)
                         assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
 
-                        # Ultra-wide panorama fits width in FIT-P and supports FIT-H panning
+                        # Ultra-wide panorama fits width in FIT-P, stays bounded on '+', and supports FIT-H panning
                         viewer.next_page()
                         await pilot.pause(0.08)
                         viewer.zoom_reset()
@@ -722,6 +723,12 @@ class TestPhase1ReadableWidthAndImageFit:
                         assert viewer._zoom_mode == ZoomMode.FIT_PAGE
                         assert img.styles.width.is_fraction
                         assert scroll.styles.align_horizontal == "center"
+                        assert scroll.max_scroll_x == 0
+                        for _ in range(5):
+                            viewer.zoom_in()
+                        await _wait_for_zoom_flush(pilot, viewer)
+                        assert viewer._zoom_mode == ZoomMode.FIT_PAGE
+                        assert scroll.max_scroll_x == 0
 
                         viewer._zoom_mode = ZoomMode.FIT_HEIGHT
                         viewer._apply_zoom_change(immediate=True)
@@ -767,9 +774,10 @@ class TestPhase1ReadableWidthAndImageFit:
                             # Indicator updates immediately while style flush waits for debounce
                             assert spy_styles.call_count == 0
                             assert viewer._zoom_timer is not None
-                            assert viewer.query_one(PageIndicator).zoom_label == "200%"
+                            assert viewer.query_one(PageIndicator).zoom_label == "FIT-W"
                             await _wait_for_zoom_flush(pilot, viewer)
                             assert spy_styles.call_count == 1
+                            assert viewer.query_one("#pdf-scroll").max_scroll_x == 0
                 finally:
                     engine.close()
 
@@ -2210,48 +2218,44 @@ class TestImageSinglePageScrolling:
                         assert scroll.scroll_y == 0
                         assert viewer.current_page == 0
 
-                        # 2. Proportional scroll preservation across zoom > 100% and back
+                        # 2. Proportional scroll preservation across FIT-W <-> CUSTOM and cap at FIT-W
+                        avail_cols = viewer._stable_image_cols(scroll.size.width, scroll)
                         half_target = round(scroll.max_scroll_y * 0.5)
                         scroll.scroll_to(y=half_target, animate=False, immediate=True)
                         await pilot.pause()
                         ratio_before = scroll.scroll_y / scroll.max_scroll_y
                         assert abs(ratio_before - 0.5) < 0.05
 
-                        # Step '+' to 150% (10 steps of 5%) -> vertical & horizontal overflow
+                        # Repeated '+' at FIT-W never exceeds viewport width
                         for _ in range(10):
                             viewer.zoom_in()
                         await _wait_for_zoom_flush(pilot, viewer)
-                        assert viewer._zoom_mode == ZoomMode.CUSTOM
-                        assert viewer._zoom_scale == 1.5
-                        assert indicator.zoom_label == "150%"
-                        assert scroll.styles.align_horizontal == "left"
-                        assert scroll.max_scroll_x > 20
-                        assert scroll.max_scroll_y > half_target
-                        assert abs((scroll.scroll_y / scroll.max_scroll_y) - ratio_before) < 0.05
+                        assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
+                        assert indicator.zoom_label == "FIT-W"
+                        assert scroll.styles.align_horizontal == "center"
+                        assert scroll.max_scroll_x == 0
+                        assert viewer.query_one("#pdf-image").region.width <= avail_cols
 
-                        # Pan halfway right, then zoom to 180% -> both X and Y ratios preserved
-                        scroll.scroll_to(
-                            x=round(scroll.max_scroll_x * 0.5), animate=False, immediate=True
-                        )
-                        await pilot.pause()
-                        rx_before = scroll.scroll_x / scroll.max_scroll_x
-                        ry_before = scroll.scroll_y / scroll.max_scroll_y
-                        for _ in range(6):
-                            viewer.zoom_in()
-                        await _wait_for_zoom_flush(pilot, viewer)
-                        assert viewer._zoom_scale == 1.8
-                        assert abs((scroll.scroll_x / scroll.max_scroll_x) - rx_before) < 0.06
-                        assert abs((scroll.scroll_y / scroll.max_scroll_y) - ry_before) < 0.06
-
-                        # Step '-' back through FIT-W (100%): scroll_x resets to 0, scroll_y stays ~50%
-                        for _ in range(16):
+                        # Step '-' down to 80% -> scroll_y ratio preserved, max_scroll_x stays 0
+                        for _ in range(4):
                             viewer.zoom_out()
+                        await _wait_for_zoom_flush(pilot, viewer)
+                        assert viewer._zoom_mode == ZoomMode.CUSTOM
+                        assert viewer._zoom_scale == 0.8
+                        assert indicator.zoom_label == "80%"
+                        assert scroll.max_scroll_x == 0
+                        assert scroll.max_scroll_y > 10
+                        assert abs((scroll.scroll_y / scroll.max_scroll_y) - ratio_before) < 0.06
+
+                        # Step '+' back to FIT-W (100%): max_scroll_x stays 0, scroll_y stays ~50%
+                        for _ in range(4):
+                            viewer.zoom_in()
                         await _wait_for_zoom_flush(pilot, viewer)
                         assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
                         assert indicator.zoom_label == "FIT-W"
                         assert scroll.max_scroll_x == 0
                         assert scroll.scroll_x == 0
-                        assert abs((scroll.scroll_y / scroll.max_scroll_y) - ry_before) < 0.06
+                        assert abs((scroll.scroll_y / scroll.max_scroll_y) - ratio_before) < 0.06
 
                         # 3. Terminal resize + debounced re-rasterization on SAME page preserves scroll_y
                         ry_pre_resize = scroll.scroll_y / scroll.max_scroll_y
@@ -2261,6 +2265,7 @@ class TestImageSinglePageScrolling:
                         await pilot.pause()
                         assert viewer._last_image_width == 84
                         assert scroll.scroll_y > 0
+                        assert scroll.max_scroll_x == 0
                         assert abs((scroll.scroll_y / scroll.max_scroll_y) - ry_pre_resize) < 0.08
                         viewer.styles.width = "1fr"
                         await pilot.pause(0.25)
@@ -2268,13 +2273,9 @@ class TestImageSinglePageScrolling:
                         await pilot.pause()
 
                         # 4. Page turns & history jumps reset scroll offset to top-left (0, 0)
-                        viewer._zoom_mode = ZoomMode.CUSTOM
-                        viewer._zoom_scale = 1.4
-                        viewer._apply_zoom_change(immediate=True)
+                        scroll.scroll_to(y=20, animate=False, immediate=True)
                         await pilot.pause()
-                        scroll.scroll_to(x=15, y=20, animate=False, immediate=True)
-                        await pilot.pause()
-                        assert scroll.scroll_x == 15 and scroll.scroll_y == 20
+                        assert scroll.scroll_y == 20
 
                         viewer.next_page()
                         await pilot.pause(0.08)
@@ -2283,7 +2284,7 @@ class TestImageSinglePageScrolling:
                         assert viewer.current_page == 1
                         assert scroll.scroll_x == 0 and scroll.scroll_y == 0
 
-                        scroll.scroll_to(x=10, y=18, animate=False, immediate=True)
+                        scroll.scroll_to(y=18, animate=False, immediate=True)
                         await pilot.pause()
                         viewer.go_to_page(3)
                         await pilot.pause(0.08)
@@ -2292,7 +2293,8 @@ class TestImageSinglePageScrolling:
                         assert viewer.current_page == 3
                         assert scroll.scroll_x == 0 and scroll.scroll_y == 0
 
-                        # 5. Width-bound landscape slide in FIT-P can now zoom > 100% and pan/scroll
+                        # 5. Width-bound landscape slide in FIT-P stays bounded on '+' (never exceeds screen),
+                        # while programmatic FIT-H still supports horizontal panning
                         viewer.zoom_reset()
                         await _wait_for_zoom_flush(pilot, viewer)
                         assert viewer._zoom_mode == ZoomMode.FIT_PAGE
@@ -2300,17 +2302,22 @@ class TestImageSinglePageScrolling:
                         for _ in range(8):
                             viewer.zoom_in()
                         await _wait_for_zoom_flush(pilot, viewer)
-                        assert viewer._zoom_mode == ZoomMode.CUSTOM
-                        assert viewer._zoom_scale == 1.4
+                        assert viewer._zoom_mode == ZoomMode.FIT_PAGE
+                        assert scroll.max_scroll_x == 0
+                        assert viewer.query_one("#pdf-image").region.width <= avail_cols
+
+                        viewer._zoom_mode = ZoomMode.FIT_HEIGHT
+                        viewer._apply_zoom_change(immediate=True)
+                        await pilot.pause()
                         assert scroll.max_scroll_x > 0
                         viewer.scroll_horizontal(8)
                         await pilot.pause()
                         assert scroll.scroll_x == 8
-                        for _ in range(8):
-                            viewer.zoom_out()
+                        viewer.zoom_out()
                         await _wait_for_zoom_flush(pilot, viewer)
                         assert viewer._zoom_mode == ZoomMode.FIT_PAGE
                         assert scroll.scroll_x == 0
+                        assert scroll.max_scroll_x == 0
 
                         # 6. Mode toggles (TEXT continuous <-> IMAGE continuous <-> IMAGE single-page)
                         viewer.view_mode = ViewMode.TEXT
@@ -2406,14 +2413,16 @@ class TestImageSinglePageScrolling:
 
         asyncio.run(_run())
 
-    def test_end_home_boundary_pan_preservation_and_widen_past_tgp_cap_zoom_clamp(
+    def test_end_home_boundary_pan_preservation_and_max_zoom_cap_across_resize(
         self, tmp_path: Path
     ) -> None:
-        pdf_path = tmp_path / "end_and_tgp_cap.pdf"
+        pdf_path = tmp_path / "end_and_max_cap.pdf"
         doc = pymupdf.open()
         for i in range(2):
-            p = doc.new_page(width=595, height=842)
-            p.insert_text((72, 72), f"Page {i + 1}")
+            p = doc.new_page(width=1400, height=360)
+            p.insert_text((72, 72), f"Panorama page {i + 1}")
+        p_port = doc.new_page(width=595, height=842)
+        p_port.insert_text((72, 72), "Portrait page 3")
         doc.save(str(pdf_path))
         doc.close()
 
@@ -2431,19 +2440,21 @@ class TestImageSinglePageScrolling:
                         await app.workers.wait_for_complete()
                         viewer.view_mode = ViewMode.IMAGE
                         await app.workers.wait_for_complete()
+                        assert viewer.toggle_scroll_mode() is True
+                        await app.workers.wait_for_complete()
                         await pilot.pause()
 
                         scroll = viewer.query_one("#pdf-scroll")
-                        img = viewer.query_one("#pdf-image")
                         indicator = viewer.query_one(PageIndicator)
                         scroll.focus()
                         await pilot.pause()
 
-                        # Repro 2: End/Home and first_page/last_page preserve horizontal pan on 1st press
-                        viewer._zoom_mode = ZoomMode.CUSTOM
-                        viewer._zoom_scale = 1.4
+                        # End/Home and first_page/last_page preserve horizontal pan on 1st press
+                        # when 2D overflow is active (FIT-H panoramas in continuous mode).
+                        viewer._zoom_mode = ZoomMode.FIT_HEIGHT
                         viewer._apply_zoom_change(immediate=True)
                         await pilot.pause()
+                        assert scroll.max_scroll_x > 10 and scroll.max_scroll_y > 10
                         scroll.scroll_to(x=8, y=0, animate=False, immediate=True)
                         await pilot.pause()
                         assert scroll.scroll_x == 8 and scroll.scroll_y == 0
@@ -2472,43 +2483,56 @@ class TestImageSinglePageScrolling:
                         # first_page() on p.0 and last_page() on final page follow the same 2-stage x_axis rule
                         scroll.scroll_to(x=8, y=10, animate=False, immediate=True)
                         await pilot.pause()
+                        viewer.current_page = 0
                         viewer.first_page()
                         assert scroll.scroll_y == 0 and scroll.scroll_x == 8
                         viewer.first_page()
                         assert scroll.scroll_x == 0
 
-                        viewer.go_to_page(1)
+                        viewer.go_to_page(2)
                         await pilot.pause(0.08)
                         await app.workers.wait_for_complete()
                         await pilot.pause()
-                        scroll.scroll_to(x=8, y=0, animate=False, immediate=True)
+                        scroll.scroll_to(x=8, y=max(0, scroll.max_scroll_y - 10), animate=False, immediate=True)
                         await pilot.pause()
+                        viewer.current_page = 2
                         viewer.last_page()
                         assert scroll.scroll_y == scroll.max_scroll_y and scroll.scroll_x == 8
                         viewer.last_page()
                         assert scroll.scroll_x == 0
 
-                        # Repro 4: Zoom to max at 150x40, widen to 180x40 -> label clamps & 1st '-' shrinks immediately
+                        # Switch to paginated portrait page 2: repeated '+' caps at FIT-W across resize
+                        assert viewer.toggle_scroll_mode() is True
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        viewer.zoom_reset()
+                        await _wait_for_zoom_flush(pilot, viewer)
                         for _ in range(30):
                             viewer.zoom_in()
                         await _wait_for_zoom_flush(pilot, viewer)
-                        assert viewer._zoom_scale == viewer._max_effective_zoom_scale(150)
+                        assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
+                        assert indicator.zoom_label == "FIT-W"
+                        assert scroll.max_scroll_x == 0
 
                         await pilot.resize_terminal(180, 40)
                         await pilot.pause(0.25)
                         await app.workers.wait_for_complete()
                         await pilot.pause()
 
-                        clamped_max = viewer._max_effective_zoom_scale(180)
-                        assert clamped_max == 1.6
-                        assert viewer._zoom_scale == 1.6
-                        assert indicator.zoom_label == "160%"
+                        img = viewer.query_one("#pdf-image")
+                        avail_180 = viewer._stable_image_cols(scroll.size.width, scroll)
+                        assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
+                        assert indicator.zoom_label == "FIT-W"
+                        assert scroll.max_scroll_x == 0
+                        assert img.region.width == avail_180
                         width_at_max = img.region.width
 
                         viewer.zoom_out()
                         await _wait_for_zoom_flush(pilot, viewer)
-                        assert viewer._zoom_scale == 1.55
-                        assert indicator.zoom_label == "155%"
+                        assert viewer._zoom_mode == ZoomMode.CUSTOM
+                        assert viewer._zoom_scale == 0.95
+                        assert indicator.zoom_label == "95%"
+                        assert scroll.max_scroll_x == 0
                         assert img.region.width < width_at_max
                 finally:
                     engine.close()
@@ -2718,34 +2742,46 @@ class TestImageContinuousScroll:
                         assert 2 in viewer._loaded_pages and 3 in viewer._loaded_pages
                         assert scroll.scroll_y > 0
 
-                        # Toggle 'f' FIT-P -> FIT-W while on page 3 keeps current_page == 3
+                        # Toggle 'f' FIT-P -> FIT-W while on page 3 keeps current_page == 3 and fills viewport width
                         viewer.toggle_fit_mode()
+                        await _wait_for_zoom_flush(pilot, viewer)
+                        avail_100 = viewer._stable_image_cols(scroll.size.width, scroll)
+                        assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
+                        assert indicator.zoom_label == "FIT-W"
+                        assert viewer.current_page == 3
+                        assert scroll.max_scroll_x == 0
+                        assert viewer.query_one("#page-3").region.width == avail_100
+
+                        # Repeated '+' at FIT-W stays capped at FIT-W (never overflows screen horizontally)
+                        for _ in range(10):
+                            viewer.zoom_in()
                         await _wait_for_zoom_flush(pilot, viewer)
                         assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
                         assert indicator.zoom_label == "FIT-W"
                         assert viewer.current_page == 3
                         assert scroll.max_scroll_x == 0
+                        assert viewer.query_one("#page-3").region.width == avail_100
 
-                        # Scroll 40% into page 3, then zoom '+' to 150% -> preserves page 3 & enables pan
+                        # Step '-' to CUSTOM 75%, scroll into page 3, then step '+' back to FIT-W -> preserves page 3
+                        for _ in range(5):
+                            viewer.zoom_out()
+                        await _wait_for_zoom_flush(pilot, viewer)
+                        assert viewer._zoom_mode == ZoomMode.CUSTOM
+                        assert viewer._zoom_scale == 0.75
+                        assert indicator.zoom_label == "75%"
+                        assert scroll.max_scroll_x == 0
+                        assert viewer.current_page == 3
+
                         viewer.scroll_lines(12)
                         await pilot.pause()
                         assert viewer.current_page == 3
-                        for _ in range(10):
+                        for _ in range(5):
                             viewer.zoom_in()
                         await _wait_for_zoom_flush(pilot, viewer)
-                        assert viewer._zoom_mode == ZoomMode.CUSTOM
-                        assert viewer._zoom_scale == 1.5
-                        assert indicator.zoom_label == "150%"
+                        assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
+                        assert indicator.zoom_label == "FIT-W"
                         assert viewer.current_page == 3
-                        assert scroll.styles.align_horizontal == "left"
-                        assert scroll.max_scroll_x > 20
-
-                        viewer.scroll_horizontal(16)
-                        await pilot.pause()
-                        assert scroll.scroll_x == 16
-                        viewer.scroll_horizontal(-8)
-                        await pilot.pause()
-                        assert scroll.scroll_x == 8
+                        assert scroll.max_scroll_x == 0
 
                         # Resize terminal wider -> immediate reflow + debounced resolution upgrade preserves page 3
                         await pilot.resize_terminal(130, 34)
@@ -2753,15 +2789,20 @@ class TestImageContinuousScroll:
                         await app.workers.wait_for_complete()
                         await pilot.pause()
                         assert viewer.current_page == 3
+                        assert scroll.max_scroll_x == 0
                         assert viewer._last_continuous_render_width == 1300
                         img3 = viewer.query_one("#page-3")
                         assert img3.image is not None and img3.image.width == 1300
+                        assert img3.region.width == viewer._stable_image_cols(
+                            scroll.size.width, scroll
+                        )
 
-                        # 'f' back to FIT-P on page 3 resets scroll_x=0 WITHOUT jumping back to page 0!
+                        # 'f' back to FIT-P on page 3 stays centered WITHOUT jumping back to page 0!
                         viewer.toggle_fit_mode()
                         await _wait_for_zoom_flush(pilot, viewer)
                         assert viewer._zoom_mode == ZoomMode.FIT_PAGE
                         assert scroll.scroll_x == 0
+                        assert scroll.max_scroll_x == 0
                         assert viewer.current_page == 3
 
                         # Navigation: next_page, prev_page, go_to_page, G, gg, jump_back/forward
@@ -3030,8 +3071,11 @@ class TestImageContinuousScroll:
                         await app.workers.wait_for_complete()
                         assert viewer.toggle_scroll_mode() is True
                         await app.workers.wait_for_complete()
-                        viewer.toggle_fit_mode()
-                        await _wait_for_zoom_flush(pilot, viewer)
+                        # Start at CUSTOM 60% so zooming in steps smoothly 60% -> 65% -> ... -> FIT-W
+                        viewer._zoom_mode = ZoomMode.CUSTOM
+                        viewer._zoom_scale = 0.60
+                        viewer._apply_zoom_change(immediate=True)
+                        await pilot.pause()
 
                         # Step 1 row at a time until current_page just flips 0 -> 1
                         while viewer.current_page == 0:
@@ -3042,17 +3086,21 @@ class TestImageContinuousScroll:
                         sep1_row_before = sep1.region.y
                         assert sep1_row_before >= 4
 
-                        # Zooming in (even heavily from FIT-P -> FIT-W -> 140%) at the page 0/1 boundary
+                        # Zooming in (60% -> 65% -> FIT-W) at the page 0/1 boundary
                         # preserves #sep-1's exact screen row and never regresses current_page on _check_scroll!
                         viewer.zoom_in()
                         await _wait_for_zoom_flush(pilot, viewer)
+                        assert viewer._zoom_mode == ZoomMode.CUSTOM
+                        assert viewer._zoom_scale == 0.65
                         assert sep1.region.y == sep1_row_before
                         viewer._check_scroll()
                         assert viewer.current_page == 1
 
-                        for _ in range(7):
+                        for _ in range(10):
                             viewer.zoom_in()
                         await _wait_for_zoom_flush(pilot, viewer)
+                        assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
+                        assert viewer.query_one("#pdf-scroll").max_scroll_x == 0
                         assert sep1.region.y == sep1_row_before
                         viewer._check_scroll()
                         assert viewer.current_page == 1
@@ -3185,23 +3233,25 @@ class TestImageContinuousScroll:
                             assert img_w.region.x == scroll.region.x
                             assert sep_w.region.x == scroll.region.x
 
-                        # 5. CUSTOM 140% (> 100%): pans full [0, max_scroll_x] reaching both left & right edges
+                        # 5. Repeated '+' at FIT-W (and defensive CUSTOM > 1.0 clamp) never exceed avail_cols
+                        for _ in range(10):
+                            viewer.zoom_in()
+                        await _wait_for_zoom_flush(pilot, viewer)
+                        assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
+                        assert scroll.max_scroll_x == 0
+                        for p in range(4):
+                            img_w = viewer.query_one(f"#page-{p}")
+                            assert img_w.region.width == avail_cols
+                            assert img_w.region.x == scroll.region.x
+
                         viewer._zoom_mode = ZoomMode.CUSTOM
                         viewer._zoom_scale = 1.40
                         viewer._apply_zoom_change(immediate=True)
                         await pilot.pause()
-                        widest_w = max(viewer.query_one(f"#page-{p}").region.width for p in range(4))
-                        assert widest_w > avail_cols
-                        assert scroll.max_scroll_x == widest_w - avail_cols
-                        scroll.scroll_to(x=0, animate=False, immediate=True)
-                        await pilot.pause()
-                        assert viewer.query_one("#page-0").region.x == scroll.region.x
-                        scroll.scroll_to(x=scroll.max_scroll_x, animate=False, immediate=True)
-                        await pilot.pause()
-                        assert (
-                            viewer.query_one("#page-0").region.right
-                            == scroll.region.x + avail_cols
-                        )
+                        assert scroll.max_scroll_x == 0
+                        assert viewer.query_one(PageIndicator).zoom_label == "100%"
+                        for p in range(4):
+                            assert viewer.query_one(f"#page-{p}").region.width <= avail_cols
 
                         # 6. FIT_HEIGHT on mixed portrait + panorama: narrower portrait centered on canvas_w!
                         viewer._zoom_mode = ZoomMode.FIT_HEIGHT
@@ -3237,6 +3287,169 @@ class TestImageContinuousScroll:
                             assert img_w.region.x - scroll.region.x == expected_offset
                             assert sep_w.region.x - scroll.region.x == expected_offset
                         assert viewer.query_one("#page-0").region.x > scroll.region.x + 20
+                finally:
+                    engine.close()
+
+        asyncio.run(_run())
+
+    def test_image_max_zoom_never_exceeds_viewport_in_continuous_and_paginated(
+        self, tmp_path: Path
+    ) -> None:
+        pdf_path = tmp_path / "max_zoom_cap_mixed.pdf"
+        doc = pymupdf.open()
+        # p.0 portrait, p.1 width-bound landscape (AR=2.22), p.2 near-width-bound 16:9, p.3 tall strip
+        for idx, (pw, ph) in enumerate([(600, 850), (1200, 540), (960, 540), (300, 1200)]):
+            page = doc.new_page(width=pw, height=ph)
+            page.insert_text((48, 48), f"Max zoom cap page {idx + 1}")
+        doc.save(str(pdf_path))
+        doc.close()
+
+        async def _run() -> None:
+            app = _ViewerApp()
+            async with app.run_test(size=(100, 28)) as pilot:
+                viewer = app.query_one(PDFViewer)
+                engine = PDFEngine(pdf_path)
+                try:
+                    with (
+                        patch.object(engine, "_render_with_pdf2image", return_value=None),
+                        patch.object(PDFViewer, "_cell_aspect_ratio", return_value=2.0),
+                    ):
+                        viewer.load_pdf(engine)
+                        await app.workers.wait_for_complete()
+                        viewer.view_mode = ViewMode.IMAGE
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+
+                        scroll = viewer.query_one("#pdf-scroll")
+                        indicator = viewer.query_one(PageIndicator)
+                        pag_img = viewer.query_one("#pdf-image")
+
+                        def _assert_paginated_bounded() -> None:
+                            avail = viewer._stable_image_cols(scroll.size.width, scroll)
+                            assert scroll.max_scroll_x == 0
+                            assert pag_img.region.width <= avail
+                            assert (
+                                pag_img.region.x - scroll.region.x
+                                == (avail - pag_img.region.width) // 2
+                            )
+
+                        def _assert_continuous_bounded() -> None:
+                            avail = viewer._stable_image_cols(scroll.size.width, scroll)
+                            assert scroll.max_scroll_x == 0
+                            for p in sorted(viewer._loaded_pages):
+                                img_w = viewer.query_one(f"#page-{p}")
+                                sep_w = viewer.query_one(f"#sep-{p}")
+                                assert img_w.region.width <= avail
+                                exp_off = (avail - img_w.region.width) // 2
+                                assert img_w.region.x - scroll.region.x == exp_off
+                                assert sep_w.region.x - scroll.region.x == exp_off
+
+                        # 1. IMAGE + PAGINATED portrait: '+' steps by 5% to FIT-W and caps cleanly
+                        _assert_paginated_bounded()
+                        for _ in range(25):
+                            viewer.zoom_in()
+                            await _wait_for_zoom_flush(pilot, viewer)
+                            _assert_paginated_bounded()
+                        assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
+                        assert indicator.zoom_label == "FIT-W"
+                        assert pag_img.region.width == viewer._stable_image_cols(
+                            scroll.size.width, scroll
+                        )
+
+                        # Step '-' back down FIT-W -> 95% -> ... -> FIT-P, bounded at every step
+                        while viewer._zoom_mode != ZoomMode.FIT_PAGE:
+                            viewer.zoom_out()
+                            await _wait_for_zoom_flush(pilot, viewer)
+                            _assert_paginated_bounded()
+                        assert indicator.zoom_label == "FIT-P"
+
+                        # 2. IMAGE + PAGINATED landscape (width-bound in FIT-P): '+' stays at FIT-P
+                        viewer.go_to_page(1)
+                        await pilot.pause(0.08)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert viewer._zoom_mode == ZoomMode.FIT_PAGE
+                        _assert_paginated_bounded()
+                        for _ in range(6):
+                            viewer.zoom_in()
+                        await _wait_for_zoom_flush(pilot, viewer)
+                        assert viewer._zoom_mode == ZoomMode.FIT_PAGE
+                        assert indicator.zoom_label == "FIT-P"
+                        assert pag_img.region.width == viewer._stable_image_cols(
+                            scroll.size.width, scroll
+                        )
+                        _assert_paginated_bounded()
+
+                        # 3. IMAGE + CONTINUOUS: width-bound landscape in FIT-P stays at FIT-P on '+'
+                        assert viewer.toggle_scroll_mode() is True
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert viewer.current_page == 1
+                        _assert_continuous_bounded()
+                        for _ in range(6):
+                            viewer.zoom_in()
+                        await _wait_for_zoom_flush(pilot, viewer)
+                        assert viewer._zoom_mode == ZoomMode.FIT_PAGE
+                        assert indicator.zoom_label == "FIT-P"
+                        _assert_continuous_bounded()
+
+                        # 4. IMAGE + CONTINUOUS portrait: '+' steps 5% to FIT-W, caps cleanly, '-' steps back
+                        viewer.go_to_page(0)
+                        await pilot.pause(0.08)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert viewer.current_page == 0
+                        for _ in range(25):
+                            viewer.zoom_in()
+                            await _wait_for_zoom_flush(pilot, viewer)
+                            _assert_continuous_bounded()
+                        assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
+                        assert indicator.zoom_label == "FIT-W"
+                        avail_100 = viewer._stable_image_cols(scroll.size.width, scroll)
+                        assert viewer.query_one("#page-0").region.width == avail_100
+                        assert viewer.query_one("#page-1").region.width == avail_100
+
+                        # Step '-' to CUSTOM 95%, move onto landscape page 1, press '+' -> snaps to FIT-W (not 100%/105%)
+                        viewer.zoom_out()
+                        await _wait_for_zoom_flush(pilot, viewer)
+                        assert viewer._zoom_mode == ZoomMode.CUSTOM
+                        assert viewer._zoom_scale == 0.95
+                        assert indicator.zoom_label == "95%"
+                        _assert_continuous_bounded()
+
+                        viewer.go_to_page(1)
+                        await pilot.pause(0.08)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        assert viewer.current_page == 1
+                        viewer.zoom_in()
+                        await _wait_for_zoom_flush(pilot, viewer)
+                        assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
+                        assert indicator.zoom_label == "FIT-W"
+                        _assert_continuous_bounded()
+
+                        # 5. Terminal resizes in FIT-W and CUSTOM 95% never exceed avail_cols
+                        for term_w, term_h in ((72, 24), (140, 36), (100, 28)):
+                            await pilot.resize_terminal(term_w, term_h)
+                            await pilot.pause(0.25)
+                            await app.workers.wait_for_complete()
+                            await pilot.pause()
+                            _assert_continuous_bounded()
+
+                        viewer.go_to_page(0)
+                        await pilot.pause(0.08)
+                        await app.workers.wait_for_complete()
+                        await pilot.pause()
+                        viewer.zoom_out()
+                        await _wait_for_zoom_flush(pilot, viewer)
+                        assert viewer._zoom_mode == ZoomMode.CUSTOM
+                        assert viewer._zoom_scale == 0.95
+                        for term_w, term_h in ((72, 24), (140, 36)):
+                            await pilot.resize_terminal(term_w, term_h)
+                            await pilot.pause(0.25)
+                            await app.workers.wait_for_complete()
+                            await pilot.pause()
+                            _assert_continuous_bounded()
                 finally:
                     engine.close()
 
