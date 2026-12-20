@@ -14,7 +14,6 @@ from textual.containers import ScrollableContainer
 from textual.events import Resize
 from textual.geometry import Size
 from textual.widgets import Markdown, Static
-from textual_image.widget import TGPImage
 
 import aura.widgets.tgp_image as tgp_image_mod
 from aura.config import UIConfig
@@ -782,6 +781,9 @@ class TestPhase1ReadableWidthAndImageFit:
                     engine.close()
 
         async def _run_stable_tgp() -> None:
+            tgp_image_mod.ensure_terminal_probed()
+            from textual_image.widget import TGPImage
+
             FastTGP = _make_stable_image_class(TGPImage)
             batches: list[list[str]] = []
 
@@ -3454,3 +3456,176 @@ class TestImageContinuousScroll:
                     engine.close()
 
         asyncio.run(_run())
+
+
+class TestColdBootAndLiveViewSwitch:
+    def test_text_mode_keeps_textual_image_unloaded_and_preserves_pdf_image_identity(
+        self, tmp_path: Path
+    ) -> None:
+        import subprocess
+        import sys
+
+        pdf_file = _create_pdf(
+            tmp_path / "cold_text_to_img.pdf",
+            ["Cold boot page one", "Cold boot page two"],
+        )
+        script = (
+            "import asyncio, sys\n"
+            "from unittest.mock import patch\n"
+            "from textual.app import App, ComposeResult\n"
+            "from aura.pdf_engine import PDFEngine\n"
+            "from aura.widgets.pdf_viewer import PDFViewer, ScrollMode, ViewMode\n"
+            "assert not any(m.startswith('textual_image') for m in sys.modules)\n"
+            "class Host(App):\n"
+            "    def compose(self) -> ComposeResult:\n"
+            "        yield PDFViewer()\n"
+            "async def main() -> None:\n"
+            "    app = Host()\n"
+            "    async with app.run_test(size=(90, 26)) as pilot:\n"
+            "        viewer = app.query_one(PDFViewer)\n"
+            "        img_before = viewer.query_one('#pdf-image')\n"
+            f"        eng = PDFEngine({str(pdf_file)!r})\n"
+            "        try:\n"
+            "            with patch.object(eng, '_render_with_pdf2image', return_value=None):\n"
+            "                viewer.load_pdf(eng)\n"
+            "                await app.workers.wait_for_complete()\n"
+            "                await pilot.pause()\n"
+            "                viewer.scroll_mode = ScrollMode.CONTINUOUS\n"
+            "                await app.workers.wait_for_complete()\n"
+            "                await pilot.pause()\n"
+            "                viewer.scroll_mode = ScrollMode.PAGINATED\n"
+            "                await app.workers.wait_for_complete()\n"
+            "                await pilot.pause()\n"
+            "                assert not any(m.startswith('textual_image') for m in sys.modules)\n"
+            "                viewer.view_mode = ViewMode.IMAGE\n"
+            "                await app.workers.wait_for_complete()\n"
+            "                await pilot.pause()\n"
+            "                assert 'textual_image' in sys.modules\n"
+            "                img_after = viewer.query_one('#pdf-image')\n"
+            "                assert img_after is img_before\n"
+            "                assert img_before.image is not None\n"
+            "        finally:\n"
+            "            eng.close()\n"
+            "asyncio.run(main())\n"
+        )
+        subprocess.run(
+            [sys.executable, "-c", script],
+            check=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+    def test_live_pty_app_switches_text_to_image_across_tgp_sixel_and_halfcell(
+        self, tmp_path: Path
+    ) -> None:
+        import os
+        import select
+        import subprocess
+        import sys
+        import time
+
+        import pytest
+
+        if sys.platform == "win32":
+            pytest.skip("POSIX pty test")
+        import pty
+
+        pdf_file = _create_pdf(tmp_path / "live_pty.pdf", ["Live PTY page"])
+        stripped_keys = {
+            "AURA_RENDERER",
+            "TMUX",
+            "STY",
+            "KITTY_WINDOW_ID",
+            "GHOSTTY_RESOURCES_DIR",
+            "WEZTERM_EXECUTABLE",
+            "WEZTERM_PANE",
+            "ITERM_SESSION_ID",
+            "WT_SESSION",
+            "KONSOLE_VERSION",
+            "KONSOLE_DBUS_SESSION",
+            "ALACRITTY_WINDOW_ID",
+            "VSCODE_PID",
+            "TERM_PROGRAM",
+        }
+        cases = [
+            ("tgp", {"KITTY_WINDOW_ID": "1", "TERM": "xterm-kitty"}, "FastTGP", "TGP"),
+            (
+                "sixel",
+                {"WEZTERM_EXECUTABLE": "/usr/bin/wezterm", "TERM": "xterm-256color"},
+                "OptimizedSixel",
+                "SIXEL",
+            ),
+            ("halfcell", {"TERM": "xterm-256color"}, "StableHalfcell", "IMG"),
+        ]
+        for tag, extra_env, expected_cls_prefix, expected_badge in cases:
+            out_path = tmp_path / f"live_result_{tag}.txt"
+            script = (
+                "import asyncio, sys, threading, time\n"
+                "from pathlib import Path\n"
+                "from unittest.mock import patch\n"
+                "from textual.app import App, ComposeResult\n"
+                "import aura.widgets.pdf_viewer as pv\n"
+                "from aura.pdf_engine import PDFEngine\n"
+                "from aura.widgets.pdf_viewer import PageIndicator, PDFViewer\n"
+                "class LiveApp(App):\n"
+                "    def compose(self) -> ComposeResult:\n"
+                "        yield PDFViewer()\n"
+                "    async def on_mount(self) -> None:\n"
+                "        assert not self.is_headless\n"
+                "        assert any(t.name == 'textual-input' and t.is_alive() for t in threading.enumerate())\n"
+                "        assert 'textual_image' not in sys.modules\n"
+                f"        eng = PDFEngine({str(pdf_file)!r})\n"
+                "        viewer = self.query_one(PDFViewer)\n"
+                "        try:\n"
+                "            with patch.object(eng, '_render_with_pdf2image', return_value=None):\n"
+                "                viewer.load_pdf(eng)\n"
+                "                await asyncio.sleep(0.05)\n"
+                "                assert 'textual_image' not in sys.modules\n"
+                "                t0 = time.perf_counter()\n"
+                "                viewer.toggle_view_mode()\n"
+                "                for _ in range(80):\n"
+                "                    await asyncio.sleep(0.02)\n"
+                "                    if viewer.query_one('#pdf-image').image is not None:\n"
+                "                        break\n"
+                "                elapsed_ms = (time.perf_counter() - t0) * 1000\n"
+                "                cls_name = pv._get_ti_image_class().__name__\n"
+                "                bar = viewer.query_one(PageIndicator).render()\n"
+                "                has_img = viewer.query_one('#pdf-image').image is not None\n"
+                f"                Path({str(out_path)!r}).write_text(f'{{cls_name}}|{{has_img}}|{{elapsed_ms:.1f}}|{{bar}}')\n"
+                "        finally:\n"
+                "            eng.close()\n"
+                "            self.exit()\n"
+                "LiveApp().run()\n"
+            )
+            env = {k: v for k, v in os.environ.items() if k not in stripped_keys}
+            env.update(extra_env)
+            master_fd, slave_fd = pty.openpty()
+            proc = subprocess.Popen(
+                [sys.executable, "-c", script],
+                stdin=slave_fd,
+                stdout=slave_fd,
+                stderr=subprocess.PIPE,
+                env=env,
+                close_fds=True,
+            )
+            os.close(slave_fd)
+            try:
+                deadline = time.monotonic() + 10.0
+                while proc.poll() is None and time.monotonic() < deadline:
+                    readable, _, _ = select.select([master_fd], [], [], 0.05)
+                    if readable:
+                        try:
+                            os.read(master_fd, 65536)
+                        except OSError:
+                            break
+                _, stderr_bytes = proc.communicate(timeout=5.0)
+                assert proc.returncode == 0, stderr_bytes.decode("utf-8", errors="replace")
+                cls_name, has_img, elapsed_str, bar_text = out_path.read_text().split("|", 3)
+                assert cls_name.startswith(expected_cls_prefix), (tag, cls_name)
+                assert has_img == "True", tag
+                assert float(elapsed_str) < 1500.0, (tag, elapsed_str)
+                assert f"[{expected_badge} " in bar_text, (tag, bar_text)
+            finally:
+                os.close(master_fd)

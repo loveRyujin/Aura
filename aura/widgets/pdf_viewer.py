@@ -21,7 +21,6 @@ from enum import Enum
 from functools import lru_cache, partial
 from typing import TYPE_CHECKING, Any, cast
 
-import textual_image.renderable  # noqa: F401 — detect terminal caps before App starts
 from PIL import Image as PILImage
 from textual.actions import SkipAction
 from textual.app import App, ComposeResult
@@ -39,6 +38,8 @@ from textual.widgets import Label, Markdown, Static
 from aura.pdf_engine import PDFEngine
 from aura.widgets.tgp_image import (
     encode_pil_png_base64,
+    ensure_terminal_probed,
+    is_sixel_image_class,
     is_tgp_image_class,
     make_optimized_image_class,
 )
@@ -51,48 +52,225 @@ if TYPE_CHECKING:
     from aura.config import UIConfig
 
 _RENDERER_OVERRIDE = os.environ.get("AURA_RENDERER", "auto").lower()
+_INITIAL_RENDERER_OVERRIDE = _RENDERER_OVERRIDE
+_make_stable_image_class = make_optimized_image_class
+_RESOLVED_RAW_TI_IMAGE: type[_BaseImageWidget] | None = None
+_RESOLVED_TI_IMAGE: type[_BaseImageWidget] | None = None
 
 
-def _select_image_widget() -> type[_BaseImageWidget]:
-    """Select the textual-image widget class.
+def _effective_renderer_override() -> str:
+    if _RENDERER_OVERRIDE != _INITIAL_RENDERER_OVERRIDE:
+        return _RENDERER_OVERRIDE.strip().lower()
+    return os.environ.get("AURA_RENDERER", "auto").strip().lower()
 
-    Explicit AURA_RENDERER override takes priority; otherwise textual-image's
-    own escape-sequence detection decides (halfcell on most WSL2 setups).
+
+def _select_image_widget(renderer_override: str | None = None) -> type[_BaseImageWidget]:
+    """Select the textual-image widget class lazily with safe terminal probing.
+
+    Explicit AURA_RENDERER override takes priority; otherwise safely detected
+    terminal capabilities decide without blocking or crashing on non-TTY stdin.
     """
-    if _RENDERER_OVERRIDE == "sixel":
+    override = (
+        renderer_override.strip().lower()
+        if renderer_override is not None
+        else _effective_renderer_override()
+    )
+    caps = ensure_terminal_probed(override)
+    if override == "sixel":
         from textual_image.widget.sixel import Image as SixelWidget
 
         return SixelWidget
-    elif _RENDERER_OVERRIDE == "tgp":
+    if override == "tgp":
         from textual_image.widget import TGPImage
 
         return TGPImage
-    elif _RENDERER_OVERRIDE == "halfcell":
+    if override == "halfcell":
         from textual_image.widget import HalfcellImage
 
         return HalfcellImage
-    elif _RENDERER_OVERRIDE == "unicode":
+    if override == "unicode":
         from textual_image.widget import UnicodeImage
 
         return UnicodeImage
-    else:
-        from textual_image.widget import Image as AutoWidget
 
-        return AutoWidget
+    is_tty = bool(sys.__stdout__ and sys.__stdout__.isatty())
+    if is_tty and caps.sixel:
+        from textual_image.widget.sixel import Image as SixelWidget
+
+        return SixelWidget
+    if is_tty and caps.tgp:
+        from textual_image.widget import TGPImage
+
+        return TGPImage
+    if is_tty:
+        from textual_image.widget import HalfcellImage
+
+        return HalfcellImage
+    from textual_image.widget import UnicodeImage
+
+    return UnicodeImage
 
 
-_RAW_TI_IMAGE = _select_image_widget()
-_make_stable_image_class = make_optimized_image_class
-TIImage = make_optimized_image_class(_RAW_TI_IMAGE)
+def _get_ti_image_class() -> type[_BaseImageWidget]:
+    """Resolve and cache the optimized textual-image widget class on demand."""
+    global _RESOLVED_RAW_TI_IMAGE, _RESOLVED_TI_IMAGE
+    patched = globals().get("TIImage")
+    if isinstance(patched, type):
+        return patched
+    if _RESOLVED_TI_IMAGE is None:
+        _RESOLVED_RAW_TI_IMAGE = _select_image_widget()
+        _RESOLVED_TI_IMAGE = make_optimized_image_class(_RESOLVED_RAW_TI_IMAGE)
+        globals()["_RAW_TI_IMAGE"] = _RESOLVED_RAW_TI_IMAGE
+        globals()["TIImage"] = _RESOLVED_TI_IMAGE
+    return _RESOLVED_TI_IMAGE
+
+
+def __getattr__(name: str) -> Any:
+    if name == "TIImage":
+        return _get_ti_image_class()
+    if name == "_RAW_TI_IMAGE":
+        _get_ti_image_class()
+        return _RESOLVED_RAW_TI_IMAGE
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _renderer_label() -> str:
-    if is_tgp_image_class(_RAW_TI_IMAGE):
+    ti_cls = _get_ti_image_class()
+    if getattr(ti_cls, "is_fast_tgp", False) or is_tgp_image_class(ti_cls):
         return "TGP"
-    name = _RAW_TI_IMAGE.__module__
-    if "sixel" in name:
+    if (
+        getattr(ti_cls, "is_optimized_sixel", False)
+        or is_sixel_image_class(ti_cls)
+        or "sixel" in getattr(ti_cls, "__module__", "")
+    ):
         return "SIXEL"
     return "IMG"
+
+
+class _LazyPDFImage(Widget):
+    """Lightweight placeholder for ``#pdf-image`` that defers ``textual_image`` until IMAGE mode."""
+
+    DEFAULT_CSS = """
+    _LazyPDFImage {
+        padding: 0;
+        border: none;
+    }
+    _LazyPDFImage > Widget {
+        width: 100%;
+        height: 100%;
+    }
+    """
+
+    def __init__(self, *, id: str | None = None, classes: str | None = None) -> None:
+        super().__init__(id=id, classes=classes)
+        self._inner: Widget | None = None
+        self._image: Any = None
+
+    def compose(self) -> ComposeResult:
+        if self._inner is not None:
+            yield self._inner
+
+    def ensure_delegate(self, ti_cls: type[Any] | None = None) -> Widget:
+        cls: type[Any] = _get_ti_image_class() if ti_cls is None else ti_cls
+        if self._inner is not None and type(self._inner) is cls:
+            return self._inner
+        if self._inner is not None:
+            old = self._inner
+            self._inner = None
+            release = getattr(old, "release_resources", None)
+            if callable(release):
+                with suppress(Exception):
+                    release()
+            if old.parent is self:
+                old.remove()
+        self._inner = cls(self._image)
+        if self.is_mounted:
+            self.mount(self._inner)
+        return self._inner
+
+    @property
+    def image(self) -> Any:
+        if self._inner is not None:
+            return getattr(self._inner, "image", self._image)
+        return self._image
+
+    @image.setter
+    def image(self, value: Any) -> None:
+        self._image = value
+        if self._inner is None:
+            if value is not None:
+                self.ensure_delegate()
+        else:
+            cast(Any, self._inner).image = value
+        self.refresh(layout=True)
+
+    def _get_styled_size(self) -> tuple[str | int | None, str | int | None]:
+        def _dim(dimension: str) -> str | int | None:
+            style = getattr(self.styles, dimension)
+            if style is None:
+                return None
+            if style.is_auto:
+                return "auto"
+            return int(getattr(self.content_size, dimension))
+
+        return _dim("width"), _dim("height")
+
+    def get_content_width(self, container: Size, viewport: Size) -> int:
+        inner = self._inner
+        if inner is None:
+            return 0
+        img_w = int(getattr(inner, "_image_width", 0))
+        img_h = int(getattr(inner, "_image_height", 0))
+        if img_w <= 0 or img_h <= 0:
+            return 0
+        ensure_terminal_probed()
+        from textual_image._geometry import ImageSize
+        from textual_image._terminal import get_cell_size
+
+        styled_w, styled_h = self._get_styled_size()
+        width, _ = ImageSize(img_w, img_h, width=styled_w, height=styled_h).get_cell_size(
+            container.width, container.height or 2**32, get_cell_size()
+        )
+        return width
+
+    def get_content_height(self, container: Size, viewport: Size, width: int) -> int:
+        inner = self._inner
+        if inner is None:
+            return 0
+        img_w = int(getattr(inner, "_image_width", 0))
+        img_h = int(getattr(inner, "_image_height", 0))
+        if img_w <= 0 or img_h <= 0:
+            return 0
+        ensure_terminal_probed()
+        from textual_image._geometry import ImageSize
+        from textual_image._terminal import get_cell_size
+
+        styled_w, styled_h = self._get_styled_size()
+        _, height = ImageSize(img_w, img_h, width=styled_w, height=styled_h).get_cell_size(
+            width, container.height or 2**32, get_cell_size()
+        )
+        return height
+
+    def flush_retired(self, *, immediate: bool = False) -> None:
+        if self._inner is not None:
+            flush = getattr(self._inner, "flush_retired", None)
+            if callable(flush):
+                with suppress(Exception):
+                    flush(immediate=immediate)
+
+    def on_hide(self) -> None:
+        self.flush_retired()
+
+    def release_resources(self) -> None:
+        if self._inner is not None:
+            release = getattr(self._inner, "release_resources", None)
+            if callable(release):
+                with suppress(Exception):
+                    release()
+        self._image = None
+
+    def on_unmount(self) -> None:
+        self.release_resources()
 
 
 class ViewMode(Enum):
@@ -618,7 +796,7 @@ class PDFViewer(Widget):
                 with Vertical(id="spread-right-col", classes="spread-col"):
                     yield Static("", id="spread-right-sep", classes="page-sep")
                     yield Markdown("", id="pdf-spread-right")
-            yield TIImage(id="pdf-image")
+            yield _LazyPDFImage(id="pdf-image")
         yield PageIndicator(id="page-bar")
 
     def on_mount(self) -> None:
@@ -964,7 +1142,7 @@ class PDFViewer(Widget):
                 return pair[1]
             return None
         try:
-            return self.query_one("#pdf-image", TIImage)
+            return self.query_one("#pdf-image", _LazyPDFImage)
         except Exception:
             return None
 
@@ -981,9 +1159,7 @@ class PDFViewer(Widget):
         except Exception:
             pass
         try:
-            from textual_image.widget._base import get_cell_size
-
-            cs = get_cell_size()
+            cs = ensure_terminal_probed().cell_size
             if cs.width > 0 and cs.height > 0:
                 return float(cs.height) / float(cs.width)
         except Exception:
@@ -1185,7 +1361,7 @@ class PDFViewer(Widget):
         img_h: int = 0,
     ) -> tuple[int, int]:
         try:
-            img_widget = self.query_one("#pdf-image", TIImage)
+            img_widget = self.query_one("#pdf-image", _LazyPDFImage)
             scroll = self.query_one("#pdf-scroll")
         except Exception:
             return (0, 0)
@@ -1627,7 +1803,7 @@ class PDFViewer(Widget):
         load_seq: int,
         res_seq: int,
     ) -> None:
-        preencode = bool(getattr(TIImage, "is_fast_tgp", False))
+        preencode = bool(getattr(_get_ti_image_class(), "is_fast_tgp", False))
 
         def _render_one(page_num: int) -> Any:
             img = engine.render_page_image(page_num, render_width)
@@ -1827,7 +2003,7 @@ class PDFViewer(Widget):
             if self._resize_timer is None:
                 delay = (
                     self._TGP_RESIZE_THROTTLE
-                    if getattr(TIImage, "is_fast_tgp", False)
+                    if getattr(_get_ti_image_class(), "is_fast_tgp", False)
                     else 0.15
                 )
                 self._resize_timer = self.set_timer(delay, self._on_resize_debounced)
@@ -1872,7 +2048,10 @@ class PDFViewer(Widget):
         if self._resize_timer is None:
             delay = (
                 self._TGP_RESIZE_THROTTLE
-                if (getattr(TIImage, "is_fast_tgp", False) or desired_aspect is not None)
+                if (
+                    getattr(_get_ti_image_class(), "is_fast_tgp", False)
+                    or desired_aspect is not None
+                )
                 else 0.15
             )
             self._resize_timer = self.set_timer(delay, self._on_resize_debounced)
@@ -1913,12 +2092,9 @@ class PDFViewer(Widget):
     # ── Lifecycle ────────────────────────────────────────────────
 
     def _hide_image_widget(self) -> None:
-        img_widget = self.query_one("#pdf-image", TIImage)
+        img_widget = self.query_one("#pdf-image", _LazyPDFImage)
         img_widget.display = False
-        flush = getattr(img_widget, "flush_retired", None)
-        if callable(flush):
-            with suppress(Exception):
-                flush()
+        img_widget.flush_retired()
 
     def show_loading(self, message: str = "Loading PDF...") -> None:
         """Show immediate loading state while a PDF opens off the UI thread."""
@@ -2125,7 +2301,7 @@ class PDFViewer(Widget):
         )
         md_widget = self.query_one("#pdf-content", Markdown)
         spread_widget = self.query_one("#pdf-spread")
-        img_widget = self.query_one("#pdf-image", TIImage)
+        img_widget = self.query_one("#pdf-image", _LazyPDFImage)
 
         self._clear_dynamic_pages()
         self._last_effective_layout = self.effective_layout
@@ -2160,6 +2336,7 @@ class PDFViewer(Widget):
             self._reset_scroll_on_image_render = True
             md_widget.display = False
             spread_widget.display = False
+            img_widget.ensure_delegate()
             img_widget.display = True
             self._schedule_image_render()
             scroll.scroll_home(animate=False, force=True, immediate=True)
@@ -2264,7 +2441,7 @@ class PDFViewer(Widget):
         keep = {
             self.query_one("#pdf-content", Markdown),
             self.query_one("#pdf-spread"),
-            self.query_one("#pdf-image", TIImage),
+            self.query_one("#pdf-image", _LazyPDFImage),
         }
         to_remove = [child for child in list(scroll.children) if child not in keep]
         for child in to_remove:
@@ -2468,7 +2645,7 @@ class PDFViewer(Widget):
         if not self.is_mounted or self._engine is not engine:
             return
         scroll = self.query_one("#pdf-scroll")
-        img_widget = self.query_one("#pdf-image", TIImage)
+        img_widget = self.query_one("#pdf-image", _LazyPDFImage)
 
         unloaded = [
             (p, md)
@@ -2594,13 +2771,14 @@ class PDFViewer(Widget):
                     return
 
             scroll = self.query_one("#pdf-scroll")
-            img_anchor_sentinel = self.query_one("#pdf-image", TIImage)
+            img_anchor_sentinel = self.query_one("#pdf-image", _LazyPDFImage)
+            ti_cls = _get_ti_image_class()
             cols, rows = self._viewport_dimensions()
             if rows <= 0:
                 rows = scroll.size.height
             content_cols = self._stable_image_cols(cols, scroll) if cols > 0 else 0
             render_width = self._get_image_render_width(spread=False, cols=cols)
-            preencode = bool(getattr(TIImage, "is_fast_tgp", False))
+            preencode = bool(getattr(ti_cls, "is_fast_tgp", False))
             total_pages = engine.page_count
 
             unloaded = [p for p in sorted(pages_to_load) if p not in self._loaded_pages]
@@ -2649,7 +2827,7 @@ class PDFViewer(Widget):
                             classes="page-sep",
                         )
                         sep_w.styles.height = 1
-                        img_w = TIImage(
+                        img_w = ti_cls(
                             cached_img,
                             id=f"page-{p}",
                             classes="page-image",
@@ -3185,6 +3363,9 @@ class PDFViewer(Widget):
             render_width, target_aspect = self._image_render_params(visible, cols, rows)
             engine = self._engine
 
+            ti_cls = _get_ti_image_class()
+            preencode = bool(getattr(ti_cls, "is_fast_tgp", False))
+
             def _render_and_prepare() -> Any:
                 if is_spread:
                     if target_aspect is not None:
@@ -3200,7 +3381,7 @@ class PDFViewer(Widget):
                         )
                     else:
                         img = engine.render_page_image(visible[0], render_width)
-                if getattr(TIImage, "is_fast_tgp", False) and isinstance(img, PILImage.Image):
+                if preencode and isinstance(img, PILImage.Image):
                     encode_pil_png_base64(img)
                 return img
 
@@ -3242,7 +3423,8 @@ class PDFViewer(Widget):
                 ctx = app.batch_update() if app is not None else nullcontext()
                 with ctx:
                     tw, th = self._apply_image_zoom_styles(cols, rows, img_w, img_h)
-                    img_widget = self.query_one("#pdf-image", TIImage)
+                    img_widget = self.query_one("#pdf-image", _LazyPDFImage)
+                    img_widget.ensure_delegate(ti_cls)
                     img_widget.image = pil_img
                     if reset_scroll:
                         scroll.scroll_home(animate=False, force=True, immediate=True)
@@ -3671,7 +3853,7 @@ class PDFViewer(Widget):
                     img = engine.render_page_image(page_num, render_width)
                 if (
                     preencode
-                    and getattr(TIImage, "is_fast_tgp", False)
+                    and getattr(_get_ti_image_class(), "is_fast_tgp", False)
                     and isinstance(img, PILImage.Image)
                 ):
                     encode_pil_png_base64(img)
@@ -3904,7 +4086,7 @@ class PDFViewer(Widget):
                 self._reflow_continuous_images(cols, rows)
             return
         try:
-            img_widget = self.query_one("#pdf-image", TIImage)
+            img_widget = self.query_one("#pdf-image", _LazyPDFImage)
             cols, rows = self._viewport_dimensions()
             if (
                 img_widget.image is not None
@@ -3949,7 +4131,7 @@ class PDFViewer(Widget):
     def _zoom_debounce_seconds(self) -> float:
         return (
             self._TGP_ZOOM_DEBOUNCE
-            if getattr(TIImage, "is_fast_tgp", False)
+            if getattr(_get_ti_image_class(), "is_fast_tgp", False)
             else self._ZOOM_DEBOUNCE
         )
 

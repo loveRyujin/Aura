@@ -400,7 +400,15 @@ class TestLazyImportsAndWidgetsInit:
             text=True,
         )
 
-        app_check = "import sys; import aura.app; assert 'litellm' not in sys.modules"
+        app_check = (
+            "import sys; "
+            "import aura.app; "
+            "import aura.widgets.pdf_viewer; "
+            "import aura.pdf_engine; "
+            "assert 'litellm' not in sys.modules; "
+            "assert not any(m == 'textual_image' or m.startswith('textual_image.') for m in sys.modules); "
+            "assert not any(m == 'pymupdf4llm' or m.startswith('pymupdf4llm.') for m in sys.modules)"
+        )
         subprocess.run(
             [sys.executable, "-c", app_check],
             check=True,

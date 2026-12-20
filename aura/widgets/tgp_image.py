@@ -9,40 +9,245 @@ from __future__ import annotations
 
 import contextlib
 import io
+import os
 import sys
 import threading
 import weakref
 from base64 import b64encode
-from collections.abc import Callable
-from functools import partial
+from collections.abc import Callable, Mapping
+from functools import lru_cache, partial
 from typing import IO, TYPE_CHECKING, Any, cast
 
-import textual_image.renderable.tgp as tgp_mod
 from PIL import Image as PILImage
 from rich.console import Console, ConsoleOptions, RenderResult
 from rich.measure import Measurement
 from rich.segment import Segment
 from rich.style import Style
-from textual_image._geometry import ImageSize
-from textual_image._pixeldata import PixelData, PixelMeta, ensure_image
-from textual_image._terminal import (
-    TerminalError,
-    get_cell_size,
-    prepare_terminal_sequence,
-)
-from textual_image._utils import StrOrBytesPath
-from textual_image.widget._base import Image as _RuntimeBaseImageWidget
 
 if TYPE_CHECKING:
     from textual.app import ComposeResult
+    from textual_image._utils import StrOrBytesPath
     from textual_image.widget._base import Image as _BaseImageWidget
 
 _TGP_MESSAGE_START = "\x1b_G"
 _TGP_MESSAGE_END = "\x1b\\"
 _TGP_CHUNK_SIZE = 4096
+_PROBE_LOCK = threading.RLock()
 
-_PLACEHOLDER_CHAR = chr(tgp_mod._PLACEHOLDER)
-_DIACRITIC_CHARS = tuple(chr(cp) for cp in tgp_mod._NUMBER_TO_DIACRITIC)
+
+def _read_cell_size_nonblocking(ti_terminal: Any) -> Any:
+    """Resolve terminal cell pixel size via TIOCGWINSZ, env vars, or (10, 20) without stdin I/O."""
+    width = 0
+    height = 0
+    stdout = sys.__stdout__
+    try:
+        if stdout is not None and stdout.isatty():
+            rows, columns, screen_width, screen_height = ti_terminal.get_tiocgwinsz()
+            if rows > 0 and columns > 0 and screen_width > 0 and screen_height > 0:
+                width = int(screen_width / columns)
+                height = int(screen_height / rows)
+    except Exception:
+        pass
+
+    if width <= 0 or height <= 0:
+        w_str = os.environ.get("TEXTUAL_CELL_WIDTH", "")
+        h_str = os.environ.get("TEXTUAL_CELL_HEIGHT", "")
+        if w_str.isdigit() and h_str.isdigit():
+            w_env = int(w_str)
+            h_env = int(h_str)
+            if w_env > 0 and h_env > 0:
+                width, height = w_env, h_env
+
+    if width <= 0 or height <= 0:
+        width, height = 10, 20
+
+    return ti_terminal.CellSize(width, height)
+
+
+def _stdin_supports_cbreak() -> bool:
+    """Return True iff sys.__stdin__ and sys.__stdout__ are TTYs supporting cbreak capture."""
+    stdin = sys.__stdin__
+    stdout = sys.__stdout__
+    if stdin is None or stdout is None:
+        return False
+    try:
+        if not (stdin.isatty() and stdout.isatty()):
+            return False
+        fd = stdin.buffer.fileno()
+    except Exception:
+        return False
+    if sys.platform != "win32":
+        try:
+            import termios
+
+            termios.tcgetattr(fd)
+        except Exception:
+            return False
+    return True
+
+
+def _is_textual_app_running() -> tuple[bool, bool]:
+    """Return (app_running, app_headless) for the current Textual context/process."""
+    try:
+        from textual._context import active_app
+
+        app = active_app.get()
+        is_headless = bool(getattr(app, "is_headless", False))
+        is_running = bool(
+            getattr(app, "is_running", False)
+            or getattr(app, "_driver", None) is not None
+            or is_headless
+        )
+        if is_running:
+            return (True, is_headless)
+    except Exception:
+        pass
+
+    for thread in threading.enumerate():
+        if thread.name == "textual-input" or type(thread).__name__ in (
+            "WriterThread",
+            "EventMonitor",
+        ):
+            return (True, False)
+    return (False, False)
+
+
+def detect_terminal_graphics_from_env(
+    env: Mapping[str, str] | None = None,
+) -> tuple[bool, bool] | None:
+    """Infer ``(sixel, tgp)`` from terminal environment variables without stdin I/O.
+
+    Returns ``None`` when environment variables are inconclusive.
+    Only terminals supporting Kitty TGP Unicode virtual placements (``U=1``) are
+    marked ``tgp=True`` (Kitty and Ghostty); WezTerm, iTerm2, Windows Terminal,
+    Konsole, foot, mintty, contour, and rio use Sixel.
+    """
+    environ = os.environ if env is None else env
+
+    if environ.get("TMUX") or environ.get("STY"):
+        return (False, False)
+
+    term = environ.get("TERM", "").strip().lower()
+    term_program = environ.get("TERM_PROGRAM", "").strip().lower()
+
+    if (
+        environ.get("KITTY_WINDOW_ID")
+        or "kitty" in term
+        or term_program == "kitty"
+        or environ.get("GHOSTTY_RESOURCES_DIR")
+        or "ghostty" in term
+        or term_program == "ghostty"
+    ):
+        return (False, True)
+
+    if (
+        environ.get("WEZTERM_EXECUTABLE")
+        or environ.get("WEZTERM_PANE")
+        or term_program == "wezterm"
+        or environ.get("ITERM_SESSION_ID")
+        or term_program in {"iterm.app", "mintty", "contour", "rio"}
+        or environ.get("WT_SESSION")
+        or environ.get("KONSOLE_VERSION")
+        or environ.get("KONSOLE_DBUS_SESSION")
+        or term.startswith("foot")
+        or term in {"mlterm", "yaft-256color"}
+    ):
+        return (True, False)
+
+    if (
+        term_program in {"apple_terminal", "vscode", "alacritty", "warpterminal", "hyper"}
+        or "alacritty" in term
+        or environ.get("ALACRITTY_WINDOW_ID")
+        or environ.get("VSCODE_PID")
+        or term in {"dumb", "linux", "cons25", "vt100", "vt220"}
+    ):
+        return (False, False)
+
+    return None
+
+
+def ensure_terminal_probed(renderer_override: str | None = None) -> Any:
+    """Safely populate ``textual_image._terminal.probe_terminal._result`` before widget imports.
+
+    Prevents ``termios.error`` crashes when ``stdin`` is redirected (e.g. ``/dev/null``),
+    skips blocking DA1 queries when ``AURA_RENDERER`` is explicit or terminal capabilities
+    are known from env vars, and avoids racing Textual's active ``stdin`` input thread.
+    """
+    import textual_image._terminal as ti_terminal
+
+    probe_fn: Any = ti_terminal.probe_terminal
+    if hasattr(probe_fn, "_result"):
+        return probe_fn._result
+
+    with _PROBE_LOCK:
+        if hasattr(probe_fn, "_result"):
+            return probe_fn._result
+
+        override = (
+            renderer_override
+            if renderer_override is not None
+            else os.environ.get("AURA_RENDERER", "auto")
+        ).strip().lower()
+
+        cell_size = _read_cell_size_nonblocking(ti_terminal)
+
+        if override in {"halfcell", "unicode"}:
+            caps = ti_terminal.TerminalCapabilities(cell_size, sixel=False, tgp=False)
+            probe_fn._result = caps
+            return caps
+        if override == "tgp":
+            caps = ti_terminal.TerminalCapabilities(cell_size, sixel=False, tgp=True)
+            probe_fn._result = caps
+            return caps
+        if override == "sixel":
+            caps = ti_terminal.TerminalCapabilities(cell_size, sixel=True, tgp=False)
+            probe_fn._result = caps
+            return caps
+
+        if not _stdin_supports_cbreak():
+            caps = ti_terminal.TerminalCapabilities(cell_size, sixel=False, tgp=False)
+            probe_fn._result = caps
+            return caps
+
+        app_running, app_headless = _is_textual_app_running()
+        if app_headless:
+            caps = ti_terminal.TerminalCapabilities(cell_size, sixel=False, tgp=False)
+            probe_fn._result = caps
+            return caps
+
+        env_caps = detect_terminal_graphics_from_env()
+        if env_caps is not None:
+            sixel, tgp = env_caps
+            caps = ti_terminal.TerminalCapabilities(cell_size, sixel=sixel, tgp=tgp)
+            probe_fn._result = caps
+            return caps
+
+        if app_running:
+            caps = ti_terminal.TerminalCapabilities(cell_size, sixel=False, tgp=False)
+            probe_fn._result = caps
+            return caps
+
+        old_timeout = getattr(ti_terminal, "_PROBE_TIMEOUT", 2.0)
+        try:
+            ti_terminal._PROBE_TIMEOUT = min(float(old_timeout), 0.25)
+            return probe_fn()
+        except Exception:
+            caps = ti_terminal.TerminalCapabilities(cell_size, sixel=False, tgp=False)
+            probe_fn._result = caps
+            return caps
+        finally:
+            ti_terminal._PROBE_TIMEOUT = old_timeout
+
+
+@lru_cache(maxsize=1)
+def _get_tgp_glyphs() -> tuple[str, tuple[str, ...]]:
+    ensure_terminal_probed()
+    import textual_image.renderable.tgp as tgp_mod
+
+    return (
+        chr(tgp_mod._PLACEHOLDER),
+        tuple(chr(cp) for cp in tgp_mod._NUMBER_TO_DIACRITIC),
+    )
 
 _PNG_SUPPORTED_MODES: frozenset[str] = frozenset({"RGB", "RGBA", "L", "LA", "P", "1"})
 # Reentrant: the weakref eviction callback can fire from a GC pass triggered
@@ -87,6 +292,9 @@ def _next_terminal_image_id() -> int:
     increments, so raw values can exceed 32 bits and break both the ``i=`` key
     and the placeholder id encoding.
     """
+    ensure_terminal_probed()
+    import textual_image.renderable.tgp as tgp_mod
+
     raw = next(tgp_mod.Image._image_id_counter)
     return (raw - 1) % _TGP_MAX_IMAGE_ID + 1
 
@@ -125,6 +333,8 @@ def encode_pil_png_base64(image: PILImage.Image) -> str:
 
 
 def _format_tgp_command(*, payload: str | None = None, **kwargs: int | str | None) -> str:
+    from textual_image._terminal import prepare_terminal_sequence
+
     params = ",".join(f"{k}={v}" for k, v in kwargs.items() if v is not None)
     payload_part = f";{payload}" if payload else ""
     return prepare_terminal_sequence(
@@ -141,6 +351,8 @@ def _write_tgp_sequences(sequences: list[str], *, immediate: bool = False) -> No
                 _PENDING_TGP_SEQUENCES.extend(sequences)
                 return
     if not sys.__stdout__:
+        from textual_image._terminal import TerminalError
+
         raise TerminalError("sys.__stdout__ is None")
     sys.__stdout__.write("".join(sequences))
     sys.__stdout__.flush()
@@ -149,12 +361,13 @@ def _write_tgp_sequences(sequences: list[str], *, immediate: bool = False) -> No
 def _build_diacritic_segments(
     image_id: int, cell_width: int, cell_height: int
 ) -> tuple[Segment, ...]:
+    placeholder_char, diacritic_chars = _get_tgp_glyphs()
     style = Style(color=f"rgb({(image_id >> 16) & 255}, {(image_id >> 8) & 255}, {image_id & 255})")
-    id_char = _DIACRITIC_CHARS[(image_id >> 24) & 255]
-    col_chars = _DIACRITIC_CHARS[:cell_width]
+    id_char = diacritic_chars[(image_id >> 24) & 255]
+    col_chars = diacritic_chars[:cell_width]
     rows: list[Segment] = []
     for r in range(cell_height):
-        prefix = f"{_PLACEHOLDER_CHAR}{_DIACRITIC_CHARS[r]}"
+        prefix = f"{placeholder_char}{diacritic_chars[r]}"
         line = "".join(f"{prefix}{col_char}{id_char}" for col_char in col_chars)
         rows.append(Segment(line + "\n", style=style))
     return tuple(rows)
@@ -173,6 +386,10 @@ class FastTGPRenderable:
         peek_retired_ids: Callable[[], list[int]] | None = None,
         ack_retired_ids: Callable[[list[int]], None] | None = None,
     ) -> None:
+        ensure_terminal_probed()
+        from textual_image._geometry import ImageSize
+        from textual_image._pixeldata import PixelMeta
+
         self._source = image
         if isinstance(image, PILImage.Image):
             self._source_width, self._source_height = image.size
@@ -202,6 +419,8 @@ class FastTGPRenderable:
 
     def set_size(self, width: int | str | None, height: int | str | None) -> None:
         """Update target layout size without discarding the uploaded GPU texture."""
+        from textual_image._geometry import ImageSize
+
         self._render_size = ImageSize(self._source_width, self._source_height, width, height)
 
     def cleanup(self, *, immediate: bool = False) -> None:
@@ -217,6 +436,9 @@ class FastTGPRenderable:
         self._cached_segments = ()
 
     def __rich_measure__(self, console: Console, options: ConsoleOptions) -> Measurement:
+        ensure_terminal_probed()
+        from textual_image._terminal import get_cell_size
+
         terminal_sizes = get_cell_size()
         width, _ = self._render_size.get_cell_size(
             options.max_width, options.max_height, terminal_sizes
@@ -224,6 +446,11 @@ class FastTGPRenderable:
         return Measurement(width, width)
 
     def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
+        ensure_terminal_probed()
+        from textual_image._pixeldata import PixelData
+        from textual_image._terminal import get_cell_size
+
+        _, diacritic_chars = _get_tgp_glyphs()
         terminal_sizes = get_cell_size()
         cell_width, cell_height = self._render_size.get_cell_size(
             options.max_width, options.max_height, terminal_sizes
@@ -236,7 +463,7 @@ class FastTGPRenderable:
                 )
                 self._ack_retired(retired, needs_ack)
             return
-        if cell_width > len(_DIACRITIC_CHARS) or cell_height > len(_DIACRITIC_CHARS):
+        if cell_width > len(diacritic_chars) or cell_height > len(diacritic_chars):
             raise ValueError("Image to large to render")
 
         if self.terminal_image_id is None:
@@ -315,14 +542,18 @@ def is_tgp_image_class(cls: type[Any]) -> bool:
     renderable_cls = getattr(cls, "_Renderable", None)
     if not isinstance(renderable_cls, type):
         return False
-    return issubclass(renderable_cls, (tgp_mod.Image, FastTGPRenderable))
+    if issubclass(renderable_cls, FastTGPRenderable):
+        return True
+    tgp_mod = sys.modules.get("textual_image.renderable.tgp")
+    return tgp_mod is not None and issubclass(renderable_cls, getattr(tgp_mod, "Image", ()))
 
 
 def is_sixel_image_class(cls: type[Any]) -> bool:
     """Return True when *cls* uses Sixel widget rendering."""
-    from textual_image.widget.sixel import Image as SixelWidget
-
-    return isinstance(cls, type) and issubclass(cls, SixelWidget)
+    if not isinstance(cls, type):
+        return False
+    sixel_mod = sys.modules.get("textual_image.widget.sixel")
+    return sixel_mod is not None and issubclass(cls, getattr(sixel_mod, "Image", ()))
 
 
 def _is_same_image_source(a: Any, b: Any) -> bool:
@@ -488,10 +719,15 @@ def make_optimized_image_class(
         return cast("type[_BaseImageWidget]", _FastTGPImage)
 
     if is_sixel_image_class(base_cls):
+        ensure_terminal_probed()
         from textual.dom import NoScreen
         from textual.geometry import Region
         from textual.strip import Strip
+        from textual_image._geometry import ImageSize
+        from textual_image._pixeldata import PixelMeta, ensure_image
         from textual_image._sixel import _background_matters
+        from textual_image._terminal import get_cell_size
+        from textual_image.widget._base import Image as _RuntimeBaseImageWidget
         from textual_image.widget.sixel import _CachedSixels, _ImageSixelImpl
 
         base_image_fset = cast(property, _RuntimeBaseImageWidget.image).fset

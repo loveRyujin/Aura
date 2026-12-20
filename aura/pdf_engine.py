@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import math
 import os
 import re
@@ -10,11 +11,32 @@ import threading
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pymupdf
-import pymupdf4llm
 from PIL import Image as PILImage
+
+_PYMUPDF4LLM_LOCK = threading.Lock()
+
+
+def _get_pymupdf4llm() -> Any:
+    """Lazily import pymupdf4llm on first Markdown extraction."""
+    existing = globals().get("pymupdf4llm")
+    if existing is not None:
+        return existing
+    with _PYMUPDF4LLM_LOCK:
+        existing = globals().get("pymupdf4llm")
+        if existing is not None:
+            return existing
+        mod = importlib.import_module("pymupdf4llm")
+        globals()["pymupdf4llm"] = mod
+        return mod
+
+
+def __getattr__(name: str) -> Any:
+    if name == "pymupdf4llm":
+        return _get_pymupdf4llm()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 SUPPORTED_EXTENSIONS: frozenset[str] = frozenset({".pdf", ".epub", ".mobi", ".xps", ".cbz"})
 _DEFAULT_IMAGE_CACHE_BYTES = 128 * 1024 * 1024
@@ -267,9 +289,12 @@ class PDFEngine:
     def _extract_page_markdown(self, page_num: int) -> str:
         """Extract Markdown for *page_num*, falling back to plain text on error."""
         try:
-            return pymupdf4llm.to_markdown(self._doc, pages=[page_num], use_ocr=False)
+            return cast(
+                str,
+                _get_pymupdf4llm().to_markdown(self._doc, pages=[page_num], use_ocr=False),
+            )
         except Exception:
-            return self._doc[page_num].get_text("text")
+            return cast(str, self._doc[page_num].get_text("text"))
 
     def get_page_markdown(self, page_num: int) -> str:
         """Return Markdown text for a single page (0-indexed)."""

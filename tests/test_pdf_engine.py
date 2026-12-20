@@ -1228,3 +1228,54 @@ class TestPDFEngineAuditOptimizations:
         finally:
             engine.close()
         assert engine.get_toc() == []
+
+    def test_pymupdf4llm_lazy_import_on_demand_and_mock_compatibility(
+        self, tmp_path: Path
+    ) -> None:
+        import subprocess
+        import sys
+        from types import SimpleNamespace
+
+        pdf_file = _create_pdf(
+            tmp_path / "lazy_md.pdf",
+            ["Lazy markdown alpha", "Lazy markdown beta"],
+            toc=[[1, "Chapter 1", 1]],
+        )
+
+        script = (
+            "import sys\n"
+            "from unittest.mock import patch\n"
+            "from aura.pdf_engine import PDFEngine\n"
+            "assert 'pymupdf4llm' not in sys.modules\n"
+            f"eng = PDFEngine({str(pdf_file)!r})\n"
+            "try:\n"
+            "    assert eng.get_toc()[0].title == 'Chapter 1'\n"
+            "    assert 'Lazy markdown alpha' in eng.get_page_text(0)\n"
+            "    assert eng.get_page_aspect_ratio(0) > 0\n"
+            "    assert len(eng.search_text('alpha')) == 1\n"
+            "    with patch.object(eng, '_render_with_pdf2image', return_value=None):\n"
+            "        assert eng.render_page_image(0, 200).width == 200\n"
+            "    assert 'pymupdf4llm' not in sys.modules\n"
+            "    md = eng.get_page_markdown(0)\n"
+            "    assert 'Lazy markdown alpha' in md\n"
+            "    assert 'pymupdf4llm' in sys.modules\n"
+            "finally:\n"
+            "    eng.close()\n"
+        )
+        subprocess.run(
+            [sys.executable, "-c", script],
+            check=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+
+        # Module attribute replacement via patch("aura.pdf_engine.pymupdf4llm", ...) works too.
+        fake_mod = SimpleNamespace(to_markdown=lambda *_a, **_kw: "# Stubbed MD")
+        engine = PDFEngine(pdf_file)
+        try:
+            with patch("aura.pdf_engine.pymupdf4llm", fake_mod):
+                assert engine.get_page_markdown(1) == "# Stubbed MD"
+        finally:
+            engine.close()

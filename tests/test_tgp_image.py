@@ -18,9 +18,6 @@ from rich.console import Console
 from textual.app import App, ComposeResult
 from textual.containers import ScrollableContainer
 from textual.scrollbar import ScrollTo
-from textual_image.renderable.tgp import Image as TGPRenderable
-from textual_image.widget import HalfcellImage, TGPImage, UnicodeImage
-from textual_image.widget._base import Image as BaseImageWidget
 
 import aura.widgets.pdf_viewer as pdf_viewer_mod
 import aura.widgets.tgp_image as tgp_image_mod
@@ -35,13 +32,21 @@ from aura.widgets.pdf_viewer import (
 )
 from aura.widgets.tgp_image import (
     FastTGPRenderable,
+    detect_terminal_graphics_from_env,
     drain_tgp_sequences,
     encode_pil_png_base64,
+    ensure_terminal_probed,
     is_tgp_image_class,
     is_tgp_sync_mode,
     make_optimized_image_class,
     set_tgp_sync_mode,
 )
+
+ensure_terminal_probed()
+
+from textual_image.renderable.tgp import Image as TGPRenderable  # noqa: E402
+from textual_image.widget import HalfcellImage, TGPImage, UnicodeImage  # noqa: E402
+from textual_image.widget._base import Image as BaseImageWidget  # noqa: E402
 
 
 def _parse_tgp_cmd(sequence: str) -> tuple[dict[str, str], str]:
@@ -1240,3 +1245,130 @@ class TestOptimizedProtocolSinglePageScroll:
                         engine.close()
 
         asyncio.run(_run())
+
+
+class TestLazyTerminalProbeSafety:
+    def test_pty_stdout_with_devnull_and_pipe_stdin_never_raises_termios_error(self) -> None:
+        import select
+        import subprocess
+
+        if sys.platform == "win32":
+            pytest.skip("POSIX pty test")
+        import pty
+
+        script = (
+            "import sys, time\n"
+            "import aura.app\n"
+            "import aura.widgets.pdf_viewer as pv\n"
+            "assert 'textual_image' not in sys.modules\n"
+            "t0 = time.perf_counter()\n"
+            "cls = pv._get_ti_image_class()\n"
+            "elapsed_ms = (time.perf_counter() - t0) * 1000\n"
+            "assert elapsed_ms < 1000.0, elapsed_ms\n"
+            "print(f'RESOLVED:{cls.__name__}', file=sys.stderr)\n"
+        )
+
+        # 1. stdin = /dev/null, stdout = real PTY slave (termios.error errno 19 on macOS)
+        m1, s1 = pty.openpty()
+        try:
+            with open(os.devnull, "rb") as devnull:
+                proc = subprocess.run(
+                    [sys.executable, "-c", script],
+                    stdin=devnull,
+                    stdout=s1,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=5.0,
+                )
+            assert proc.returncode == 0, proc.stderr
+            assert "RESOLVED:StableHalfcellImage" in proc.stderr
+            readable, _, _ = select.select([m1], [], [], 0.05)
+            pty_bytes = os.read(m1, 4096) if readable else b""
+            assert pty_bytes == b""
+        finally:
+            os.close(s1)
+            os.close(m1)
+
+        # 2. stdin = pipe, stdout = real PTY slave (termios.error errno 25 ENOTTY)
+        m2, s2 = pty.openpty()
+        r_pipe, w_pipe = os.pipe()
+        os.close(w_pipe)
+        try:
+            proc2 = subprocess.run(
+                [sys.executable, "-c", script],
+                stdin=r_pipe,
+                stdout=s2,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=5.0,
+            )
+            assert proc2.returncode == 0, proc2.stderr
+            assert "RESOLVED:StableHalfcellImage" in proc2.stderr
+        finally:
+            os.close(r_pipe)
+            os.close(s2)
+            os.close(m2)
+
+    def test_explicit_aura_renderer_overrides_skip_escape_probe(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import textual_image._terminal as ti_terminal
+
+        saved = getattr(ti_terminal.probe_terminal, "_result", None)
+        try:
+            with (
+                patch.object(
+                    ti_terminal,
+                    "capture_until_primary_da",
+                    side_effect=AssertionError("Must not probe stdin on explicit AURA_RENDERER"),
+                ),
+                patch.object(ti_terminal, "get_tiocgwinsz", side_effect=OSError("no ioctl")),
+            ):
+                monkeypatch.setenv("TEXTUAL_CELL_WIDTH", "9")
+                monkeypatch.setenv("TEXTUAL_CELL_HEIGHT", "19")
+
+                for mode, exp_sixel, exp_tgp in (
+                    ("halfcell", False, False),
+                    ("unicode", False, False),
+                    ("tgp", False, True),
+                    ("sixel", True, False),
+                ):
+                    if hasattr(ti_terminal.probe_terminal, "_result"):
+                        delattr(ti_terminal.probe_terminal, "_result")
+                    caps = ensure_terminal_probed(mode)
+                    assert (caps.cell_size.width, caps.cell_size.height) == (9, 19)
+                    assert (caps.sixel, caps.tgp) == (exp_sixel, exp_tgp)
+        finally:
+            if saved is not None:
+                ti_terminal.probe_terminal._result = saved  # type: ignore[attr-defined]
+            elif hasattr(ti_terminal.probe_terminal, "_result"):
+                delattr(ti_terminal.probe_terminal, "_result")
+                ensure_terminal_probed()
+
+    def test_detect_terminal_graphics_from_env_matrix(self) -> None:
+        assert detect_terminal_graphics_from_env({"KITTY_WINDOW_ID": "3"}) == (False, True)
+        assert detect_terminal_graphics_from_env({"TERM": "xterm-kitty"}) == (False, True)
+        assert detect_terminal_graphics_from_env({"GHOSTTY_RESOURCES_DIR": "/app"}) == (
+            False,
+            True,
+        )
+        assert detect_terminal_graphics_from_env({"TERM": "xterm-ghostty"}) == (False, True)
+        assert detect_terminal_graphics_from_env({"WEZTERM_EXECUTABLE": "/bin/wezterm"}) == (
+            True,
+            False,
+        )
+        assert detect_terminal_graphics_from_env({"TERM_PROGRAM": "iTerm.app"}) == (True, False)
+        assert detect_terminal_graphics_from_env({"ITERM_SESSION_ID": "w0t0p0"}) == (True, False)
+        assert detect_terminal_graphics_from_env({"WT_SESSION": "guid"}) == (True, False)
+        assert detect_terminal_graphics_from_env({"KONSOLE_VERSION": "240200"}) == (True, False)
+        assert detect_terminal_graphics_from_env({"TERM": "foot-extra"}) == (True, False)
+        assert detect_terminal_graphics_from_env({"TERM_PROGRAM": "Apple_Terminal"}) == (
+            False,
+            False,
+        )
+        assert detect_terminal_graphics_from_env({"TERM_PROGRAM": "Alacritty"}) == (False, False)
+        assert detect_terminal_graphics_from_env({"VSCODE_PID": "1234"}) == (False, False)
+        assert detect_terminal_graphics_from_env(
+            {"KITTY_WINDOW_ID": "1", "TMUX": "/tmp/tmux-501/default,1,0"}
+        ) == (False, False)
+        assert detect_terminal_graphics_from_env({"TERM": "xterm-256color"}) is None
