@@ -69,6 +69,85 @@ def _create_sample_pdf(path: Path, pages: int = 4) -> Path:
     return path
 
 
+async def _wait_for_zoom_flush(pilot, viewer: PDFViewer, timeout: float = 3.0) -> None:
+    if viewer._zoom_timer is None:
+        await pilot.pause()
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while (
+        viewer._zoom_timer is not None
+        or viewer._image_render_in_flight
+        or viewer._image_render_pending
+    ) and loop.time() < deadline:
+        if viewer._zoom_timer is not None:
+            await pilot.pause(0.02)
+        else:
+            await viewer.app.workers.wait_for_complete()
+            await pilot.pause()
+    assert viewer._zoom_timer is None
+    await viewer.app.workers.wait_for_complete()
+    await pilot.pause()
+
+
+async def _wait_for_page_settle(pilot, viewer: PDFViewer, timeout: float = 3.0) -> None:
+    await pilot.pause()
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while (
+        viewer._pending_render
+        or viewer._image_render_in_flight
+        or viewer._image_render_pending
+        or bool(viewer._loading_pages)
+    ) and loop.time() < deadline:
+        if viewer._pending_render:
+            await pilot.pause(0.02)
+        else:
+            await viewer.app.workers.wait_for_complete()
+            await pilot.pause()
+    assert not viewer._pending_render
+    await viewer.app.workers.wait_for_complete()
+    await pilot.pause()
+
+
+async def _wait_for_resize_settle(pilot, viewer: PDFViewer, timeout: float = 3.0) -> None:
+    await pilot.pause()
+    await pilot.pause()
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while (
+        viewer._resize_timer is not None
+        or viewer._pending_render
+        or viewer._image_render_in_flight
+        or viewer._image_render_pending
+        or bool(viewer._loading_pages)
+    ) and loop.time() < deadline:
+        if viewer._resize_timer is not None or viewer._pending_render:
+            await pilot.pause(0.02)
+        else:
+            await viewer.app.workers.wait_for_complete()
+            await pilot.pause()
+    assert viewer._resize_timer is None
+    await viewer.app.workers.wait_for_complete()
+    await pilot.pause()
+
+
+async def _wait_for_scroll_settle(pilot, viewer: PDFViewer, timeout: float = 3.0) -> None:
+    await pilot.pause()
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while (
+        viewer._scroll_check_scheduled or bool(viewer._loading_pages)
+    ) and loop.time() < deadline:
+        if viewer._scroll_check_scheduled:
+            await pilot.pause()
+        else:
+            await viewer.app.workers.wait_for_complete()
+            await pilot.pause()
+    assert not viewer._scroll_check_scheduled
+    await viewer.app.workers.wait_for_complete()
+    await pilot.pause()
+
+
 @pytest.fixture()
 def isolated_aura_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg_config"))
@@ -629,7 +708,7 @@ class TestAuraAppIntegration:
                     scroll = viewer.query_one("#pdf-scroll")
                     for _ in range(5):
                         await pilot.press("plus")
-                    await pilot.pause(0.12)
+                    await _wait_for_zoom_flush(pilot, viewer)
                     assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
                     assert indicator.zoom_label == "FIT-W"
                     assert scroll.max_scroll_x == 0
@@ -1441,9 +1520,7 @@ class TestAuraAppIntegration:
 
                     # Step forward onto spread (1, 2) -> subtitle & sidebar reflect p.2-3
                     await pilot.press("l")
-                    await pilot.pause(0.08)
-                    await app.workers.wait_for_complete()
-                    await pilot.pause()
+                    await _wait_for_page_settle(pilot, viewer)
                     assert viewer.get_visible_pages() == (1, 2)
                     assert "p.2-3/4" in app.sub_title
                     assert "p.2-3" in str(sidebar.query_one("#status-line", Label).content)
@@ -1460,18 +1537,14 @@ class TestAuraAppIntegration:
 
                     # Press 'D' -> toggle cover pairing off -> (0, 1)
                     await pilot.press("D")
-                    await pilot.pause(0.08)
-                    await app.workers.wait_for_complete()
-                    await pilot.pause()
+                    await _wait_for_page_settle(pilot, viewer)
                     assert viewer.get_visible_pages() == (0, 1)
                     assert indicator.layout_label == "2P"
 
                     # Opening TOC + AI sidebars narrows viewer < 110 -> auto fallback 2P->1P
                     await pilot.press("t")
                     await pilot.press("a")
-                    await pilot.pause(0.08)
-                    await app.workers.wait_for_complete()
-                    await pilot.pause()
+                    await _wait_for_resize_settle(pilot, viewer)
                     assert viewer.effective_layout == PageLayout.SINGLE
                     assert indicator.layout_label == "2P→1P"
 
@@ -1480,9 +1553,7 @@ class TestAuraAppIntegration:
                     await pilot.pause()
                     await pilot.press("t")
                     await pilot.press("a")
-                    await pilot.pause(0.08)
-                    await app.workers.wait_for_complete()
-                    await pilot.pause()
+                    await _wait_for_resize_settle(pilot, viewer)
                     assert viewer.effective_layout == PageLayout.SPREAD
 
                     # Single page TEXT width keys (+, -, f, 0)
@@ -1508,7 +1579,7 @@ class TestAuraAppIntegration:
                     assert scroll.max_scroll_x == 0
                     for _ in range(5):
                         await pilot.press("plus")
-                    await pilot.pause(0.12)
+                    await _wait_for_zoom_flush(pilot, viewer)
                     assert indicator.zoom_label == "FIT-W"
                     assert scroll.max_scroll_x == 0
                     await pilot.press("minus")
@@ -1577,9 +1648,7 @@ class TestAuraAppIntegration:
                         # Toggle spread and move onto (1, 2)
                         await pilot.press("d")
                         await pilot.press("l")
-                        await pilot.pause(0.08)
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_page_settle(pilot, viewer)
                         assert viewer.get_visible_pages() == (1, 2)
 
                         # Ask in PAGE scope -> both page_2 and page_3 sent to AI
@@ -1902,9 +1971,7 @@ class TestAuraAppIntegration:
                     with patch.object(viewer.engine, "_render_with_pdf2image", return_value=None):
                         await pilot.press("v")
                         await pilot.press("l")
-                        await pilot.pause(0.08)
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_page_settle(pilot, viewer)
 
                         assert viewer.view_mode == ViewMode.IMAGE
                         assert viewer.effective_layout == PageLayout.SPREAD
@@ -1914,7 +1981,8 @@ class TestAuraAppIntegration:
                         # Open 50-col AI sidebar -> viewer shrinks 155 -> 105 cols:
                         # keeps SPREAD, keeps full vertical height (42 rows), and fills 104 cols.
                         await pilot.press("a")
-                        await pilot.pause(0.03)
+                        await pilot.pause()
+                        await pilot.pause()
                         assert not sidebar.has_class("hidden")
                         assert viewer.effective_layout == PageLayout.SPREAD
                         assert viewer.get_visible_pages() == (1, 2)
@@ -1923,9 +1991,7 @@ class TestAuraAppIntegration:
                         assert img.region.width == 104
                         assert img.region.height == scroll.size.height == 42
 
-                        await pilot.pause(0.25)
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_resize_settle(pilot, viewer)
                         assert viewer.effective_layout == PageLayout.SPREAD
                         assert img.region.width == 104
                         assert img.region.height == scroll.size.height == 42
@@ -1939,9 +2005,7 @@ class TestAuraAppIntegration:
                         scroll.focus()
                         await pilot.pause()
                         await pilot.press("f")
-                        await pilot.pause(0.08)
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_zoom_flush(pilot, viewer)
                         assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
                         assert img.region.width == 104
                         assert img.region.height == scroll.size.height == 42
@@ -1949,9 +2013,7 @@ class TestAuraAppIntegration:
                         # Drag AI sidebar wider (105 cols -> 50 cols left): falls back to 2P->1P
                         # and single page still fills full vertical height (42 rows) + 49 cols.
                         sidebar.styles.width = 105
-                        await pilot.pause(0.25)
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_resize_settle(pilot, viewer)
                         assert viewer.effective_layout == PageLayout.SINGLE
                         assert viewer.get_visible_pages() == (1,)
                         assert indicator.layout_label == "2P→1P"
@@ -1962,9 +2024,7 @@ class TestAuraAppIntegration:
 
                         # Narrow AI sidebar back to 50 cols: restores 2P spread
                         sidebar.styles.width = 50
-                        await pilot.pause(0.25)
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_resize_settle(pilot, viewer)
                         assert viewer.effective_layout == PageLayout.SPREAD
                         assert viewer.get_visible_pages() == (1, 2)
                         assert img.region.width == 104
@@ -1972,9 +2032,7 @@ class TestAuraAppIntegration:
 
                         # Close AI sidebar: restores undistorted aspect ratio
                         app.action_toggle_ai()
-                        await pilot.pause(0.25)
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_resize_settle(pilot, viewer)
                         assert sidebar.has_class("hidden")
                         assert viewer.effective_layout == PageLayout.SPREAD
                         assert abs((img.image.width / img.image.height) - natural_ar) < 0.02
@@ -2011,17 +2069,16 @@ class TestAuraAppIntegration:
                     footer = app.query_one(Footer)
                     toc = app.query_one(TOCPanel)
                     sidebar = app.query_one(AISidebar)
+                    viewer = app.query_one(PDFViewer)
 
                     await pilot.press("l")
-                    await pilot.pause(0.08)
-                    await app.workers.wait_for_complete()
-                    await pilot.pause()
+                    await _wait_for_page_settle(pilot, viewer)
                     assert "…" in app.sub_title
                     assert app.sub_title.endswith("p.2-3/4")
 
                     await pilot.press("t")
                     await pilot.press("a")
-                    await pilot.pause()
+                    await _wait_for_resize_settle(pilot, viewer)
 
                     # Sidebars stay strictly between Header (row 0) and Footer (row 44)
                     assert header.region == Region(0, 0, 155, 1)
@@ -2033,7 +2090,7 @@ class TestAuraAppIntegration:
 
                     # Widening AI sidebar never steals Header or Footer rows
                     sidebar.styles.width = 75
-                    await pilot.pause()
+                    await _wait_for_resize_settle(pilot, viewer)
                     assert header.region == Region(0, 0, 155, 1)
                     assert footer.region == Region(0, 44, 155, 1)
                     assert sidebar.region.y >= 1
@@ -2047,7 +2104,7 @@ class TestAuraAppIntegration:
 
                     # Session header, bar, action buttons, and toolbar fit within sidebar width
                     sidebar.styles.width = 50
-                    await pilot.pause()
+                    await _wait_for_resize_settle(pilot, viewer)
                     shdr = sidebar.query_one("#session-header")
                     sbar = sidebar.query_one("#session-bar", Label)
                     actions = sidebar.query_one("#session-actions")
@@ -2090,7 +2147,7 @@ class TestAuraAppIntegration:
 
                     # Narrow sidebar to MIN_WIDTH (30) -> action buttons hide and title fits
                     sidebar.styles.width = 30
-                    await pilot.pause()
+                    await _wait_for_resize_settle(pilot, viewer)
                     assert actions.display is False
                     assert sbar.region.right <= sidebar.region.right
                     assert sbar.region.width <= sidebar.region.width
@@ -2122,7 +2179,9 @@ class TestAuraAppIntegration:
                     with (
                         patch.object(app, "_update_sidebar_context") as spy_ctx,
                         patch.object(app, "_update_ai_location") as spy_loc,
-                        patch.object(app, "_refresh_header_title", wraps=app._refresh_header_title) as spy_hdr,
+                        patch.object(
+                            app, "_refresh_header_title", wraps=app._refresh_header_title
+                        ) as spy_hdr,
                     ):
                         app.on_resize(Resize(Size(90, 30), Size(90, 30), Size(90, 30)))
                         assert spy_hdr.call_count == 1
@@ -2131,9 +2190,7 @@ class TestAuraAppIntegration:
 
         asyncio.run(_run())
 
-    def test_toc_and_ai_sidebars_never_squeeze_viewer_to_zero_width(
-        self, isolated_aura_env: Path
-    ):
+    def test_toc_and_ai_sidebars_never_squeeze_viewer_to_zero_width(self, isolated_aura_env: Path):
         pdf_path = _create_sample_pdf(isolated_aura_env / "Squeeze_Guard_Book.pdf", pages=4)
         config = AppConfig(
             ai=AIConfig(provider="openai", model="gpt-4o-mini", api_key="sk"),
@@ -2258,7 +2315,7 @@ class TestAuraAppIntegration:
 
                         # Toggle 'f' -> FIT-W overflows vertically; test j/k, arrows, Ctrl+d/u, PageDown/Up, Home/End, wheel
                         await pilot.press("f")
-                        await pilot.pause(0.12)
+                        await _wait_for_zoom_flush(pilot, viewer)
                         assert indicator.zoom_label == "FIT-W"
                         assert scroll.max_scroll_y > 20
 
@@ -2338,7 +2395,7 @@ class TestAuraAppIntegration:
                         avail = viewer._stable_image_cols(scroll.size.width, scroll)
                         for _ in range(8):
                             await pilot.press("plus")
-                        await pilot.pause(0.12)
+                        await _wait_for_zoom_flush(pilot, viewer)
                         assert indicator.zoom_label == "FIT-W"
                         assert scroll.max_scroll_x == 0
                         assert viewer.query_one("#pdf-image").region.width <= avail
@@ -2351,9 +2408,7 @@ class TestAuraAppIntegration:
                         assert viewer.current_page == 0
 
                         await pilot.press("right")
-                        await pilot.pause(0.1)
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_page_settle(pilot, viewer)
                         assert viewer.current_page == 1
                         assert scroll.scroll_x == 0 and scroll.scroll_y == 0
 
@@ -2362,9 +2417,7 @@ class TestAuraAppIntegration:
                         assert scroll.scroll_y > 0
 
                         await pilot.press("left")
-                        await pilot.pause(0.1)
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_page_settle(pilot, viewer)
                         assert viewer.current_page == 0
                         assert scroll.scroll_x == 0 and scroll.scroll_y == 0
 
@@ -2375,29 +2428,21 @@ class TestAuraAppIntegration:
                         await pilot.pause()
                         assert scroll.scroll_y > 10
                         await pilot.press("a")
-                        await pilot.pause(0.25)
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_resize_settle(pilot, viewer)
                         assert scroll.scroll_y > 0
                         scroll.focus()
                         await pilot.press("a")
-                        await pilot.pause(0.25)
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_resize_settle(pilot, viewer)
 
                         # TOC jump resets scroll offset cleanly to (0, 0) on target page
                         viewer.go_to_page(2, record_history=True)
-                        await pilot.pause(0.1)
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_page_settle(pilot, viewer)
                         assert viewer.current_page == 2
                         assert scroll.scroll_x == 0 and scroll.scroll_y == 0
 
                         # Panorama in programmatic FIT-H still pans via L / Shift+Right / H / Shift+Left
                         viewer.go_to_page(3)
-                        await pilot.pause(0.1)
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_page_settle(pilot, viewer)
                         viewer._zoom_mode = ZoomMode.FIT_HEIGHT
                         viewer._apply_zoom_change(immediate=True)
                         await pilot.pause()
@@ -2473,9 +2518,7 @@ class TestAuraAppIntegration:
 
                         # 2. Scroll across pages with pagedown / ctrl+d / wheel -> updates current_page & header
                         await pilot.press("pagedown")
-                        await pilot.pause()
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_scroll_settle(pilot, viewer)
                         assert viewer.current_page >= 1
                         assert f"p.{viewer.current_page + 1}/6" in app.sub_title
 
@@ -2495,9 +2538,7 @@ class TestAuraAppIntegration:
                             )
                         )
                         await pilot.press("pagedown")
-                        await pilot.pause()
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_scroll_settle(pilot, viewer)
                         assert viewer.current_page >= 2
                         mid_page = viewer.current_page
                         assert f"p.{mid_page + 1}" in str(
@@ -2506,7 +2547,7 @@ class TestAuraAppIntegration:
 
                         # 3. Zoom ('f', '+', '-', '0') in IMAGE + CONTINUOUS caps at FIT-W (screen width)
                         await pilot.press("f")
-                        await pilot.pause(0.12)
+                        await _wait_for_zoom_flush(pilot, viewer)
                         avail = viewer._stable_image_cols(scroll.size.width, scroll)
                         assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
                         assert indicator.zoom_label == "FIT-W"
@@ -2516,27 +2557,27 @@ class TestAuraAppIntegration:
 
                         for _ in range(6):
                             await pilot.press("plus")
-                        await pilot.pause(0.12)
+                        await _wait_for_zoom_flush(pilot, viewer)
                         assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
                         assert indicator.zoom_label == "FIT-W"
                         assert scroll.max_scroll_x == 0
                         assert viewer.query_one(f"#page-{mid_page}").region.width <= avail
 
                         await pilot.press("minus")
-                        await pilot.pause(0.12)
+                        await _wait_for_zoom_flush(pilot, viewer)
                         assert viewer._zoom_mode == ZoomMode.CUSTOM
                         assert indicator.zoom_label == "95%"
                         assert scroll.max_scroll_x == 0
                         assert viewer.query_one(f"#page-{mid_page}").region.width <= avail
 
                         await pilot.press("plus")
-                        await pilot.pause(0.12)
+                        await _wait_for_zoom_flush(pilot, viewer)
                         assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
                         assert indicator.zoom_label == "FIT-W"
                         assert scroll.max_scroll_x == 0
 
                         await pilot.press("0")
-                        await pilot.pause(0.12)
+                        await _wait_for_zoom_flush(pilot, viewer)
                         assert viewer._zoom_mode == ZoomMode.FIT_PAGE
                         assert viewer.current_page == mid_page
 
@@ -2668,13 +2709,13 @@ class TestAuraAppIntegration:
 
                         # 2. Zoom FIT-W ('f'), step down to CUSTOM 70% ('-'), repeated '+' caps at FIT-W, reset ('0')
                         await pilot.press("f")
-                        await pilot.pause(0.12)
+                        await _wait_for_zoom_flush(pilot, viewer)
                         assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
                         _assert_all_continuous_pages_centered()
 
                         for _ in range(6):
                             await pilot.press("minus")
-                        await pilot.pause(0.12)
+                        await _wait_for_zoom_flush(pilot, viewer)
                         assert viewer._zoom_mode == ZoomMode.CUSTOM
                         assert round(viewer._zoom_scale, 2) == 0.70
                         assert viewer.query_one("#page-0").region.x > scroll.region.x
@@ -2682,7 +2723,7 @@ class TestAuraAppIntegration:
 
                         for _ in range(14):
                             await pilot.press("plus")
-                        await pilot.pause(0.12)
+                        await _wait_for_zoom_flush(pilot, viewer)
                         assert viewer._zoom_mode == ZoomMode.FIT_WIDTH
                         assert viewer.query_one(PageIndicator).zoom_label == "FIT-W"
                         assert scroll.max_scroll_x == 0
@@ -2694,31 +2735,23 @@ class TestAuraAppIntegration:
                         _assert_all_continuous_pages_centered()
 
                         await pilot.press("0")
-                        await pilot.pause(0.12)
+                        await _wait_for_zoom_flush(pilot, viewer)
                         assert viewer._zoom_mode == ZoomMode.FIT_PAGE
                         _assert_all_continuous_pages_centered()
 
                         # 3. Toggle TOC ('t'), AI sidebar ('a'), and resize terminal (160, 45)
                         await pilot.press("t")
-                        await pilot.pause(0.25)
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_resize_settle(pilot, viewer)
                         assert scroll.region.x > 0
                         _assert_all_continuous_pages_centered()
 
                         await pilot.press("a")
-                        await pilot.pause(0.25)
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_resize_settle(pilot, viewer)
                         _assert_all_continuous_pages_centered()
 
                         await pilot.resize_terminal(160, 45)
-                        await pilot.pause(0.25)
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
-                        assert (
-                            viewer.query_one("#page-0").region.x > scroll.region.x
-                        )
+                        await _wait_for_resize_settle(pilot, viewer)
+                        assert viewer.query_one("#page-0").region.x > scroll.region.x
                         _assert_all_continuous_pages_centered()
 
                         # Close AI & TOC sidebars
@@ -2726,9 +2759,7 @@ class TestAuraAppIntegration:
                         await pilot.pause()
                         await pilot.press("a")
                         await pilot.press("t")
-                        await pilot.pause(0.25)
-                        await app.workers.wait_for_complete()
-                        await pilot.pause()
+                        await _wait_for_resize_settle(pilot, viewer)
                         _assert_all_continuous_pages_centered()
 
                         # 4. Switch IMAGE CONTINUOUS -> TEXT CONTINUOUS ('v') and verify comfort text centering

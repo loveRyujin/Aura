@@ -739,7 +739,11 @@ class PDFViewer(Widget):
         self._pending_scroll_target: int | None = None
         self._pinned_scroll_target: tuple[int, int] | None = None
         self._compensating_scroll: bool = False
+        self._scroll_tracking_active: bool = False
         self._scroll_check_scheduled: bool = False
+        self._scroll_event_seq: int = 0
+        self._scheduled_scroll_seq: int = 0
+        self._scroll_check_rearms: int = 0
         self._pending_render: bool = False
         self._render_seq: int = 0
         self._text_render_seq: int = 0
@@ -808,6 +812,10 @@ class PDFViewer(Widget):
         self._scroll_timer = self.set_interval(0.2, self._check_scroll, pause=True)
 
     def _sync_scroll_timer(self, *, active: bool) -> None:
+        self._scroll_tracking_active = active
+        if not active:
+            self._scroll_check_scheduled = False
+            self._scroll_check_rearms = 0
         if self._scroll_timer is None:
             return
         if active:
@@ -816,6 +824,9 @@ class PDFViewer(Widget):
             self._scroll_timer.pause()
 
     def on_unmount(self) -> None:
+        self._scroll_tracking_active = False
+        self._scroll_check_scheduled = False
+        self._scroll_check_rearms = 0
         self._image_render_worker_token += 1
         self._image_render_in_flight = False
         self._image_render_pending = False
@@ -899,17 +910,12 @@ class PDFViewer(Widget):
 
     def _ideal_spread_aspect_ratio(self) -> float:
         """Return document-stable spread width/height ratio from page metadata."""
-        if (
-            self._doc_spread_aspect_ratio is not None
-            and self._doc_spread_ar_engine is self._engine
-        ):
+        if self._doc_spread_aspect_ratio is not None and self._doc_spread_ar_engine is self._engine:
             return self._doc_spread_aspect_ratio
         if self._engine and self._engine.page_count > 0:
             try:
                 sample_count = min(5, self._engine.page_count)
-                ratios = sorted(
-                    self._engine.get_page_aspect_ratio(i) for i in range(sample_count)
-                )
+                ratios = sorted(self._engine.get_page_aspect_ratio(i) for i in range(sample_count))
                 value = 2.0 * ratios[len(ratios) // 2]
                 self._doc_spread_aspect_ratio = value
                 self._doc_spread_ar_engine = self._engine
@@ -954,10 +960,7 @@ class PDFViewer(Widget):
     @property
     def effective_scroll_mode(self) -> ScrollMode:
         """Actual scroll mode (continuous scrolling applies to single-page TEXT and IMAGE)."""
-        if (
-            self.scroll_mode == ScrollMode.CONTINUOUS
-            and self.effective_layout == PageLayout.SINGLE
-        ):
+        if self.scroll_mode == ScrollMode.CONTINUOUS and self.effective_layout == PageLayout.SINGLE:
             return ScrollMode.CONTINUOUS
         return ScrollMode.PAGINATED
 
@@ -1133,10 +1136,7 @@ class PDFViewer(Widget):
         return (0, 0)
 
     def _get_active_image_widget(self) -> Widget | None:
-        if (
-            self.view_mode == ViewMode.IMAGE
-            and self.effective_scroll_mode == ScrollMode.CONTINUOUS
-        ):
+        if self.view_mode == ViewMode.IMAGE and self.effective_scroll_mode == ScrollMode.CONTINUOUS:
             pair = self._page_widgets.get(self.current_page)
             if pair is not None and pair[1].parent is not None:
                 return pair[1]
@@ -1541,11 +1541,7 @@ class PDFViewer(Widget):
                 target_cols = self._clamp_image_cols(raw_cols, rw, rh)
                 target_rows = avail_rows
         elif self._zoom_mode == ZoomMode.FIT_HEIGHT:
-            if (
-                cols > 0
-                and rows > 0
-                and self._image_fit_page_binds_width(avail_cols, rows, rw, rh)
-            ):
+            if cols > 0 and rows > 0 and self._image_fit_page_binds_width(avail_cols, rows, rw, rh):
                 h_rows = max(1, min(rows - 1, self._MAX_TGP_CELLS))
                 raw_cols = max(
                     cols + 1,
@@ -1818,9 +1814,8 @@ class PDFViewer(Widget):
             if p in visited:
                 continue
             visited.add(p)
-            if (
-                res_seq != self._continuous_res_seq
-                or self._is_continuous_load_stale(engine, load_seq, ViewMode.IMAGE)
+            if res_seq != self._continuous_res_seq or self._is_continuous_load_stale(
+                engine, load_seq, ViewMode.IMAGE
             ):
                 return
             pair = self._page_widgets.get(p)
@@ -1838,9 +1833,8 @@ class PDFViewer(Widget):
                 if self._engine is not engine or getattr(engine, "_closed", False):
                     return
                 raise
-            if (
-                res_seq != self._continuous_res_seq
-                or self._is_continuous_load_stale(engine, load_seq, ViewMode.IMAGE)
+            if res_seq != self._continuous_res_seq or self._is_continuous_load_stale(
+                engine, load_seq, ViewMode.IMAGE
             ):
                 return
             pair = self._page_widgets.get(p)
@@ -1854,9 +1848,8 @@ class PDFViewer(Widget):
                         ep_img = getattr(ep_pair[1], "image", None) if ep_pair else None
                         if ep_img is not None and getattr(ep_img, "width", 0) != render_width:
                             queue.append(extra)
-        if (
-            res_seq == self._continuous_res_seq
-            and not self._is_continuous_load_stale(engine, load_seq, ViewMode.IMAGE)
+        if res_seq == self._continuous_res_seq and not self._is_continuous_load_stale(
+            engine, load_seq, ViewMode.IMAGE
         ):
             if self._all_continuous_images_match_width(render_width):
                 self._last_image_width = cols
@@ -1971,9 +1964,8 @@ class PDFViewer(Widget):
         )
         if self.effective_scroll_mode == ScrollMode.CONTINUOUS:
             desired_rw = self._get_image_render_width(spread=False, cols=target_cols)
-            if (
-                new_width == self._last_image_width
-                and self._all_continuous_images_match_width(desired_rw)
+            if new_width == self._last_image_width and self._all_continuous_images_match_width(
+                desired_rw
             ):
                 self._pending_resize_width = 0
                 stale_timer = self._resize_timer is not None
@@ -2070,17 +2062,14 @@ class PDFViewer(Widget):
             if cols <= 0:
                 return
             desired_rw = self._get_image_render_width(spread=False, cols=cols)
-            if (
-                cols == self._last_image_width
-                and self._all_continuous_images_match_width(desired_rw)
+            if cols == self._last_image_width and self._all_continuous_images_match_width(
+                desired_rw
             ):
                 return
             self._refresh_continuous_image_resolutions(cols)
             return
         cur_aspect = self._compressed_image_target_aspect(cols, vp_rows)
-        if cols <= 0 or (
-            cols == self._last_image_width and cur_aspect == self._last_image_aspect
-        ):
+        if cols <= 0 or (cols == self._last_image_width and cur_aspect == self._last_image_aspect):
             return
         self._last_image_width = cols
         self._schedule_image_render()
@@ -2454,6 +2443,8 @@ class PDFViewer(Widget):
         self._page_cell_sizes.clear()
         self._pending_scroll_target = None
         self._pinned_scroll_target = None
+        self._scroll_check_scheduled = False
+        self._scroll_check_rearms = 0
         self._last_continuous_render_width = 0
         self._scroll_load_seq += 1
         self._continuous_res_seq += 1
@@ -3154,20 +3145,59 @@ class PDFViewer(Widget):
     def _on_container_scrolled(self) -> None:
         if (
             self._compensating_scroll
-            or self._scroll_check_scheduled
+            or not self._scroll_tracking_active
             or not self.is_mounted
             or self.effective_scroll_mode != ScrollMode.CONTINUOUS
+            or not self._loaded_pages
             or self._scroll_timer is None
             or self._scroll_timer._task is None
-            or not self._scroll_timer._active.is_set()
         ):
             return
+        self._scroll_event_seq += 1
+        if self._scroll_check_scheduled:
+            return
         self._scroll_check_scheduled = True
+        self._scheduled_scroll_seq = self._scroll_event_seq
+        self._scroll_check_rearms = 0
         if not self.call_after_refresh(self._run_scheduled_scroll_check):
             self._scroll_check_scheduled = False
 
     def _run_scheduled_scroll_check(self) -> None:
+        if (
+            not self._scroll_tracking_active
+            or not self.is_mounted
+            or self.effective_scroll_mode != ScrollMode.CONTINUOUS
+            or not self._loaded_pages
+        ):
+            self._scroll_check_scheduled = False
+            self._scroll_check_rearms = 0
+            return
+        app = self._get_app()
+        screen: Any = None
+        with suppress(Exception):
+            screen = self.screen
+        scroll: Any = None
+        with suppress(Exception):
+            scroll = self.query_one("#pdf-scroll")
+        seq_changed = self._scroll_event_seq != self._scheduled_scroll_seq
+        can_refresh = (
+            screen is not None
+            and getattr(screen, "is_current", False)
+            and not getattr(app, "_batch_count", 0)
+        )
+        refresh_pending = can_refresh and (
+            getattr(screen, "_scroll_required", False)
+            or getattr(screen, "_layout_required", False)
+            or getattr(scroll, "_scroll_required", False)
+            or getattr(scroll, "_layout_required", False)
+        )
+        if seq_changed or (refresh_pending and self._scroll_check_rearms < 4):
+            self._scroll_check_rearms = 0 if seq_changed else self._scroll_check_rearms + 1
+            self._scheduled_scroll_seq = self._scroll_event_seq
+            if self.call_after_refresh(self._run_scheduled_scroll_check):
+                return
         self._scroll_check_scheduled = False
+        self._scroll_check_rearms = 0
         self._check_scroll()
 
     def _check_scroll(self) -> None:
@@ -3690,9 +3720,7 @@ class PDFViewer(Widget):
             else:
                 page = self.current_page
                 img_candidates = [
-                    p
-                    for offset in (1, -1, 2, -2, 3, -3)
-                    if 0 <= (p := page + offset) < total
+                    p for offset in (1, -1, 2, -2, 3, -3) if 0 <= (p := page + offset) < total
                 ][: max(0, max_cached - 1)]
             for p in img_candidates:
                 rw, ta = self._image_render_params((p,), cols, rows)
@@ -3842,9 +3870,7 @@ class PDFViewer(Widget):
                             target_aspect=target_aspect,
                         )
                     else:
-                        img = engine.render_spread_image(
-                            page_num, spread_right_page, render_width
-                        )
+                        img = engine.render_spread_image(page_num, spread_right_page, render_width)
                 elif target_aspect is not None:
                     img = engine.render_page_image(
                         page_num, render_width, target_aspect=target_aspect
