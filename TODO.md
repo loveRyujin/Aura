@@ -1,6 +1,6 @@
 # Aura 开发路线与 TODO 清单
 
-> 当前状态：`v0.2.1`（Phase 1 – Phase 4、双页阅读布局、全栈性能优化审计、图像模式单页连续滚动及 `v0.2.1` P0 核心稳定性/检索召回/首次上手修复已全部发布，360 项测试全部通过，Ruff / Mypy 0 报错）
+> 当前状态：`v0.2.2`（Phase 1 – Phase 4、双页阅读布局、全栈性能优化审计、图像模式单页连续滚动、`v0.2.1` P0 修复及 `v0.2.2` P1 体验打磨与中英双语国际化已全部发布，509 项测试全部通过，Ruff / Mypy 0 报错）
 > 版本号原则：遵循语义化版本——Bug 修复、性能优化与小幅体验增强走修订号（如 `0.2.1`、`0.2.2`），较大功能里程碑或结构变更再升次版本号（如 `0.3.0`）。
 
 ---
@@ -65,7 +65,7 @@
 
 ---
 
-## `v0.2.2`：P1 体验打磨（阅读、搜索与侧边栏高频快赢）
+## 已完成（v0.2.2：P1 体验打磨与中英双语国际化）
 
 - [x] **建索引期间解除非全书模式输入锁定与 Embedding 重试兼容**：索引构建期间放开 `Page` / `Chapter` 作用域及 `/summary`、`/vision`、`/translate` 输入；为 Embedding 429 限流补充指数退避等待，并对不支持 `dimensions` 参数的第三方 OpenAI 兼容接口自动降级（`aura/widgets/ai_sidebar.py`、`aura/rag.py`、`aura/embedding.py`）
 - [x] **目录树跳级修复、加密 PDF 句柄防泄漏与缩窄钳制**：`TOCPanel` 将 `node_stack` 改为记录 `(level, node)` 修复 `1 -> 3` 跳级节点丢失并过滤 `page <= 0` 无效页码；加密 PDF 抛错时关闭 `_doc` 并给出友好提示；终端缩窄时同步钳制 `TOCPanel` 宽度（`aura/widgets/toc_panel.py`、`aura/pdf_engine.py`）
@@ -76,6 +76,7 @@
 - [x] **TUI 文本选中复制（`y`）、多行摘录编辑与文档链接跳转**：接入 Textual `screen.get_selected_text()` 支持 `y` 复制与 `M` 自动带入选中文本；修复书签标题框按 `Enter` 误提交弹窗的问题，将 `#bookmark-excerpt-input` 升级为多行 `TextArea` 并支持从当前页段落列表键盘勾选摘录；接通文档内 Markdown 链接点击跳转（`aura/widgets/modals.py`、`aura/widgets/pdf_viewer.py`）
 - [x] **快捷键帮助面板（`?`）、`Ctrl+P` 命令面板、CLI 增强与文档同步**：新增 `?` 快捷键速查弹窗并向 `Ctrl+P` 注册阅读动作/目录/斜杠命令 Provider；CLI 新增 `--page/-p`、`--resume/-r` 与 `--doctor`（整合 `scripts/check_terminal.py`）；在 `README.md` 同步已上线的 `d`/`D` 双页模式、图像连续滚动 `c` 等键位说明（`aura/app.py`、`aura/__main__.py`、`README.md`）
 - [x] **深色模式图像护眼反色（`i`）与状态栏/目录/搜索实时反馈**：支持 `i` 键切换图像暗色反色/护眼色调；状态栏展示阅读百分比与当前章节名；目录栏显示页码并高亮跟随当前页，搜索弹窗补充实时结果反馈（`aura/pdf_engine.py`、`aura/widgets/toc_panel.py`、`aura/widgets/search_dialog.py`）
+- [x] **中英双语界面（English / 简体中文）与热切换、终端探测修复**：新增 `aura/i18n.py` 双语核心，覆盖主界面、阅读器、目录、弹窗、帮助、命令面板、AI 侧栏/服务与 `--doctor`，支持 `F2` / `/lang [zh|en]` / `Ctrl+P` 实时切换、`--lang` CLI 参数与 `[ui] language` 持久化；在 Textual 启动前执行 TTY 图形协议探测以防止误降级为 Halfcell 马赛克渲染（`aura/i18n.py`、`aura/app.py`、`aura/widgets/tgp_image.py`）
 
 ---
 

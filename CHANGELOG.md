@@ -5,6 +5,21 @@ All notable changes to Aura are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-12-21
+
+### Added
+
+- **Bilingual UI (English / 简体中文)**: Added localization core (`aura/i18n.py`) covering `AuraApp`, `PDFViewer`, `TOCPanel`, `FileDialog`, `SearchDialog`, modals, `HelpScreen`, `CommandPalette`, `AISidebar`, `AIService`, and `doctor`; supports instant live switching without restart via `F2`, `/lang [zh|en]`, or `Ctrl+P`, CLI `--lang zh|en` override, and `[ui] language` config persistence.
+- **Command Palette (`Ctrl+P`), Responsive Help Modal (`?`) & CLI Diagnostics**: Added fuzzy-searchable Command Palette (`aura/command_palette.py`) for reader actions, TOC chapters, bookmarks, and AI commands; added filterable responsive `DataTable` keybinding & command help modal (`aura/widgets/help_screen.py`); added `--page/-p`, `--resume/-r`, and `--doctor` (`aura/doctor.py`) CLI flags.
+- **Reader, Search, TOC, File Dialog & Bookmark Enhancements**: Added `i` image dark/sepia recolor cycling, `f` fit-mode cycling (`FIT_PAGE -> FIT_WIDTH -> FIT_HEIGHT`), reading percentage + active chapter display in the page indicator, scanned-page blank text hint (`v` / `/vision`), `y` TUI text selection copy and `M` selection-prefilled multiline excerpt editing with current-page paragraph picker, in-document Markdown link navigation, TOC filtering / page numbers / active chapter tracking, `FileDialog` parent (`..`/`Backspace`) / home (`~`) navigation, path bar, and dotfile hiding, plus live debounced `SearchDialog` feedback.
+- **AI Sidebar & RAG UX**: Unblocked `Page` / `Chapter` scope and `/summary`, `/vision`, `/translate` input during background RAG indexing; added `{args}` pass-through for `/summary`, `/keypoints`, `/quiz`; added `Tab` slash-command autocompletion; enabled keyboard session list navigation beyond the 10-item cap; supported clickable citation ranges (`[p.12-14]`, `[pp. 12, 15]`) with bounds validation.
+
+### Fixed
+
+- **Pre-Textual TTY Graphics Probing**: Probed terminal graphics protocols before Textual starts (`aura/app.py`, `aura/widgets/tgp_image.py`) to prevent false fallback to Halfcell mosaic rendering in Kitty/TGP/Sixel-capable terminals.
+- **PDF Engine, Search & Aspect Ratio**: Closed `_doc` handles on encrypted PDF errors with user-friendly feedback; unified `TEXT_DEHYPHENATE` across search and snippet extraction, lifted the 1-match-per-page limit with handle reuse, protected Markdown bullet markers (`-`/`*`) during highlight injection, and auto-scrolled matches into view; removed non-uniform image aspect-ratio squishing and cleanly restored text mode when switching from `.cbz` back to PDF/EPUB.
+- **Widgets, Layout & Embeddings**: Fixed skipped-level TOC tree hierarchy (`1 -> 3`), invalid `page <= 0` entries, and TOC width clamp ordering on narrow terminals; fixed `Enter` on bookmark title prematurely submitting the modal and polished compact `80x24` layout and `FileDialog._start_dir`; added exponential backoff for embedding 429 rate limits and automatic fallback when OpenAI-compatible endpoints reject `dimensions`.
+
 ## [0.2.1] - 2026-12-20
 
 ### Added
@@ -92,6 +107,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Collapsible Table of Contents, full-text search, file browser, recent files, bookmarks, and per-book AI chat sessions powered by LiteLLM and local `sqlite-vec` RAG indexing.
 - Async PDF opening, thread-safe LRU rendering caches, standalone PyInstaller build script, and GitHub Actions CI/Release workflows.
 
+[0.2.2]: https://github.com/loveRyujin/Aura/compare/v0.2.1...v0.2.2
 [0.2.1]: https://github.com/loveRyujin/Aura/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/loveRyujin/Aura/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/loveRyujin/Aura/releases/tag/v0.1.0
