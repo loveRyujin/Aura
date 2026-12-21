@@ -43,8 +43,8 @@ test = ["pytest>=9.0"]
 [dependency-groups]
 dev = [
     "pytest>=9.0",
-    "ruff>=0.14",
-    "mypy>=1.15",
+    "ruff>=0.17.8",
+    "mypy>=2.5.0",
 ]
 
 [project.urls]
